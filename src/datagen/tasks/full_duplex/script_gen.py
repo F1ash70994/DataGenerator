@@ -13,11 +13,12 @@ from datagen.tasks.full_duplex.planner import BACKCHANNEL_POOL, DialoguePlan, bu
 logger = logging.getLogger(__name__)
 
 _BARGE_IN_TYPES = {"barge_in_correction", "barge_in_pivot", "barge_in_stop"}
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
-    text = raw.strip()
+    text = _THINK_TAG_RE.sub("", raw).strip()
     m = _JSON_FENCE_RE.search(text)
     if m:
         text = m.group(1)

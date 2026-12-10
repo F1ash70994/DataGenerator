@@ -17,10 +17,14 @@ from datagen.tasks.full_duplex import FullDuplexTask
 from datagen.tasks.full_duplex.planner import PATTERN_EVENTS, DialoguePlan
 from datagen.tasks.full_duplex.qc import evaluate_sample
 from datagen.tasks.full_duplex.renderer import FullDuplexRenderer, VoiceBank
-from datagen.tasks.full_duplex.script_gen import generate_dialogue_script
+from datagen.tasks.full_duplex.script_gen import _extract_json_object, generate_dialogue_script
 
 
 class TestFullDuplexPipeline(unittest.TestCase):
+    def test_extract_json_strips_qwen3_think_tags(self) -> None:
+        raw = '<think>let me plan the dialogue carefully...</think>\n```json\n{"turns": [{"turn_id": 1}]}\n```'
+        parsed = _extract_json_object(raw)
+        self.assertEqual(parsed["turns"][0]["turn_id"], 1)
     def _make_ctx(self, tmpdir: Path, enable_audio_llm: bool = False) -> TaskContext:
         models_cfg = ModelsConfig(
             tts_cache_dir=str(tmpdir / "tts_cache"),

@@ -1,0 +1,64 @@
+# 专用于双卡 H200 服务器（/lizhou/models）的即用配置
+# GPU 0: vLLM 运行 /lizhou/models/Qwen3-8B (端口 8000)
+# GPU 1: 4 个 Qwen3-TTS FastAPI 实例 (端口 9001~9004)
+
+tts_cache_dir: cache/tts
+
+text_llms:
+  - name: local-qwen3-8b
+    base_url: http://127.0.0.1:8000/v1
+    api_key: EMPTY
+    model: /lizhou/models/Qwen3-8B
+    max_concurrency: 32
+    timeout_s: 90
+    temperature: 0.8
+    weight: 1.0
+    # 关闭 Qwen3 默认思考模式，直接高速输出干净 JSON
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: false
+
+  # 后续接入外部大模型 API 时，取消注释并配置 .env 中的 API Key 即可混跑或切换：
+  # - name: external-deepseek
+  #   base_url: https://api.deepseek.com/v1
+  #   api_key: ${DEEPSEEK_API_KEY}
+  #   model: deepseek-chat
+  #   max_concurrency: 16
+  #   timeout_s: 90
+  #   temperature: 0.8
+  #   weight: 0.5
+
+tts_providers:
+  - name: local-qwen3-tts
+    kind: qwen3_tts
+    api_format: custom
+    endpoints:
+      - http://127.0.0.1:9001
+      - http://127.0.0.1:9002
+      - http://127.0.0.1:9003
+      - http://127.0.0.1:9004
+    api_key: EMPTY
+    model: Qwen3-TTS-12Hz-1.7B
+    # 每个单进程 PyTorch TTS worker 建议并发 1~2，靠多端口横向扩满 H200
+    max_concurrency_per_endpoint: 1
+    timeout_s: 120
+    weight: 1.0
+    default_sample_rate: 24000
+
+# 字/词级对齐：默认使用内置双语比例对齐（零额外依赖即可开跑）
+# 若后续补充下载 Qwen3-ForcedAligner-0.6B，可切为 http_aligner 提升打断切点精度
+aligner:
+  kind: proportional
+  endpoints:
+    - http://127.0.0.1:9100
+  max_concurrency_per_endpoint: 16
+  timeout_s: 30
+
+# Audio-LLM 听感质检（当前先关闭；后续部署 Qwen2.5-Omni 后设为 enabled: true）
+audio_llm:
+  enabled: false
+  base_url: http://127.0.0.1:8010/v1
+  api_key: EMPTY
+  model: Qwen2.5-Omni-7B
+  max_concurrency: 8
+  timeout_s: 90
