@@ -1,0 +1,557 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from typing import Any
+
+import httpx
+
+from datagen.core.config import LLMEndpointConfig
+from datagen.providers.base import TextLLMProvider
+
+logger = logging.getLogger(__name__)
+
+
+class OpenAICompatLLM(TextLLMProvider):
+    """Unified Text LLM client for local vLLM/SGLang/Ollama and external OpenAI-compatible APIs."""
+
+    def __init__(self, cfg: LLMEndpointConfig) -> None:
+        self.cfg = cfg
+        self.name = cfg.name
+        self._sem = asyncio.Semaphore(max(1, cfg.max_concurrency))
+        headers = {"Content-Type": "application/json"}
+        if cfg.api_key and cfg.api_key != "EMPTY":
+            headers["Authorization"] = f"Bearer {cfg.api_key}"
+        self._client = httpx.AsyncClient(
+            base_url=cfg.base_url.rstrip("/"),
+            headers=headers,
+            timeout=httpx.Timeout(cfg.timeout_s),
+        )
+
+    async def generate(
+        self,
+        messages: list[dict[str, str]],
+        json_mode: bool = False,
+        temperature: float | None = None,
+        max_tokens: int = 2048,
+    ) -> str:
+        payload: dict[str, Any] = {
+            "model": self.cfg.model,
+            "messages": messages,
+            "temperature": self.cfg.temperature if temperature is None else temperature,
+            "max_tokens": max_tokens,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        if self.cfg.extra_body:
+            payload.update(self.cfg.extra_body)
+
+        last_err: Exception | None = None
+        async with self._sem:
+            for attempt in range(3):
+                try:
+                    resp = await self._client.post("/chat/completions", json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"]
+                    return content or ""
+                except Exception as exc:
+                    last_err = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.5 * (2**attempt))
+        raise RuntimeError(f"LLM [{self.name}] failed after retries: {last_err}")
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+
+class MockTextLLM(TextLLMProvider):
+    """Deterministic bilingual Mock LLM generating realistic full-duplex scripts for local testing."""
+
+    name = "mock-text-llm"
+
+    async def generate(
+        self,
+        messages: list[dict[str, str]],
+        json_mode: bool = False,
+        temperature: float | None = None,
+        max_tokens: int = 2048,
+    ) -> str:
+        prompt = "\n".join(m.get("content", "") for m in messages)
+        lang = "en" if "LANGUAGE: en" in prompt else "zh"
+
+        m = re.search(r"PATTERN:\s*([a-z_]+)", prompt)
+        pattern = m.group(1) if m else "low_latency_turn"
+
+        turns = self._build_mock_turns(pattern=pattern, lang=lang)
+        return json.dumps({"turns": turns}, ensure_ascii=False)
+
+    def _build_mock_turns(self, pattern: str, lang: str) -> list[dict[str, Any]]:
+        if lang == "en":
+            return self._en_turns(pattern)
+        return self._zh_turns(pattern)
+
+    def _zh_turns(self, pattern: str) -> list[dict[str, Any]]:
+        if pattern == "user_hesitation_hold":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "user_hesitation",
+                    "text": "我想订一张去……嗯，下周三下午去上海的高铁票。",
+                    "hesitation_parts": ["我想订一张去", "嗯，下周三下午去上海的高铁票。"],
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "好的，帮您查一下下周三下午前往上海的高铁车次，请问您有偏好的出发时间段吗？",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "两点到四点之间就行，二等座。",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "明白，下午两点半有一班复兴号，二等座还有余票，需要为您预订吗？",
+                },
+            ]
+
+        if pattern == "barge_in_correction":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "帮我看看明天北京的天气怎么样。",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "明天北京天气晴朗，最高气温二十八度，紫外线较强，建议您出门做好防晒措施并多喝水。",
+                    "spoken_prefix": "明天北京天气晴朗，最高气温二十八度",
+                    "unspoken_suffix": "，紫外线较强，建议您出门做好防晒措施并多喝水。",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "barge_in_correction",
+                    "text": "哎不对不对，我说错了，我要查的是南京不是北京。",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "不好意思，帮您换成南京。明天南京多云转小雨，最高气温二十二度，出门记得带伞。",
+                },
+            ]
+
+        if pattern == "barge_in_pivot":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "给我介绍一下这个会员套餐有哪些权益。",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "这个年卡会员包含每月两张免邮券，专属客服通道，全场九五折优惠以及免费退换货服务。",
+                    "spoken_prefix": "这个年卡会员包含每月两张免邮券，专属客服通道",
+                    "unspoken_suffix": "，全场九五折优惠以及免费退换货服务。",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "barge_in_pivot",
+                    "text": "等等，你先告诉我一年多少钱吧。",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "年卡目前活动价是一百二十八元一年，折合每个月十块多。",
+                },
+            ]
+
+        if pattern == "barge_in_stop":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "念一下今天早上的财经新闻摘要。",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "第一条，今日早盘三大指数小幅高开，新能源与半导体板块领涨，成交额较昨日同期放大两成。",
+                    "spoken_prefix": "第一条，今日早盘三大指数小幅高开",
+                    "unspoken_suffix": "，新能源与半导体板块领涨，成交额较昨日同期放大两成。",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "barge_in_stop",
+                    "text": "行了行了，不用念了，停一下。",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "好的，已停止播报。",
+                },
+            ]
+
+        if pattern == "user_backchannel":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "怎么把手机里的照片快速传到电脑上？",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "user_backchannel",
+                    "text": "最省事的办法有两种，第一种直接用数据线连电脑导出原图，第二种在同一局域网下用互传工具批量发送，速度都很快。",
+                    "backchannels": [
+                        {"speaker": "user", "text": "嗯", "trigger_ratio": 0.4},
+                        {"speaker": "user", "text": "明白", "trigger_ratio": 0.75},
+                    ],
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "好的，那我直接用数据线吧，谢谢。",
+                },
+            ]
+
+        if pattern == "noise_interference":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "帮我说明一下明天会议的议程安排。",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "noise_interference",
+                    "text": "明天上午九点半先同步项目进度，十点半由技术组汇报评测结果，最后半小时讨论下阶段排期。",
+                    "inject_noise": True,
+                    "noise_trigger_ratio": 0.45,
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "收到，我提前把评测数据整理好。",
+                },
+            ]
+
+        if pattern == "assistant_backchannel":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "assistant_backchannel",
+                    "text": "我周末想带家里人去杭州玩两天，主要是逛逛西湖，吃点本地菜，顺便找个离景区近一点又安静的酒店住一晚。",
+                    "backchannels": [
+                        {"speaker": "assistant", "text": "嗯嗯", "trigger_ratio": 0.42},
+                        {"speaker": "assistant", "text": "明白", "trigger_ratio": 0.78},
+                    ],
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "没问题，两天时间很充裕，我帮您按西湖周边安静酒店和经典本地菜馆整理一份轻松行程。",
+                },
+            ]
+
+        if pattern == "double_start":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "帮我定个明天早上七点的闹钟。",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "好的，明天早上七点的闹钟已经设好了。",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "assistant",
+                    "event_type": "double_start",
+                    "text": "请问还需要帮您播报明天的天气提醒吗？",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "user",
+                    "event_type": "double_start",
+                    "text": "哦对了，再加一个七点半的备用闹钟。",
+                },
+                {
+                    "turn_id": 5,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "好的，七点半的备用闹钟也给您加上了。",
+                },
+            ]
+
+        if pattern == "multi_turn_mixed":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "user_hesitation",
+                    "text": "我想查一下……嗯，下周五飞成都的航班。",
+                    "hesitation_parts": ["我想查一下", "嗯，下周五飞成都的航班。"],
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "user_backchannel",
+                    "text": "下周五飞成都的直飞航班挺多的，上午九点和十一点各有两班，票价大概在七百到九百元之间。",
+                    "backchannels": [{"speaker": "user", "text": "嗯", "trigger_ratio": 0.5}],
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "帮我看下下午有没有便宜点的。",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "下午两点十分有一班经济舱六百五十元，另外晚上六点半还有一班七百二十元，都包含二十公斤托运行李额。",
+                    "spoken_prefix": "下午两点十分有一班经济舱六百五十元",
+                    "unspoken_suffix": "，另外晚上六点半还有一班七百二十元，都包含二十公斤托运行李额。",
+                },
+                {
+                    "turn_id": 5,
+                    "speaker": "user",
+                    "event_type": "barge_in_pivot",
+                    "text": "就两点十分那个吧，帮我先锁定一下。",
+                },
+                {
+                    "turn_id": 6,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "好的，已经为您锁定下午两点十分飞成都的航班，请问乘机人还是您本人吗？",
+                },
+            ]
+
+        # default: low_latency_turn
+        return [
+            {
+                "turn_id": 1,
+                "speaker": "user",
+                "event_type": "normal",
+                "text": "帮我把客厅空调调到二十五度。",
+            },
+            {
+                "turn_id": 2,
+                "speaker": "assistant",
+                "event_type": "normal",
+                "text": "好的，客厅空调已调至二十五度。",
+            },
+            {
+                "turn_id": 3,
+                "speaker": "user",
+                "event_type": "normal",
+                "text": "再顺便打开加湿器吧。",
+            },
+            {
+                "turn_id": 4,
+                "speaker": "assistant",
+                "event_type": "normal",
+                "text": "没问题，加湿器已经开启，当前室内湿度百分之四十五。",
+            },
+        ]
+
+    def _en_turns(self, pattern: str) -> list[dict[str, Any]]:
+        if pattern == "user_hesitation_hold":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "user_hesitation",
+                    "text": "I want to book a table for... uh, four people this Friday evening.",
+                    "hesitation_parts": [
+                        "I want to book a table for",
+                        "uh, four people this Friday evening.",
+                    ],
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Sure, four guests for this Friday evening. What time would you prefer?",
+                },
+            ]
+
+        if pattern in ("barge_in_correction", "barge_in_pivot", "barge_in_stop", "multi_turn_mixed"):
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "Can you check the weather in Seattle tomorrow?",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Tomorrow in Seattle will be mostly rainy with a high of fifty eight degrees and light winds in the afternoon.",
+                    "spoken_prefix": "Tomorrow in Seattle will be mostly rainy with a high of fifty eight",
+                    "unspoken_suffix": " degrees and light winds in the afternoon.",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "barge_in_correction"
+                    if pattern == "barge_in_correction"
+                    else ("barge_in_stop" if pattern == "barge_in_stop" else "barge_in_pivot"),
+                    "text": "Wait, sorry, I meant San Diego, not Seattle."
+                    if pattern != "barge_in_stop"
+                    else "Alright stop, that is enough, thanks.",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Got it, switching to San Diego. It will be sunny and seventy two degrees tomorrow."
+                    if pattern != "barge_in_stop"
+                    else "Sure, stopping now.",
+                },
+            ]
+
+        if pattern == "user_backchannel":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "How do I reset the office router safely?",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "user_backchannel",
+                    "text": "First unplug the power cable for thirty seconds, then plug it back in and wait until the status light turns solid green.",
+                    "backchannels": [
+                        {"speaker": "user", "text": "uh-huh", "trigger_ratio": 0.45},
+                        {"speaker": "user", "text": "got it", "trigger_ratio": 0.78},
+                    ],
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "Great, I will do that right now.",
+                },
+            ]
+
+        if pattern == "assistant_backchannel":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "assistant_backchannel",
+                    "text": "We are planning a quick two day team offsite next month somewhere near the coast with good meeting rooms and easy airport access.",
+                    "backchannels": [{"speaker": "assistant", "text": "mm-hmm", "trigger_ratio": 0.5}],
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Sounds great. I can put together three coastal venues within forty minutes of the airport.",
+                },
+            ]
+
+        if pattern == "noise_interference":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "Walk me through tomorrow's standup agenda.",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "noise_interference",
+                    "text": "At nine thirty we review release blockers, then spend fifteen minutes on benchmark latency, and wrap up with sprint assignments.",
+                    "inject_noise": True,
+                    "noise_trigger_ratio": 0.5,
+                },
+            ]
+
+        if pattern == "double_start":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "Set a timer for ten minutes.",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Done, ten minute timer is running.",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "assistant",
+                    "event_type": "double_start",
+                    "text": "Would you also like me to remind you before it finishes?",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "user",
+                    "event_type": "double_start",
+                    "text": "Actually make that fifteen minutes instead.",
+                },
+                {
+                    "turn_id": 5,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Updated, your timer is now set for fifteen minutes.",
+                },
+            ]
+
+        return [
+            {
+                "turn_id": 1,
+                "speaker": "user",
+                "event_type": "normal",
+                "text": "Can you lower the living room lights to forty percent?",
+            },
+            {
+                "turn_id": 2,
+                "speaker": "assistant",
+                "event_type": "normal",
+                "text": "Done, the living room lights are now at forty percent.",
+            },
+        ]

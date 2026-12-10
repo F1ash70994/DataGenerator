@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from datagen.audio.ops import load_wav, rms_dbfs
+from datagen.core.config import AudioLLMConfig, FullDuplexConfig, ModelsConfig
+from datagen.core.schema import DuplexSample
+from datagen.core.task import TaskContext
+from datagen.providers import build_providers
+from datagen.tasks.full_duplex import FullDuplexTask
+from datagen.tasks.full_duplex.planner import PATTERN_EVENTS, DialoguePlan
+from datagen.tasks.full_duplex.qc import evaluate_sample
+from datagen.tasks.full_duplex.renderer import FullDuplexRenderer, VoiceBank
+from datagen.tasks.full_duplex.script_gen import generate_dialogue_script
+
+
+class TestFullDuplexPipeline(unittest.TestCase):
+    def _make_ctx(self, tmpdir: Path, enable_audio_llm: bool = False) -> TaskContext:
+        models_cfg = ModelsConfig(
+            tts_cache_dir=str(tmpdir / "tts_cache"),
+            audio_llm=AudioLLMConfig(enabled=enable_audio_llm),
+        )
+        llm_router, tts_router, aligner, audio_llm = build_providers(
+            models_cfg, mock=True, sample_rate=16000
+        )
+        return TaskContext(
+            output_dir=tmpdir / "out",
+            llm_router=llm_router,
+            tts_router=tts_router,
+            aligner=aligner,
+            audio_llm=audio_llm,
+        )
+
+    def test_all_10_patterns_bilingual(self) -> None:
+        """Verify all 10 full-duplex patterns render cleanly in both ZH and EN with valid stereo WAVs."""
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                tmpdir = Path(td)
+                cfg = FullDuplexConfig()
+                cfg.acoustic.aec_echo_prob = 0.5
+                cfg.qc.audio_llm_sample_rate = 1.0
+                ctx = self._make_ctx(tmpdir, enable_audio_llm=True)
+                renderer = FullDuplexRenderer(
+                    cfg=cfg,
+                    tts_router=ctx.tts_router,
+                    aligner=ctx.aligner,
+                    voice_bank=VoiceBank.from_jsonl(None),
+                )
+
+                for lang in ("zh", "en"):
+                    for idx, pattern in enumerate(PATTERN_EVENTS.keys()):
+                        sample_id = f"{lang}_{pattern}"
+                        plan = DialoguePlan(
+                            sample_id=sample_id,
+                            seed=100 + idx,
+                            language=lang,  # type: ignore[arg-type]
+                            pattern=pattern,  # type: ignore[arg-type]
+                            scenario="test_scenario",
+                            user_persona="user",
+                            assistant_persona="assistant",
+                            planned_events=PATTERN_EVENTS[pattern],
+                        )
+                        script = await generate_dialogue_script(plan, ctx.llm_router)
+                        sample = await renderer.render_sample(script, ctx.output_dir / "audio")
+                        qc = await evaluate_sample(
+                            sample, cfg.qc, audio_llm=ctx.audio_llm, base_dir=ctx.output_dir
+                        )
+
+                        self.assertTrue(qc.passed, f"{sample_id} failed QC: {qc.reasons}")
+                        self.assertIsNotNone(qc.audio_llm_score)
+                        self.assertFalse(Path(sample.stereo_audio.path).is_absolute())
+
+                        stereo, sr = load_wav(ctx.output_dir / sample.stereo_audio.path)
+                        self.assertEqual(sr, 16000)
+                        self.assertEqual(stereo.ndim, 2)
+                        self.assertEqual(stereo.shape[1], 2)
+
+                        # User channel must have continuous non-zero ambient floor (no digital zero shortcut)
+                        self.assertGreater(rms_dbfs(stereo[:, 0]), -55.0)
+                        self.assertLessEqual(float(np.max(np.abs(stereo))), 0.995)
+
+                        # Pattern-specific structural invariants
+                        if pattern in ("barge_in_correction", "barge_in_pivot", "barge_in_stop"):
+                            interrupted = [e for e in sample.events if e.interrupted]
+                            self.assertGreaterEqual(len(interrupted), 1, f"{sample_id} missing barge-in event")
+                            ev = interrupted[0]
+                            self.assertIsNotNone(ev.interrupt_anchor_ms)
+                            self.assertGreater(ev.end_ms, ev.interrupt_anchor_ms or 0)
+                            self.assertTrue(ev.actual_spoken_text)
+                            self.assertLessEqual(len(ev.actual_spoken_text), len(ev.full_text))
+
+                        if pattern == "user_hesitation_hold":
+                            pauses = [e for e in sample.events if e.event_type == "hesitation_pause_hold"]
+                            self.assertEqual(len(pauses), 1)
+                            p0, p1 = pauses[0].start_ms, pauses[0].end_ms
+                            self.assertGreaterEqual(p1 - p0, cfg.acoustic.hesitation_pause_ms[0])
+                            # Assistant must remain silent during user's hesitation pause
+                            asst_events = [e for e in sample.events if e.track == "assistant"]
+                            for ae in asst_events:
+                                self.assertFalse(ae.start_ms < p1 and ae.end_ms > p0)
+
+                        if pattern == "user_backchannel":
+                            bcs = [e for e in sample.events if e.event_type == "user_backchannel_clip"]
+                            self.assertGreaterEqual(len(bcs), 1)
+                            # Assistant must NOT be marked interrupted
+                            self.assertFalse(any(e.interrupted for e in sample.events))
+
+                        if pattern == "double_start":
+                            yields = [e for e in sample.events if e.event_type == "double_start_yield"]
+                            self.assertEqual(len(yields), 1)
+                            self.assertTrue(yields[0].interrupted)
+
+        asyncio.run(_run())
+
+    def test_staged_pipeline_and_resume(self) -> None:
+        """Verify Stage 1 -> Stage 2/3 -> Stage 4 separation and crash-safe resume."""
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                tmpdir = Path(td)
+                cfg = FullDuplexConfig(concurrency=4)
+                ctx = self._make_ctx(tmpdir)
+                task = FullDuplexTask(cfg)
+
+                # Stage 1: scripts
+                s1 = await task.run_stage1_scripts(num_samples=6, ctx=ctx, resume=True)
+                self.assertEqual(s1.succeeded, 6)
+                # Re-running Stage 1 with resume=True skips all 6
+                s1_again = await task.run_stage1_scripts(num_samples=6, ctx=ctx, resume=True)
+                self.assertEqual(s1_again.skipped_existing, 6)
+                self.assertEqual(s1_again.succeeded, 0)
+
+                # Stages 2 & 3: render from scripts.jsonl
+                s23 = await task.run_stage2_3_render(ctx=ctx, resume=True)
+                self.assertEqual(s23.succeeded, 6)
+
+                # Stage 4: QC into dataset.jsonl
+                s4 = await task.run_stage4_qc(ctx=ctx, resume=True)
+                self.assertEqual(s4.succeeded, 6)
+
+                lines = (ctx.output_dir / "dataset.jsonl").read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(len(lines), 6)
+                sample = DuplexSample.model_validate(json.loads(lines[0]))
+                self.assertTrue((ctx.output_dir / sample.stereo_audio.path).exists())
+                self.assertIsNotNone(sample.mono_audio)
+                self.assertTrue((ctx.output_dir / sample.mono_audio.path).exists())
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

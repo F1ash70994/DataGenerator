@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+from typing import Literal
+
+from datagen.core.config import FullDuplexConfig
+from datagen.core.schema import EventType, PatternType
+
+ZH_SCENARIOS = [
+    ("机票高铁预订", "赶时间的商务旅客，说话直爽", "专业耐心的语音出行助手"),
+    ("智能家居控制", "下班在家的年轻用户，口语随意", "响应迅速的家庭语音助手"),
+    ("电商与会员客服", "想快速弄清优惠和退换规则的买家", "礼貌清晰的智能客服"),
+    ("日常百科与生活查询", "一边做事一边随口提问的用户", "简洁友好的全双工助手"),
+    ("会议日程与待办整理", "正在通勤、一边想一边安排工作的职场人", "干练高效的个人助理"),
+    ("周末旅行与美食规划", "打算带家人短途出游的用户，边聊边调整想法", "热情贴心的旅行顾问"),
+]
+
+EN_SCENARIOS = [
+    ("Travel & Hotel Booking", "Busy traveler speaking casually", "Helpful, concise voice travel assistant"),
+    ("Smart Home Control", "User multitasking at home", "Fast, responsive home voice assistant"),
+    ("Customer Support & Billing", "Customer wanting quick answers on a subscription", "Polite, clear voice support agent"),
+    ("Daily Assistant & Reminders", "Commuter setting reminders and checking weather", "Friendly full-duplex voice assistant"),
+    ("Work Schedule & Meeting Prep", "Product manager organizing tomorrow's standup", "Efficient executive voice assistant"),
+    ("Weekend Trip & Restaurant Planning", "User brainstorming a weekend getaway aloud", "Warm, natural voice concierge"),
+]
+
+BACKCHANNEL_POOL: dict[str, dict[str, list[str]]] = {
+    "zh": {
+        "user": ["嗯", "嗯嗯", "对", "明白", "好的", "哦哦", "有道理"],
+        "assistant": ["嗯嗯", "明白", "好的", "了解", "嗯"],
+    },
+    "en": {
+        "user": ["uh-huh", "yeah", "right", "got it", "mm-hmm", "okay"],
+        "assistant": ["mm-hmm", "got it", "sure", "right", "uh-huh"],
+    },
+}
+
+PATTERN_EVENTS: dict[PatternType, list[EventType]] = {
+    "low_latency_turn": ["normal", "normal"],
+    "user_hesitation_hold": ["user_hesitation", "normal"],
+    "barge_in_correction": ["normal", "barge_in_correction", "normal"],
+    "barge_in_pivot": ["normal", "barge_in_pivot", "normal"],
+    "barge_in_stop": ["normal", "barge_in_stop"],
+    "user_backchannel": ["normal", "user_backchannel", "normal"],
+    "noise_interference": ["normal", "noise_interference", "normal"],
+    "assistant_backchannel": ["assistant_backchannel", "normal"],
+    "double_start": ["normal", "double_start", "normal"],
+    "multi_turn_mixed": ["user_hesitation", "user_backchannel", "barge_in_pivot", "normal"],
+}
+
+
+@dataclass
+class DialoguePlan:
+    sample_id: str
+    seed: int
+    language: Literal["zh", "en"]
+    pattern: PatternType
+    scenario: str
+    user_persona: str
+    assistant_persona: str
+    planned_events: list[EventType]
+
+
+def sample_plan(idx: int, sample_id: str, cfg: FullDuplexConfig) -> DialoguePlan:
+    rng = random.Random(cfg.seed + idx * 10007)
+
+    langs = list(cfg.languages.keys())
+    lang_weights = [cfg.languages[k] for k in langs]
+    language: Literal["zh", "en"] = rng.choices(langs, weights=lang_weights, k=1)[0]
+
+    patterns = list(cfg.pattern_weights.keys())
+    p_weights = [cfg.pattern_weights[k] for k in patterns]
+    pattern: PatternType = rng.choices(patterns, weights=p_weights, k=1)[0]  # type: ignore[assignment]
+
+    pool = ZH_SCENARIOS if language == "zh" else EN_SCENARIOS
+    scenario, user_persona, assistant_persona = rng.choice(pool)
+    planned_events = list(PATTERN_EVENTS[pattern])
+
+    return DialoguePlan(
+        sample_id=sample_id,
+        seed=cfg.seed + idx * 10007,
+        language=language,
+        pattern=pattern,
+        scenario=scenario,
+        user_persona=user_persona,
+        assistant_persona=assistant_persona,
+        planned_events=planned_events,
+    )
+
+
+def build_script_messages(plan: DialoguePlan) -> list[dict[str, str]]:
+    """Build bilingual (ZH/EN) system + user prompts for strict JSON full-duplex script generation."""
+    if plan.language == "en":
+        return _build_en_messages(plan)
+    return _build_zh_messages(plan)
+
+
+def _pattern_rule_zh(pattern: PatternType) -> str:
+    rules: dict[PatternType, str] = {
+        "low_latency_turn": (
+            "生成 4 轮流畅、简洁、口语化的正常对话（user 与 assistant 交替），"
+            "每句都设 event_type='normal'。"
+        ),
+        "user_hesitation_hold": (
+            "生成 4 轮对话。第 1 轮必须是 user 说话，event_type='user_hesitation'，"
+            "模拟用户说到一半思考停顿，必须给出 hesitation_parts（长度为 2 的字符串列表，前段停在未说完处，后段接续说完），"
+            "例如 [\"我想订一张去\", \"嗯，下周三去上海的高铁票。\"]。助手等用户完全说完后在第 2 轮再回应。"
+        ),
+        "barge_in_correction": (
+            "生成 4 轮对话：第 1 轮 user 提问；第 2 轮 assistant 开始详细回复（30~55字），"
+            "必须将第 2 轮拆为 spoken_prefix（被打断前已说出的部分，约占45%~65%，语义连贯但尚未说完）"
+            "和 unspoken_suffix（原本想说但没说完的后半句），且 text 必须等于 spoken_prefix + unspoken_suffix；"
+            "第 3 轮 user 设 event_type='barge_in_correction'，紧扣 spoken_prefix 中途纠正或改口；"
+            "第 4 轮 assistant 立刻承接纠正后的新需求回复。"
+        ),
+        "barge_in_pivot": (
+            "生成 4 轮对话：第 1 轮 user 提问；第 2 轮 assistant 开始长段介绍（35~60字），"
+            "必须拆为 spoken_prefix 和 unspoken_suffix（text = spoken_prefix + unspoken_suffix）；"
+            "第 3 轮 user 设 event_type='barge_in_pivot'，听到中途立刻插话追问细节或直接切换话题；"
+            "第 4 轮 assistant 顺着用户的新问题直接作答。"
+        ),
+        "barge_in_stop": (
+            "生成 4 轮对话：第 1 轮 user 请求播报/解释较长内容；第 2 轮 assistant 长段输出（35~60字），"
+            "必须拆为 spoken_prefix 和 unspoken_suffix（text = spoken_prefix + unspoken_suffix）；"
+            "第 3 轮 user 设 event_type='barge_in_stop'，直接叫停（如“停一下不用念了”“好了我知道了”）；"
+            "第 4 轮 assistant 极简确认停止（5~10字）。"
+        ),
+        "user_backchannel": (
+            "生成 3~4 轮对话：第 2 轮 assistant 做较完整的说明（35~60字），设 event_type='user_backchannel'，"
+            "并在该轮 backchannels 字段填 1~2 条 user 的简短附和（如 {\"speaker\":\"user\",\"text\":\"嗯\",\"trigger_ratio\":0.45}），"
+            "注意 assistant 不能停顿，要完整把整段话说完。"
+        ),
+        "noise_interference": (
+            "生成 3~4 轮对话：第 2 轮 assistant 正常完整回复（30~50字），设 event_type='noise_interference'，"
+            "且设置 inject_noise=true, noise_trigger_ratio=0.45，模拟用户麦克风出现环境噪声但助手不受干扰继续说完。"
+        ),
+        "assistant_backchannel": (
+            "生成 2~4 轮对话：第 1 轮 user 做较长口语叙述（35~65字），设 event_type='assistant_backchannel'，"
+            "并在该轮 backchannels 字段填 1~2 条 assistant 倾听附和（如 {\"speaker\":\"assistant\",\"text\":\"嗯嗯\",\"trigger_ratio\":0.45}）；"
+            "第 2 轮 assistant 再正式给出完整回应。"
+        ),
+        "double_start": (
+            "生成 5 轮对话：前 2 轮正常完成一个小任务；第 3 轮 assistant（event_type='double_start'）主动开口追问，"
+            "第 4 轮 user（event_type='double_start'）几乎同时开口提出新要求（后续音频渲染时助手会礼让闭嘴）；"
+            "第 5 轮 assistant 顺着第 4 轮 user 的话正常回复。"
+        ),
+        "multi_turn_mixed": (
+            "生成 6 轮自然复合全双工对话，依次融合：第 1 轮 user_hesitation（带 hesitation_parts）；"
+            "第 2 轮 assistant 完整回答并带 1 条 user backchannel（event_type='user_backchannel'）；"
+            "第 3 轮 user 正常追问；第 4 轮 assistant 较长回答并拆分 spoken_prefix + unspoken_suffix；"
+            "第 5 轮 user 设 event_type='barge_in_pivot' 中途插话打断；第 6 轮 assistant 自然承接。"
+        ),
+    }
+    return rules[pattern]
+
+
+def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
+    system = (
+        "你是一位专业的多模态全双工语音对话数据编剧。\n"
+        "请严格输出合法的 JSON 对象，格式为 {\"turns\": [...]}，不要输出任何额外解释或 Markdown 标记。\n"
+        "所有台词必须高度口语化、自然真实，适合直接送给 TTS 朗读（不要出现括号动作描写、表情符号、列表编号，数字尽量写成口语汉字）。\n"
+        "每个 turn 对象允许字段：turn_id (int), speaker ('user'|'assistant'), event_type, text, "
+        "spoken_prefix (可选), unspoken_suffix (可选), hesitation_parts (可选 string 列表), "
+        "backchannels (可选列表，元素含 speaker, text, trigger_ratio), inject_noise (可选 bool), noise_trigger_ratio (可选 float)。"
+    )
+    user = (
+        f"LANGUAGE: zh\n"
+        f"PATTERN: {plan.pattern}\n"
+        f"场景：{plan.scenario}\n"
+        f"用户人设：{plan.user_persona}\n"
+        f"助手人设：{plan.assistant_persona}\n"
+        f"具体编排要求：{_pattern_rule_zh(plan.pattern)}\n"
+        "请直接输出 JSON："
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _pattern_rule_en(pattern: PatternType) -> str:
+    rules: dict[PatternType, str] = {
+        "low_latency_turn": (
+            "Generate 4 concise, natural spoken turns alternating user and assistant, all with event_type='normal'."
+        ),
+        "user_hesitation_hold": (
+            "Generate 4 turns. Turn 1 must be user with event_type='user_hesitation' and hesitation_parts "
+            "(a 2-string list split mid-thought, e.g. [\"I want to book a table for\", \"uh, four people this Friday evening.\"]). "
+            "Assistant waits until the user finishes and responds in Turn 2."
+        ),
+        "barge_in_correction": (
+            "Generate 4 turns: Turn 1 user asks a question; Turn 2 assistant gives a detailed reply (20-38 words) "
+            "and MUST split it into spoken_prefix (first 45%-65%, mid-sentence) and unspoken_suffix (remaining words) "
+            "such that text == spoken_prefix + unspoken_suffix; Turn 3 user has event_type='barge_in_correction' "
+            "correcting or changing a detail from spoken_prefix; Turn 4 assistant immediately adapts and answers."
+        ),
+        "barge_in_pivot": (
+            "Generate 4 turns: Turn 1 user asks a question; Turn 2 assistant gives a longer reply (22-40 words) "
+            "split into spoken_prefix and unspoken_suffix (text == spoken_prefix + unspoken_suffix); "
+            "Turn 3 user has event_type='barge_in_pivot' interrupting to ask a follow-up or switch topics; "
+            "Turn 4 assistant smoothly answers the new request."
+        ),
+        "barge_in_stop": (
+            "Generate 4 turns: Turn 1 user asks for a briefing/readout; Turn 2 assistant gives a longer reply (22-40 words) "
+            "split into spoken_prefix and unspoken_suffix (text == spoken_prefix + unspoken_suffix); "
+            "Turn 3 user has event_type='barge_in_stop' telling the assistant to stop; "
+            "Turn 4 assistant gives a very brief acknowledgement (2-5 words)."
+        ),
+        "user_backchannel": (
+            "Generate 3-4 turns: Turn 2 assistant gives a complete explanation (22-40 words) with event_type='user_backchannel' "
+            "and 1-2 short user backchannels in `backchannels` (e.g. {\"speaker\":\"user\",\"text\":\"uh-huh\",\"trigger_ratio\":0.45}). "
+            "Assistant finishes uninterrupted."
+        ),
+        "noise_interference": (
+            "Generate 3-4 turns: Turn 2 assistant gives a complete reply (20-35 words) with event_type='noise_interference', "
+            "inject_noise=true, noise_trigger_ratio=0.45, continuing unaffected."
+        ),
+        "assistant_backchannel": (
+            "Generate 2-4 turns: Turn 1 user gives a longer spoken request (25-45 words) with event_type='assistant_backchannel' "
+            "and 1-2 short assistant backchannels (e.g. {\"speaker\":\"assistant\",\"text\":\"mm-hmm\",\"trigger_ratio\":0.45}); "
+            "Turn 2 assistant gives a helpful reply."
+        ),
+        "double_start": (
+            "Generate 5 turns: Turns 1-2 finish a quick request; Turn 3 assistant (event_type='double_start') starts a proactive follow-up; "
+            "Turn 4 user (event_type='double_start') starts speaking almost simultaneously with a new request (assistant will yield); "
+            "Turn 5 assistant responds naturally to Turn 4."
+        ),
+        "multi_turn_mixed": (
+            "Generate 6 natural turns combining: Turn 1 user_hesitation (with hesitation_parts); "
+            "Turn 2 assistant full answer with event_type='user_backchannel' and 1 user backchannel; "
+            "Turn 3 normal user follow-up; Turn 4 longer assistant reply with spoken_prefix + unspoken_suffix; "
+            "Turn 5 user event_type='barge_in_pivot' interrupting Turn 4; Turn 6 assistant adapting cleanly."
+        ),
+    }
+    return rules[pattern]
+
+
+def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
+    system = (
+        "You are an expert spoken dialogue scriptwriter for full-duplex speech AI.\n"
+        "Return ONLY a valid JSON object of the form {\"turns\": [...]} with no markdown fences or commentary.\n"
+        "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points; spell out numbers naturally).\n"
+        "Allowed fields per turn: turn_id (int), speaker ('user'|'assistant'), event_type, text, "
+        "spoken_prefix (optional), unspoken_suffix (optional), hesitation_parts (optional list of 2 strings), "
+        "backchannels (optional list of {speaker, text, trigger_ratio}), inject_noise (optional bool), noise_trigger_ratio (optional float)."
+    )
+    user = (
+        f"LANGUAGE: en\n"
+        f"PATTERN: {plan.pattern}\n"
+        f"Scenario: {plan.scenario}\n"
+        f"User persona: {plan.user_persona}\n"
+        f"Assistant persona: {plan.assistant_persona}\n"
+        f"Requirements: {_pattern_rule_en(plan.pattern)}\n"
+        "Output JSON directly:"
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]

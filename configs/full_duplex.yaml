@@ -1,0 +1,51 @@
+task: full_duplex
+seed: 42
+concurrency: 16
+
+# 中英文语言配比（改这里即可调整中英比例，Prompt/音色/Backchannel 词库自动联动）
+languages:
+  zh: 0.7
+  en: 0.3
+
+# 10 种全双工数据样式配比（覆盖“有效打断”与“抗误打断/防抢话”负样本）
+pattern_weights:
+  low_latency_turn: 0.15
+  user_hesitation_hold: 0.15
+  barge_in_correction: 0.12
+  barge_in_pivot: 0.10
+  barge_in_stop: 0.05
+  user_backchannel: 0.12
+  noise_interference: 0.08
+  assistant_backchannel: 0.05
+  double_start: 0.03
+  multi_turn_mixed: 0.15
+
+# 音色库路径（为空时使用内置默认中英文音色配置）
+voices_jsonl: configs/voices.example.jsonl
+
+# 声学渲染与时间轴参数（修改后可直接重跑 Stage 3，无需重新合成 TTS）
+acoustic:
+  sample_rate: 16000
+  export_mono_mix: true
+  normal_turn_gap_ms: [150, 400]
+  hesitation_pause_ms: [650, 1450]
+  barge_in_reaction_ms: [150, 350]
+  barge_in_fade_out_ms: [45, 85]
+  double_start_offset_ms: [20, 180]
+  double_start_yield_ms: [250, 550]
+  backchannel_gain_db: [-6.0, -3.0]
+  ambient_noise_dbfs: [-44.0, -35.0]
+  noise_dir: null
+  aec_echo_prob: 0.2
+  aec_echo_attenuation_db: [18.0, 28.0]
+  aec_echo_delay_ms: [20, 60]
+  speech_target_dbfs: -20.0
+
+# 质检阈值
+qc:
+  min_duration_ms: 2000
+  max_duration_ms: 150000
+  max_peak_abs: 0.995
+  min_speech_rms_dbfs: -42.0
+  audio_llm_sample_rate: 0.0
+  audio_llm_min_score: 3.5

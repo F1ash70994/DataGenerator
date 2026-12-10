@@ -1,0 +1,478 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from datagen.audio.ops import (
+    apply_aec_echo_leakage,
+    cut_with_fade_out,
+    generate_ambient_noise,
+    generate_transient_noise,
+    normalize_rms,
+    resample,
+    save_wav,
+    soft_limit,
+    trim_silence,
+)
+from datagen.audio.timeline import Timeline
+from datagen.core.config import FullDuplexConfig
+from datagen.core.schema import (
+    AudioMeta,
+    DialogueScript,
+    DuplexSample,
+    RenderedEvent,
+    TurnSpec,
+    VoiceProfile,
+)
+from datagen.providers.aligner import find_prefix_end_ms, slice_text_until_ms
+from datagen.providers.base import AlignerProvider, AudioBuffer, TTSProvider, WeightedRouter
+
+_BARGE_IN_TYPES = {"barge_in_correction", "barge_in_pivot", "barge_in_stop"}
+
+_DEFAULT_VOICES = [
+    VoiceProfile(voice_id="zh_asst_01", language="zh", gender="female", role_hint="assistant", speaker_name="Vivian"),
+    VoiceProfile(voice_id="zh_user_01", language="zh", gender="male", role_hint="user", speaker_name="Uncle_Fu"),
+    VoiceProfile(voice_id="zh_user_02", language="zh", gender="female", role_hint="user", speaker_name="Serena"),
+    VoiceProfile(voice_id="en_asst_01", language="en", gender="female", role_hint="assistant", speaker_name="Vivian"),
+    VoiceProfile(voice_id="en_user_01", language="en", gender="male", role_hint="user", speaker_name="Aiden"),
+    VoiceProfile(voice_id="en_user_02", language="en", gender="female", role_hint="user", speaker_name="Serena"),
+]
+
+
+class VoiceBank:
+    """Loads bilingual speaker voice profiles and assigns consistent user/assistant voices per dialogue."""
+
+    def __init__(self, voices: list[VoiceProfile]) -> None:
+        self.voices = voices or list(_DEFAULT_VOICES)
+
+    @classmethod
+    def from_jsonl(cls, path: str | Path | None) -> VoiceBank:
+        if not path:
+            return cls(list(_DEFAULT_VOICES))
+        p = Path(path)
+        if not p.exists():
+            return cls(list(_DEFAULT_VOICES))
+        loaded: list[VoiceProfile] = []
+        with p.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    loaded.append(VoiceProfile.model_validate(json.loads(line)))
+        return cls(loaded or list(_DEFAULT_VOICES))
+
+    def pick_pair(self, language: str, rng: random.Random) -> tuple[VoiceProfile, VoiceProfile]:
+        lang_pool = [v for v in self.voices if v.language in (language, "bilingual")] or self.voices
+        asst_pool = [v for v in lang_pool if v.role_hint in ("assistant", "any")] or lang_pool
+        user_pool = [v for v in lang_pool if v.role_hint in ("user", "any")] or lang_pool
+
+        asst = rng.choice(asst_pool)
+        # Prefer a distinct voice for user vs assistant
+        distinct_users = [v for v in user_pool if v.voice_id != asst.voice_id]
+        user = rng.choice(distinct_users or user_pool)
+        return user, asst
+
+
+class FullDuplexRenderer:
+    """Stages 2 & 3: Concurrent TTS synthesis -> Alignment -> Dual-Channel Timeline Rendering."""
+
+    def __init__(
+        self,
+        cfg: FullDuplexConfig,
+        tts_router: WeightedRouter[TTSProvider],
+        aligner: AlignerProvider,
+        voice_bank: VoiceBank,
+    ) -> None:
+        self.cfg = cfg
+        self.tts_router = tts_router
+        self.aligner = aligner
+        self.voice_bank = voice_bank
+
+    async def _synth_clip(
+        self,
+        text: str,
+        voice: VoiceProfile,
+        language: str,
+        rng: random.Random,
+        style_instruct: str | None = None,
+    ) -> tuple[AudioBuffer, str]:
+        provider = self.tts_router.pick(rng=rng, preferred_name=voice.tts_provider)
+        raw = await provider.synthesize(
+            text=text,
+            voice=voice,
+            language=language,
+            style_instruct=style_instruct,
+        )
+        sr = self.cfg.acoustic.sample_rate
+        wav = resample(raw.samples, raw.sample_rate, sr)
+        wav = trim_silence(wav, sr, threshold=0.006, pad_ms=25)
+        wav = normalize_rms(wav, target_dbfs=self.cfg.acoustic.speech_target_dbfs)
+        return AudioBuffer(samples=wav, sample_rate=sr), provider.name
+
+    async def render_sample(
+        self,
+        script: DialogueScript,
+        audio_dir: Path,
+    ) -> DuplexSample:
+        rng = random.Random(script.seed + 31337)
+        ac = self.cfg.acoustic
+        sr = ac.sample_rate
+
+        user_voice, asst_voice = self.voice_bank.pick_pair(script.language, rng)
+
+        # ---- Stage 2: Synthesize all turns & backchannels concurrently ----
+        synth_tasks: dict[str, Any] = {}
+        for turn in script.turns:
+            voice = user_voice if turn.speaker == "user" else asst_voice
+            if turn.event_type == "user_hesitation" and turn.hesitation_parts and len(turn.hesitation_parts) >= 2:
+                for p_idx, part in enumerate(turn.hesitation_parts):
+                    key = f"turn_{turn.turn_id}_part_{p_idx}"
+                    synth_tasks[key] = self._synth_clip(
+                        part, voice, script.language, rng, turn.style_instruct
+                    )
+            else:
+                key = f"turn_{turn.turn_id}"
+                synth_tasks[key] = self._synth_clip(
+                    turn.text, voice, script.language, rng, turn.style_instruct
+                )
+
+            for bc_idx, bc in enumerate(turn.backchannels):
+                bc_voice = user_voice if bc.speaker == "user" else asst_voice
+                bc_key = f"turn_{turn.turn_id}_bc_{bc_idx}"
+                synth_tasks[bc_key] = self._synth_clip(
+                    bc.text, bc_voice, script.language, rng
+                )
+
+        keys = list(synth_tasks.keys())
+        results = await asyncio.gather(*[synth_tasks[k] for k in keys])
+        clips: dict[str, tuple[AudioBuffer, str]] = dict(zip(keys, results))
+
+        # ---- Stage 3: Millisecond-accurate dual-channel timeline placement ----
+        timeline = Timeline(sample_rate=sr)
+        events: list[RenderedEvent] = []
+        cursor_ms = rng.randint(150, 350)  # natural leading room tone before first turn
+
+        turns = script.turns
+        i = 0
+        while i < len(turns):
+            turn = turns[i]
+            voice = user_voice if turn.speaker == "user" else asst_voice
+
+            # Case A: Double-Start collision (assistant & user start simultaneously, assistant yields)
+            if (
+                i + 1 < len(turns)
+                and turn.speaker == "assistant"
+                and turn.event_type == "double_start"
+                and turns[i + 1].speaker == "user"
+                and turns[i + 1].event_type == "double_start"
+            ):
+                asst_turn = turn
+                user_turn = turns[i + 1]
+                asst_buf, asst_prov = clips[f"turn_{asst_turn.turn_id}"]
+                user_buf, user_prov = clips[f"turn_{user_turn.turn_id}"]
+
+                offset_ms = rng.randint(*ac.double_start_offset_ms)
+                yield_ms = min(asst_buf.duration_ms, rng.randint(*ac.double_start_yield_ms))
+                fade_ms = rng.randint(*ac.barge_in_fade_out_ms)
+
+                asst_ts = await self.aligner.align(asst_buf, asst_turn.text, script.language)
+                asst_cut = cut_with_fade_out(asst_buf.samples, sr, cutoff_ms=yield_ms, fade_out_ms=fade_ms)
+                actual_asst_text = slice_text_until_ms(asst_ts, yield_ms)
+
+                asst_start = cursor_ms
+                user_start = cursor_ms + offset_ms
+
+                a0, a1 = timeline.add_clip("assistant", asst_cut, start_ms=asst_start)
+                u0, u1 = timeline.add_clip("user", user_buf.samples, start_ms=user_start)
+
+                events.append(
+                    RenderedEvent(
+                        turn_id=asst_turn.turn_id,
+                        track="assistant",
+                        event_type="double_start_yield",
+                        start_ms=a0,
+                        end_ms=a1,
+                        full_text=asst_turn.text,
+                        actual_spoken_text=actual_asst_text,
+                        interrupted=True,
+                        interrupt_anchor_ms=user_start,
+                        reaction_delay_ms=max(0, a1 - user_start),
+                        fade_out_ms=fade_ms,
+                        tts_provider=asst_prov,
+                        voice_id=asst_voice.voice_id,
+                    )
+                )
+                events.append(
+                    RenderedEvent(
+                        turn_id=user_turn.turn_id,
+                        track="user",
+                        event_type="double_start",
+                        start_ms=u0,
+                        end_ms=u1,
+                        full_text=user_turn.text,
+                        actual_spoken_text=user_turn.text,
+                        tts_provider=user_prov,
+                        voice_id=user_voice.voice_id,
+                    )
+                )
+                cursor_ms = max(a1, u1) + rng.randint(*ac.normal_turn_gap_ms)
+                i += 2
+                continue
+
+            # Case B: Valid Barge-In (Assistant turn interrupted mid-sentence by next User turn)
+            if (
+                i + 1 < len(turns)
+                and turn.speaker == "assistant"
+                and turns[i + 1].speaker == "user"
+                and turns[i + 1].event_type in _BARGE_IN_TYPES
+            ):
+                asst_turn = turn
+                user_turn = turns[i + 1]
+                asst_buf, asst_prov = clips[f"turn_{asst_turn.turn_id}"]
+                user_buf, user_prov = clips[f"turn_{user_turn.turn_id}"]
+
+                # Align full sentence (synthesized whole for natural non-final prosody)
+                asst_ts = await self.aligner.align(asst_buf, asst_turn.text, script.language)
+                prefix = asst_turn.spoken_prefix or asst_turn.text[: max(1, len(asst_turn.text) // 2)]
+                anchor_rel_ms = find_prefix_end_ms(asst_ts, prefix, asst_buf.duration_ms)
+                # Clamp anchor safely inside utterance
+                anchor_rel_ms = max(250, min(anchor_rel_ms, max(250, asst_buf.duration_ms - 250)))
+
+                reaction_ms = rng.randint(*ac.barge_in_reaction_ms)
+                fade_ms = rng.randint(*ac.barge_in_fade_out_ms)
+                cutoff_rel_ms = min(asst_buf.duration_ms, anchor_rel_ms + reaction_ms)
+
+                asst_cut = cut_with_fade_out(
+                    asst_buf.samples, sr, cutoff_ms=cutoff_rel_ms, fade_out_ms=fade_ms
+                )
+                actual_asst_text = slice_text_until_ms(asst_ts, cutoff_rel_ms)
+
+                asst_start = cursor_ms
+                user_start = asst_start + anchor_rel_ms
+
+                a0, a1 = timeline.add_clip("assistant", asst_cut, start_ms=asst_start)
+                u0, u1 = timeline.add_clip("user", user_buf.samples, start_ms=user_start)
+
+                events.append(
+                    RenderedEvent(
+                        turn_id=asst_turn.turn_id,
+                        track="assistant",
+                        event_type="interrupted_turn",
+                        start_ms=a0,
+                        end_ms=a1,
+                        full_text=asst_turn.text,
+                        actual_spoken_text=actual_asst_text,
+                        interrupted=True,
+                        interrupt_anchor_ms=user_start,
+                        reaction_delay_ms=reaction_ms,
+                        fade_out_ms=fade_ms,
+                        tts_provider=asst_prov,
+                        voice_id=asst_voice.voice_id,
+                    )
+                )
+                events.append(
+                    RenderedEvent(
+                        turn_id=user_turn.turn_id,
+                        track="user",
+                        event_type=user_turn.event_type,
+                        start_ms=u0,
+                        end_ms=u1,
+                        full_text=user_turn.text,
+                        actual_spoken_text=user_turn.text,
+                        tts_provider=user_prov,
+                        voice_id=user_voice.voice_id,
+                    )
+                )
+                cursor_ms = max(a1, u1) + rng.randint(*ac.normal_turn_gap_ms)
+                i += 2
+                continue
+
+            # Case C: User Intra-Turn Hesitation (Assistant holds silence across pause)
+            if turn.event_type == "user_hesitation" and turn.hesitation_parts and len(turn.hesitation_parts) >= 2:
+                pause_ms = turn.hesitation_pause_ms or rng.randint(*ac.hesitation_pause_ms)
+                turn_start = cursor_ms
+                part_cursor = cursor_ms
+                used_prov: str | None = None
+
+                for p_idx, part_text in enumerate(turn.hesitation_parts):
+                    p_buf, used_prov = clips[f"turn_{turn.turn_id}_part_{p_idx}"]
+                    p0, p1 = timeline.add_clip("user", p_buf.samples, start_ms=part_cursor)
+                    if p_idx == 0:
+                        turn_start = p0
+                    part_cursor = p1
+                    if p_idx < len(turn.hesitation_parts) - 1:
+                        events.append(
+                            RenderedEvent(
+                                turn_id=turn.turn_id,
+                                track="user",
+                                event_type="hesitation_pause_hold",
+                                start_ms=p1,
+                                end_ms=p1 + pause_ms,
+                                full_text="",
+                                actual_spoken_text="",
+                                voice_id=voice.voice_id,
+                            )
+                        )
+                        part_cursor += pause_ms
+
+                events.append(
+                    RenderedEvent(
+                        turn_id=turn.turn_id,
+                        track="user",
+                        event_type="user_hesitation",
+                        start_ms=turn_start,
+                        end_ms=part_cursor,
+                        full_text=turn.text,
+                        actual_spoken_text=turn.text,
+                        tts_provider=used_prov,
+                        voice_id=voice.voice_id,
+                    )
+                )
+                cursor_ms = part_cursor + rng.randint(*ac.normal_turn_gap_ms)
+                i += 1
+                continue
+
+            # Case D: Standard turn (+ optional non-interrupting backchannels / noise interference)
+            buf, prov = clips[f"turn_{turn.turn_id}"]
+            t0, t1 = timeline.add_clip(turn.speaker, buf.samples, start_ms=cursor_ms)
+            turn_dur = max(1, t1 - t0)
+
+            events.append(
+                RenderedEvent(
+                    turn_id=turn.turn_id,
+                    track=turn.speaker,
+                    event_type=turn.event_type,
+                    start_ms=t0,
+                    end_ms=t1,
+                    full_text=turn.text,
+                    actual_spoken_text=turn.text,
+                    tts_provider=prov,
+                    voice_id=voice.voice_id,
+                )
+            )
+
+            # Overlay non-interrupting backchannels on the listener track
+            for bc_idx, bc in enumerate(turn.backchannels):
+                bc_buf, bc_prov = clips[f"turn_{turn.turn_id}_bc_{bc_idx}"]
+                bc_voice = user_voice if bc.speaker == "user" else asst_voice
+                bc_start = t0 + int(turn_dur * bc.trigger_ratio)
+                bc_gain = rng.uniform(*ac.backchannel_gain_db)
+                b0, b1 = timeline.add_clip(
+                    bc.speaker, bc_buf.samples, start_ms=bc_start, gain_db=bc_gain
+                )
+                events.append(
+                    RenderedEvent(
+                        turn_id=turn.turn_id,
+                        track=bc.speaker,
+                        event_type=f"{bc.speaker}_backchannel_clip",
+                        start_ms=b0,
+                        end_ms=b1,
+                        full_text=bc.text,
+                        actual_spoken_text=bc.text,
+                        tts_provider=bc_prov,
+                        voice_id=bc_voice.voice_id,
+                    )
+                )
+
+            # Overlay transient non-speech noise on User mic while Assistant continues uninterrupted
+            if turn.inject_noise:
+                ratio = turn.noise_trigger_ratio if turn.noise_trigger_ratio is not None else 0.45
+                noise_dur = rng.randint(250, 650)
+                noise_dbfs = ac.speech_target_dbfs - rng.uniform(3.0, 10.0)
+                noise_wav = generate_transient_noise(
+                    noise_dur, sr, target_dbfs=noise_dbfs, rng=rng, noise_dir=ac.noise_dir
+                )
+                n_start = t0 + int(turn_dur * ratio)
+                n0, n1 = timeline.add_clip("user", noise_wav, start_ms=n_start)
+                events.append(
+                    RenderedEvent(
+                        turn_id=turn.turn_id,
+                        track="noise",
+                        event_type="transient_noise_interference",
+                        start_ms=n0,
+                        end_ms=n1,
+                    )
+                )
+
+            cursor_ms = t1 + rng.randint(*ac.normal_turn_gap_ms)
+            i += 1
+
+        # ---- Render Dual-Channel Stereo: Ch0 = User, Ch1 = Assistant ----
+        stereo = timeline.render_tracks(["user", "assistant"], tail_ms=300)
+        user_ch = stereo[:, 0]
+        asst_ch = stereo[:, 1]
+
+        # 1. Add continuous non-zero ambient noise floor to User track (eliminates digital-zero shortcut)
+        ambient_db = round(rng.uniform(*ac.ambient_noise_dbfs), 2)
+        ambient = generate_ambient_noise(
+            len(user_ch), sr, target_dbfs=ambient_db, rng=rng, noise_dir=ac.noise_dir
+        )
+        user_ch = user_ch + ambient
+
+        # 2. Optionally simulate speakerphone AEC residual echo from Assistant -> User
+        has_aec = rng.random() < ac.aec_echo_prob
+        if has_aec:
+            att_db = rng.uniform(*ac.aec_echo_attenuation_db)
+            delay_ms = rng.randint(*ac.aec_echo_delay_ms)
+            user_ch = apply_aec_echo_leakage(
+                user_ch, asst_ch, sr, attenuation_db=att_db, delay_ms=delay_ms
+            )
+
+        user_ch = soft_limit(user_ch, ceiling=0.98)
+        asst_ch = soft_limit(asst_ch, ceiling=0.98)
+        final_stereo = np.stack([user_ch, asst_ch], axis=1).astype(np.float32)
+
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        stereo_path = audio_dir / f"{script.sample_id}_stereo.wav"
+        save_wav(stereo_path, final_stereo, sr)
+
+        # Store portable relative paths (e.g. "audio/fd_000000_stereo.wav") so datasets can move across servers
+        base_dir = audio_dir.parent
+        try:
+            stereo_rel = stereo_path.relative_to(base_dir).as_posix()
+        except ValueError:
+            stereo_rel = stereo_path.as_posix()
+
+        duration_ms = int(round(len(final_stereo) * 1000.0 / sr))
+        mono_meta: AudioMeta | None = None
+        if ac.export_mono_mix:
+            mono = soft_limit(0.5 * (user_ch + asst_ch), ceiling=0.98)
+            mono_path = audio_dir / f"{script.sample_id}_mono.wav"
+            save_wav(mono_path, mono, sr)
+            try:
+                mono_rel = mono_path.relative_to(base_dir).as_posix()
+            except ValueError:
+                mono_rel = mono_path.as_posix()
+            mono_meta = AudioMeta(
+                path=mono_rel,
+                sample_rate=sr,
+                channels=1,
+                duration_ms=duration_ms,
+            )
+
+        events.sort(key=lambda e: (e.start_ms, e.end_ms))
+
+        return DuplexSample(
+            sample_id=script.sample_id,
+            pattern=script.pattern,
+            language=script.language,
+            scenario=script.scenario,
+            user_voice_id=user_voice.voice_id,
+            assistant_voice_id=asst_voice.voice_id,
+            stereo_audio=AudioMeta(
+                path=stereo_rel,
+                sample_rate=sr,
+                channels=2,
+                duration_ms=duration_ms,
+            ),
+            mono_audio=mono_meta,
+            duration_ms=duration_ms,
+            has_aec_echo=has_aec,
+            ambient_noise_dbfs=ambient_db,
+            events=events,
+            script=script,
+        )

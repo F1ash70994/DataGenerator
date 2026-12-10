@@ -1,0 +1,61 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+.installed.cfg
+pip-wheel-metadata/
+build/
+dist/
+wheels/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Testing & linting caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Environment variables & local private configs
+.env
+.env.*
+!.env.example
+configs/*.local.yaml
+configs/*.local.yml
+configs/voices.jsonl
+
+# Generated datasets, caches, logs & large audio/model artifacts
+outputs/
+cache/
+data/
+logs/
+*.log
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.m4a
+*.tar
+*.tar.gz
+*.parquet
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+
+# Editors & OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,74 @@
+# 本地部署模型（双卡 H200）与外部 API 统一配置文件
+# 支持 ${ENV_VAR} 或 ${ENV_VAR:-default} 环境变量展开
+
+tts_cache_dir: cache/tts
+
+# 1. Text LLM 池（OpenAI 兼容协议：本地 vLLM/SGLang 与外部 API 无缝混用/切换）
+text_llms:
+  - name: local-qwen-vllm
+    base_url: http://127.0.0.1:8000/v1
+    api_key: EMPTY
+    model: Qwen3-32B
+    max_concurrency: 32
+    timeout_s: 90
+    temperature: 0.85
+    weight: 1.0
+
+  # 示例：按需启用外部大模型 API（与本地模型按 weight 混跑，或将本地 weight 设为 0）
+  # - name: external-deepseek
+  #   base_url: https://api.deepseek.com/v1
+  #   api_key: ${DEEPSEEK_API_KEY}
+  #   model: deepseek-chat
+  #   max_concurrency: 16
+  #   timeout_s: 90
+  #   temperature: 0.85
+  #   weight: 0.3
+
+# 2. TTS 模型池（支持多卡多端口负载均衡 + 多 TTS 模型按权重路由）
+tts_providers:
+  - name: local-qwen3-tts
+    kind: qwen3_tts
+    # 双卡 H200 可在 GPU1 起多个 Qwen3-TTS 服务端口自动负载均衡
+    endpoints:
+      - http://127.0.0.1:9001
+      - http://127.0.0.1:9002
+      - http://127.0.0.1:9003
+      - http://127.0.0.1:9004
+    api_key: EMPTY
+    model: Qwen3-TTS
+    # openai: POST {endpoint}/v1/audio/speech
+    # custom: POST {endpoint}/tts (JSON body: text/speaker/language/instruct/ref_audio)
+    api_format: openai
+    max_concurrency_per_endpoint: 4
+    timeout_s: 60
+    weight: 1.0
+    default_sample_rate: 24000
+
+  # 示例：接入外部 TTS API（OpenAI speech 兼容或自定义 HTTP）
+  # - name: external-tts-api
+  #   kind: openai_speech
+  #   endpoints:
+  #     - https://api.openai.com
+  #   api_key: ${OPENAI_API_KEY}
+  #   model: gpt-4o-mini-tts
+  #   max_concurrency_per_endpoint: 8
+  #   weight: 0.2
+
+# 3. 字/词级时间戳对齐服务（用于精准定位 barge-in 打断锚点与反推 actual_spoken_text）
+# 未部署对齐服务时使用 proportional（中英文分词按时长比例估算，零依赖即可运行）；
+# 部署 FunASR / WhisperX 对齐 HTTP 服务后切为 http_aligner 即可。
+aligner:
+  kind: proportional
+  endpoints:
+    - http://127.0.0.1:9100
+  max_concurrency_per_endpoint: 16
+  timeout_s: 30
+
+# 4. Audio-LLM 质检模型（如本地部署的 Qwen2.5-Omni，用于听感/打断自然度打分）
+audio_llm:
+  enabled: false
+  base_url: http://127.0.0.1:8010/v1
+  api_key: EMPTY
+  model: Qwen2.5-Omni-7B
+  max_concurrency: 8
+  timeout_s: 90

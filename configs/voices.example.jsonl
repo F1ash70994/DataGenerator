@@ -1,0 +1,9 @@
+{"voice_id": "zh_asst_01", "language": "zh", "gender": "female", "role_hint": "assistant", "speaker_name": "Vivian", "instruct": "自然亲切、清晰流畅的智能语音助手语气"}
+{"voice_id": "zh_asst_02", "language": "zh", "gender": "male", "role_hint": "assistant", "speaker_name": "Ryan", "instruct": "沉稳礼貌、响应干练的语音助手语气"}
+{"voice_id": "zh_user_01", "language": "zh", "gender": "male", "role_hint": "user", "speaker_name": "Uncle_Fu", "instruct": "自然口语化、语速适中"}
+{"voice_id": "zh_user_02", "language": "zh", "gender": "female", "role_hint": "user", "speaker_name": "Serena", "instruct": "日常自然聊天口吻"}
+{"voice_id": "zh_user_03", "language": "zh", "gender": "male", "role_hint": "user", "speaker_name": "Dylan", "instruct": "节奏略快、直接表达的口吻"}
+{"voice_id": "en_asst_01", "language": "en", "gender": "female", "role_hint": "assistant", "speaker_name": "Vivian", "instruct": "Warm, clear, responsive voice assistant tone"}
+{"voice_id": "en_asst_02", "language": "en", "gender": "male", "role_hint": "assistant", "speaker_name": "Ryan", "instruct": "Calm, concise, helpful voice assistant tone"}
+{"voice_id": "en_user_01", "language": "en", "gender": "male", "role_hint": "user", "speaker_name": "Aiden", "instruct": "Casual everyday conversational English"}
+{"voice_id": "en_user_02", "language": "en", "gender": "female", "role_hint": "user", "speaker_name": "Serena", "instruct": "Natural conversational English"}
