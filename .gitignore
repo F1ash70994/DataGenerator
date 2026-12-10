@@ -16,6 +16,7 @@ wheels/
 venv/
 env/
 ENV/
+envs/
 
 # Testing & linting caches
 .pytest_cache/

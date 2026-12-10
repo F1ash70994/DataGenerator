@@ -44,23 +44,25 @@ PYTHONPATH=src python3 -m datagen.cli run \
 在本地开发测试完成后，直接通过 `git` 或 `rsync` 同步到 H200 服务器：
 
 ```bash
-# 1) 在服务器上安装完整依赖（含 soundfile / scipy 高精度重采样）
-pip install -e ".[audio]"
+# 1) 在项目根目录 envs/ 下自动创建两个隔离虚拟环境（envs/datagen 与 envs/vllm，零依赖冲突）
+bash scripts/setup_envs.sh
 
 # 2) 如需混用外部 API，配置环境变量
 cp .env.example .env && set -a && source .env && set +a
 
-# 3) 修改 configs/models.yaml 填入本地服务端口（例如 GPU0 跑 vLLM，GPU1 跑多实例 Qwen3-TTS）
-#    启动大规模生产前，先用内置命令一键探活所有端点：
-datagen check -m configs/models.yaml
+# 3) 一键启动双卡 H200 服务（自动调用 envs/vllm 与 envs/datagen）
+bash scripts/start_h200_services.sh
 
-# 4) 分阶段生产（推荐：先审剧本，再开满 GPU 并发合成）
-datagen scripts -m configs/models.yaml -c configs/full_duplex.yaml -n 10000 -o outputs/run01
-datagen render  -m configs/models.yaml -c configs/full_duplex.yaml -o outputs/run01
-datagen qc      -m configs/models.yaml -c configs/full_duplex.yaml -o outputs/run01
+# 4) 等待 ~30-60 秒模型加载完毕，一键探活所有端点：
+./envs/datagen/bin/datagen check -m configs/models.h200.yaml
+
+# 5) 分阶段生产（推荐：先审剧本，再开满 GPU 并发合成）
+./envs/datagen/bin/datagen scripts -m configs/models.h200.yaml -c configs/full_duplex.yaml -n 10000 -o outputs/run01
+./envs/datagen/bin/datagen render  -m configs/models.h200.yaml -c configs/full_duplex.yaml -o outputs/run01
+./envs/datagen/bin/datagen qc      -m configs/models.h200.yaml -c configs/full_duplex.yaml -o outputs/run01
 
 # 或一键端到端执行（支持断点续传，重跑自动跳过已完成 sample_id）
-datagen run -m configs/models.yaml -c configs/full_duplex.yaml -n 10000 -o outputs/run01
+./envs/datagen/bin/datagen run -m configs/models.h200.yaml -c configs/full_duplex.yaml -n 10000 -o outputs/run01
 ```
 
 > 产出的 `dataset.jsonl` 中音频路径统一存为相对路径（如 `audio/fd_000000_stereo.wav`），整个 `outputs/run01/` 目录可直接打包迁移到其他训练节点或对象存储。
