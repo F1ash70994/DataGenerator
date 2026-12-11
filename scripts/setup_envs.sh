@@ -3,17 +3,15 @@
 #   1) envs/datagen : 运行 datagen CLI 与 Qwen3-TTS 服务
 #   2) envs/vllm    : 专门运行 vLLM (Qwen3-8B / Audio-LLM)
 #
+# 优先使用 uv 创建独立 Python 3.11 环境（不依赖 Ubuntu 的 python3-venv / ensurepip）。
 # 用法（在服务器项目根目录执行）：
 #   bash scripts/setup_envs.sh
-# 指定本地 Python 3.10~3.12 解释器（可选）：
-#   PYTHON_BIN=/usr/bin/python3.11 bash scripts/setup_envs.sh
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-# Prefer uv so we can provision a standalone Python 3.11 even if system/conda base is 3.14
 find_uv() {
   if command -v uv >/dev/null 2>&1; then
     command -v uv
@@ -23,97 +21,48 @@ find_uv() {
     echo "$(dirname "${CONDA_EXE}")/uv"
     return 0
   fi
+  if [ -x "${HOME}/.local/bin/uv" ]; then
+    echo "${HOME}/.local/bin/uv"
+    return 0
+  fi
   return 1
 }
 
-# Check if a candidate python binary is 3.10 ~ 3.12 and not inside a temporary sub-env
-is_good_python() {
-  local py="$1"
-  [ -x "${py}" ] || return 1
-  local real
-  real="$(readlink -f "${py}" 2>/dev/null || echo "${py}")"
-  [ -x "${real}" ] || return 1
-  "${real}" -c "import sys; raise SystemExit(0 if (3, 10) <= sys.version_info[:2] <= (3, 12) else 1)" 2>/dev/null
-}
-
 UV_BIN="$(find_uv || true)"
-PYTHON_BIN="${PYTHON_BIN:-}"
-
-if [ -z "${PYTHON_BIN}" ]; then
-  for cand in /usr/bin/python3.11 /usr/local/bin/python3.11 /usr/bin/python3.12 /usr/local/bin/python3.12 python3.11 python3.12 python3.10; do
-    if command -v "${cand}" >/dev/null 2>&1; then
-      resolved="$(command -v "${cand}")"
-      # Skip ephemeral /conda_envs/ sub-envs other than base
-      case "${resolved}" in
-        /conda_envs/base/*) ;;
-        /conda_envs/*) continue ;;
-      esac
-      if is_good_python "${resolved}"; then
-        PYTHON_BIN="${resolved}"
-        break
-      fi
-    fi
-  done
-fi
-
-# If no local Python 3.10~3.12 exists (e.g. base is 3.14), bootstrap uv to fetch standalone Python 3.11
-if [ -z "${PYTHON_BIN}" ] && [ -z "${UV_BIN}" ]; then
+if [ -z "${UV_BIN}" ]; then
   BASE_PY="$(command -v python3 || command -v python)"
-  echo "System/base Python is $("${BASE_PY}" --version) (vllm & qwen-tts require 3.10~3.12)."
-  echo "Installing uv into current Python so we can fetch standalone Python 3.11..."
+  echo "Installing uv via ${BASE_PY} (avoids python3-venv/ensurepip issues & fetches clean Python 3.11)..."
   "${BASE_PY}" -m pip install -U uv
   UV_BIN="$(find_uv || true)"
 fi
 
-if [ -z "${PYTHON_BIN}" ] && [ -z "${UV_BIN}" ]; then
-  echo "ERROR: Could not find Python 3.10~3.12 or uv. Please pass PYTHON_BIN=/path/to/python3.11" >&2
+if [ -z "${UV_BIN}" ]; then
+  echo "ERROR: Failed to locate uv after installation. Check PATH or install uv manually." >&2
   exit 1
 fi
 
+echo "Using uv: ${UV_BIN} ($("${UV_BIN}" --version))"
 mkdir -p envs
 
-# Clean up any broken/dangling venvs from previous failed attempts
+# Clean up any broken/incomplete venvs from previous failed attempts
 for name in datagen vllm; do
   if [ -e "envs/${name}" ] && [ ! -x "envs/${name}/bin/python" ]; then
-    echo "Removing broken envs/${name} (dangling symlink or incomplete venv)..."
+    echo "Removing incomplete envs/${name}..."
     rm -rf "envs/${name}"
   fi
 done
 
-create_venv() {
-  local target_dir="$1"
-  if [ -n "${UV_BIN}" ]; then
-    if [ -n "${PYTHON_BIN}" ]; then
-      "${UV_BIN}" venv --clear --python "${PYTHON_BIN}" "${target_dir}"
-    else
-      "${UV_BIN}" venv --clear --python 3.11 --python-preference managed "${target_dir}"
-    fi
-  else
-    rm -rf "${target_dir}"
-    "${PYTHON_BIN}" -m venv "${target_dir}"
-  fi
-}
-
-pip_install() {
-  local target_dir="$1"
-  shift
-  if [ -n "${UV_BIN}" ]; then
-    "${UV_BIN}" pip install --python "${target_dir}/bin/python" "$@"
-  else
-    "${target_dir}/bin/python" -m pip install -U pip
-    "${target_dir}/bin/pip" install "$@"
-  fi
-}
+TARGET_PYTHON="${PYTHON_BIN:-3.11}"
 
 echo ""
-echo "[1/2] Creating envs/datagen (datagen + qwen-tts)..."
-create_venv envs/datagen
-pip_install envs/datagen -e ".[audio,server]" qwen-tts
+echo "[1/2] Creating envs/datagen (Python ${TARGET_PYTHON}: datagen + qwen-tts)..."
+"${UV_BIN}" venv --clear --python "${TARGET_PYTHON}" envs/datagen
+"${UV_BIN}" pip install --python envs/datagen/bin/python -e ".[audio,server]" qwen-tts
 
 echo ""
-echo "[2/2] Creating envs/vllm (vLLM serving)..."
-create_venv envs/vllm
-pip_install envs/vllm vllm
+echo "[2/2] Creating envs/vllm (Python ${TARGET_PYTHON}: vLLM serving)..."
+"${UV_BIN}" venv --clear --python "${TARGET_PYTHON}" envs/vllm
+"${UV_BIN}" pip install --python envs/vllm/bin/python vllm
 
 echo ""
 echo "Setup complete!"
