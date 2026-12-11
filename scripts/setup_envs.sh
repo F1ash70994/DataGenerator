@@ -13,11 +13,19 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-PYTHON_BIN="${PYTHON_BIN:-python3.11}"
-if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
-  PYTHON_BIN="python3"
+PYTHON_BIN="${PYTHON_BIN:-}"
+if [ -z "${PYTHON_BIN}" ]; then
+  # Avoid symlinking against an ephemeral conda sub-env that might later be removed
+  if [ -n "${CONDA_EXE:-}" ] && [ -x "$(dirname "${CONDA_EXE}")/python" ]; then
+    PYTHON_BIN="$(dirname "${CONDA_EXE}")/python"
+  elif command -v python3.11 >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v python3.11)"
+  else
+    PYTHON_BIN="$(command -v python3)"
+  fi
 fi
-echo "Using Python interpreter: $(command -v "${PYTHON_BIN}") ($("${PYTHON_BIN}" --version))"
+PYTHON_REAL="$(readlink -f "${PYTHON_BIN}" 2>/dev/null || echo "${PYTHON_BIN}")"
+echo "Using Python interpreter: ${PYTHON_BIN} -> ${PYTHON_REAL} ($("${PYTHON_BIN}" --version))"
 
 mkdir -p envs
 

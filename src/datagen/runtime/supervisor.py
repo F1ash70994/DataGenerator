@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,10 +78,27 @@ class ElasticServiceSupervisor:
         self.max_tts_per_gpu = max_tts_per_gpu
         self.max_total_tts = max_total_tts
         self.poll_interval_s = poll_interval_s
-        self.vllm_bin = vllm_bin or str(self.root_dir / "envs/vllm/bin/vllm")
-        self.tts_python = tts_python or str(self.root_dir / "envs/datagen/bin/python")
+        self.vllm_bin = self._resolve_bin(
+            vllm_bin,
+            [self.root_dir / "envs/vllm/bin/vllm"],
+            fallback=shutil.which("vllm") or "vllm",
+        )
+        self.tts_python = self._resolve_bin(
+            tts_python,
+            [self.root_dir / "envs/datagen/bin/python", self.root_dir / "envs/datagen/bin/python3"],
+            fallback=sys.executable,
+        )
         self.log_dir = log_dir or (self.root_dir / "logs/services")
         self.log_dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _resolve_bin(explicit: str | None, candidates: list[Path], fallback: str) -> str:
+        if explicit:
+            return explicit
+        for cand in candidates:
+            if cand.exists() and os.access(cand, os.X_OK):
+                return str(cand)
+        return fallback
 
         self._llm_proc: Optional[subprocess.Popen[bytes]] = None
         self._tts_workers: list[ManagedTTSWorker] = []

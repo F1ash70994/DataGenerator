@@ -61,6 +61,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-tts-per-gpu", type=int, default=6)
     p.add_argument("--max-total-tts", type=int, default=12)
     p.add_argument("--poll-interval", type=float, default=15.0, help="VRAM monitor interval in seconds")
+    p.add_argument("--vllm-bin", default=None, help="Optional path to vllm binary (defaults to envs/vllm/bin/vllm)")
+    p.add_argument("--tts-python", default=None, help="Optional path to datagen/TTS python (defaults to current python)")
     p.add_argument("--tts-cache-dir", default="cache/tts")
     p.add_argument("--no-resume", action="store_true")
     p.add_argument("--mock", action="store_true", help="Run offline with mock models (no GPU required)")
@@ -119,6 +121,8 @@ async def run_async(args: argparse.Namespace) -> None:
                 max_tts_per_gpu=args.max_tts_per_gpu,
                 max_total_tts=args.max_total_tts,
                 poll_interval_s=args.poll_interval,
+                vllm_bin=args.vllm_bin,
+                tts_python=args.tts_python,
             )
             llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_tts)
 
