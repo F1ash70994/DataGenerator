@@ -63,6 +63,9 @@ bash scripts/start_h200_services.sh
 
 # 或一键端到端执行（支持断点续传，重跑自动跳过已完成 sample_id）
 ./envs/datagen/bin/datagen run -m configs/models.h200.yaml -c configs/full_duplex.yaml -n 10000 -o outputs/run01
+
+# 6) 启动内置 Web Demo 试听与查看双轨时间轴（本地通过 ssh -L 7860:127.0.0.1:7860 访问）
+./envs/datagen/bin/python scripts/demo_viewer.py --dir outputs/run01 --port 7860
 ```
 
 > 产出的 `dataset.jsonl` 中音频路径统一存为相对路径（如 `audio/fd_000000_stereo.wav`），整个 `outputs/run01/` 目录可直接打包迁移到其他训练节点或对象存储。
