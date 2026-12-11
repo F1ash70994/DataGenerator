@@ -1,0 +1,51 @@
+# 专用于每卡可用显存 ~20GB（如共享 H200 / MIG 切分）的稳定配置
+# 默认并发常驻布局：
+#   GPU 0 (~20GB): vLLM 运行 Qwen3-8B (port 8000)
+#   GPU 1 (~20GB): 2 个 Qwen3-TTS FastAPI worker (ports 9001~9002, 约占 11~13GB)
+
+tts_cache_dir: cache/tts
+
+text_llms:
+  - name: local-qwen3-8b
+    base_url: http://127.0.0.1:8000/v1
+    api_key: EMPTY
+    model: /lizhou/models/Qwen3-8B
+    max_concurrency: 16
+    timeout_s: 90
+    temperature: 0.8
+    weight: 1.0
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: false
+
+tts_providers:
+  - name: local-qwen3-tts
+    kind: qwen3_tts
+    api_format: custom
+    endpoints:
+      - http://127.0.0.1:9001
+      - http://127.0.0.1:9002
+      # 若采用“分时模式”（Stage 1 停掉 vLLM 后用双卡跑 4 路 TTS），取消下面两行注释：
+      # - http://127.0.0.1:9003
+      # - http://127.0.0.1:9004
+    api_key: EMPTY
+    model: Qwen3-TTS-12Hz-1.7B
+    max_concurrency_per_endpoint: 1
+    timeout_s: 120
+    weight: 1.0
+    default_sample_rate: 24000
+
+aligner:
+  kind: proportional
+  endpoints:
+    - http://127.0.0.1:9100
+  max_concurrency_per_endpoint: 16
+  timeout_s: 30
+
+audio_llm:
+  enabled: false
+  base_url: http://127.0.0.1:8010/v1
+  api_key: EMPTY
+  model: Qwen2.5-Omni-7B
+  max_concurrency: 8
+  timeout_s: 90
