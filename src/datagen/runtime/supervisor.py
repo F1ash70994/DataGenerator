@@ -1,0 +1,369 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import httpx
+
+from datagen.providers.tts import Qwen3TTSProvider
+from datagen.runtime.vram import (
+    DEFAULT_RESERVE_GB,
+    TTS_WORKER_VRAM_GB,
+    LLMPlan,
+    plan_llm,
+    plan_tts,
+    plan_tts_delta,
+    query_gpu_statuses,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ManagedTTSWorker:
+    gpu_id: int
+    port: int
+    url: str
+    proc: subprocess.Popen[bytes]
+
+
+class ElasticServiceSupervisor:
+    """Supervises local vLLM + Qwen3-TTS child processes with live VRAM OOM guard & elastic scaling.
+
+    Lifecycle:
+      1. Startup: queries live GPU `free = total - used`, reserves `reserve_gb` (default 18 GiB),
+         launches vLLM on `llm_gpu` and initial Qwen3-TTS workers on `tts_gpus`.
+      2. Monitor loop (runs concurrently during data production):
+         - Periodically inspects GPU VRAM every `poll_interval_s`.
+         - When external training releases VRAM (e.g. 100 GiB freed on GPU 0/1), spawns additional
+           Qwen3-TTS workers, waits for `/health`, and hot-adds them into `Qwen3TTSProvider`.
+         - When external VRAM spikes encroach on `reserve_gb`, drains excess TTS workers safely
+           (`inflight == 0`) and terminates them to prevent OOM.
+      3. Shutdown (`Ctrl+C` / completion): cleanly terminates all child processes it spawned.
+    """
+
+    def __init__(
+        self,
+        root_dir: Path,
+        llm_model: str,
+        tts_model: str,
+        tts_mode: str = "voice_design",
+        llm_gpu: int = 0,
+        tts_gpus: list[int] | None = None,
+        reserve_gb: float = DEFAULT_RESERVE_GB,
+        worker_vram_gb: float = TTS_WORKER_VRAM_GB,
+        max_tts_per_gpu: int = 6,
+        max_total_tts: int = 12,
+        poll_interval_s: float = 15.0,
+        vllm_bin: str | None = None,
+        tts_python: str | None = None,
+        log_dir: Path | None = None,
+    ) -> None:
+        self.root_dir = root_dir.resolve()
+        self.llm_model = llm_model
+        self.tts_model = tts_model
+        self.tts_mode = tts_mode
+        self.llm_gpu = llm_gpu
+        self.tts_gpus = tts_gpus if tts_gpus is not None else [0, 1]
+        self.reserve_gb = reserve_gb
+        self.worker_vram_gb = worker_vram_gb
+        self.max_tts_per_gpu = max_tts_per_gpu
+        self.max_total_tts = max_total_tts
+        self.poll_interval_s = poll_interval_s
+        self.vllm_bin = vllm_bin or str(self.root_dir / "envs/vllm/bin/vllm")
+        self.tts_python = tts_python or str(self.root_dir / "envs/datagen/bin/python")
+        self.log_dir = log_dir or (self.root_dir / "logs/services")
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+        self._llm_proc: Optional[subprocess.Popen[bytes]] = None
+        self._tts_workers: list[ManagedTTSWorker] = []
+        self._next_port = 9001
+        self._log_files: list[object] = []
+
+    def _spawn_vllm(self, plan: LLMPlan) -> None:
+        log_fp = (self.log_dir / "vllm_8000.log").open("wb")
+        self._log_files.append(log_fp)
+
+        cmd = [
+            self.vllm_bin,
+            "serve",
+            self.llm_model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8000",
+            "--gpu-memory-utilization",
+            str(plan.gpu_memory_utilization),
+            "--max-model-len",
+            str(plan.max_model_len),
+        ]
+        if plan.enforce_eager:
+            cmd.append("--enforce-eager")
+
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = str(plan.gpu_id)
+        logger.info(
+            "Launching vLLM on GPU %d (free=%.1fGiB, reserve=%.1fGiB, usable=%.1fGiB, util=%.3f, eager=%s)",
+            plan.gpu_id,
+            plan.free_gb,
+            plan.reserve_gb,
+            plan.usable_gb,
+            plan.gpu_memory_utilization,
+            plan.enforce_eager,
+        )
+        self._llm_proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.root_dir),
+            env=env,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    def _spawn_tts_worker(self, gpu_id: int) -> ManagedTTSWorker:
+        port = self._next_port
+        self._next_port += 1
+        log_fp = (self.log_dir / f"tts_{port}.log").open("wb")
+        self._log_files.append(log_fp)
+
+        cmd = [
+            self.tts_python,
+            "scripts/serve_qwen3_tts.py",
+            "--model-path",
+            self.tts_model,
+            "--mode",
+            self.tts_mode,
+            "--device",
+            "cuda:0",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.root_dir),
+            env=env,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        worker = ManagedTTSWorker(
+            gpu_id=gpu_id,
+            port=port,
+            url=f"http://127.0.0.1:{port}",
+            proc=proc,
+        )
+        self._tts_workers.append(worker)
+        logger.info("Spawned Qwen3-TTS worker on GPU %d port %d (pid=%d)", gpu_id, port, proc.pid)
+        return worker
+
+    async def _wait_for_health(self, url: str, proc: subprocess.Popen[bytes], timeout_s: float = 180.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        async with httpx.AsyncClient(timeout=httpx.Timeout(3.0)) as client:
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    logger.error("Service %s exited unexpectedly with code %s", url, proc.returncode)
+                    return False
+                try:
+                    resp = await client.get(url)
+                    if resp.status_code < 500:
+                        return True
+                except Exception:
+                    pass
+                await asyncio.sleep(1.5)
+        logger.error("Timed out waiting for %s", url)
+        return False
+
+    async def start_initial(self, need_llm: bool = True, need_tts: bool = True) -> tuple[Optional[LLMPlan], list[str]]:
+        """Inspect live GPUs, start initial LLM + TTS services respecting `reserve_gb`, and wait until ready."""
+        all_gpus = sorted(set(([self.llm_gpu] if need_llm else []) + (self.tts_gpus if need_tts else [])))
+        statuses = query_gpu_statuses(all_gpus)
+
+        llm_plan: Optional[LLMPlan] = None
+        if need_llm:
+            llm_plan = plan_llm(statuses[self.llm_gpu], self.llm_model, self.reserve_gb)
+            self._spawn_vllm(llm_plan)
+            assert self._llm_proc is not None
+            ok = await self._wait_for_health("http://127.0.0.1:8000/v1/models", self._llm_proc, timeout_s=240.0)
+            if not ok:
+                raise RuntimeError(f"vLLM failed to become ready. Check {self.log_dir / 'vllm_8000.log'}")
+            logger.info("vLLM is ready on http://127.0.0.1:8000/v1")
+
+        if need_tts:
+            # Re-query GPUs after vLLM claimed its memory so shared GPUs (e.g. GPU 0) reflect remaining free VRAM
+            statuses = query_gpu_statuses(all_gpus)
+            candidate_statuses = [
+                statuses[gid]
+                for gid in self.tts_gpus
+                if statuses[gid].free_gb >= self.reserve_gb + self.worker_vram_gb
+            ]
+            if not candidate_statuses:
+                # Try planning across all tts_gpus anyway to raise an informative diagnostic error
+                candidate_statuses = [statuses[gid] for gid in self.tts_gpus]
+
+            tts_plan = plan_tts(
+                candidate_statuses,
+                reserve_gb=self.reserve_gb,
+                worker_vram_gb=self.worker_vram_gb,
+                max_workers_per_gpu=self.max_tts_per_gpu,
+                explicit_total_workers=min(self.max_total_tts, self.max_tts_per_gpu * len(candidate_statuses)),
+            )
+            spawned = [self._spawn_tts_worker(slot.gpu_id) for slot in tts_plan.workers]
+            health_results = await asyncio.gather(
+                *[self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=180.0) for w in spawned]
+            )
+            ready_urls = [w.url for w, ok in zip(spawned, health_results) if ok]
+            if not ready_urls:
+                raise RuntimeError(f"No Qwen3-TTS workers became healthy. Check logs in {self.log_dir}")
+            logger.info("Initial Qwen3-TTS pool ready with %d worker(s): %s", len(ready_urls), ready_urls)
+            return llm_plan, ready_urls
+
+        return llm_plan, []
+
+    def _active_counts_by_gpu(self) -> dict[int, int]:
+        counts = {gid: 0 for gid in self.tts_gpus}
+        for w in self._tts_workers:
+            if w.proc.poll() is None:
+                counts[w.gpu_id] = counts.get(w.gpu_id, 0) + 1
+        return counts
+
+    async def _terminate_worker_gracefully(self, worker: ManagedTTSWorker, tts_provider: Qwen3TTSProvider) -> None:
+        # Wait up to 30s for in-flight synthesis request to finish before terminating
+        deadline = time.monotonic() + 30.0
+        while tts_provider.inflight_count(worker.url) > 0 and time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+        self._stop_proc(worker.proc)
+        if worker in self._tts_workers:
+            self._tts_workers.remove(worker)
+        logger.info("Drained and stopped TTS worker on GPU %d port %d", worker.gpu_id, worker.port)
+
+    async def monitor_loop(
+        self,
+        tts_provider: Optional[Qwen3TTSProvider],
+        stop_event: asyncio.Event,
+    ) -> None:
+        """Periodically check VRAM; scale TTS workers up when VRAM frees or down to prevent OOM."""
+        if tts_provider is None:
+            return
+
+        low_vram_strikes: dict[int, int] = {}
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=self.poll_interval_s)
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            try:
+                # Reap any crashed workers
+                alive: list[ManagedTTSWorker] = []
+                for w in self._tts_workers:
+                    if w.proc.poll() is None:
+                        alive.append(w)
+                    else:
+                        logger.warning("TTS worker port %d exited unexpectedly (code=%s)", w.port, w.proc.returncode)
+                if len(alive) != len(self._tts_workers):
+                    self._tts_workers = alive
+                    if alive:
+                        tts_provider.set_endpoints([w.url for w in alive])
+
+                statuses = query_gpu_statuses(self.tts_gpus)
+                counts = self._active_counts_by_gpu()
+                delta = plan_tts_delta(
+                    statuses=statuses,
+                    active_counts_by_gpu=counts,
+                    reserve_gb=self.reserve_gb,
+                    worker_vram_gb=self.worker_vram_gb,
+                    max_workers_per_gpu=self.max_tts_per_gpu,
+                    max_total_workers=self.max_total_tts,
+                )
+
+                vram_summary = " | ".join(
+                    f"GPU{gid}: free={statuses[gid].free_gb:.1f}GiB/{statuses[gid].total_gb:.0f}GiB (tts={counts.get(gid, 0)})"
+                    for gid in self.tts_gpus
+                )
+                logger.info("[VRAM Monitor] %s", vram_summary)
+
+                # 1. Scale DOWN if free VRAM encroached on reserve (require 2 consecutive checks unless critical)
+                if delta.remove_gpu_counts:
+                    victims: list[ManagedTTSWorker] = []
+                    for gid, n_rem in delta.remove_gpu_counts.items():
+                        low_vram_strikes[gid] = low_vram_strikes.get(gid, 0) + 1
+                        critical = statuses[gid].free_gb < max(8.0, self.reserve_gb - 5.0)
+                        if critical or low_vram_strikes[gid] >= 2:
+                            on_gpu = [w for w in self._tts_workers if w.gpu_id == gid]
+                            victims.extend(on_gpu[-n_rem:])
+                    if victims:
+                        victim_urls = {v.url for v in victims}
+                        keep_urls = [w.url for w in self._tts_workers if w.url not in victim_urls]
+                        if keep_urls:
+                            tts_provider.set_endpoints(keep_urls)
+                        await asyncio.gather(*[self._terminate_worker_gracefully(v, tts_provider) for v in victims])
+                    continue
+                else:
+                    low_vram_strikes.clear()
+
+                # 2. Scale UP if external training freed significant VRAM (e.g. 100GB released)
+                if delta.add_gpus:
+                    logger.info(
+                        "[Elastic Scale-Up] Detected newly freed VRAM! Spawning %d additional TTS worker(s) on GPUs %s...",
+                        len(delta.add_gpus),
+                        delta.add_gpus,
+                    )
+                    new_workers = [self._spawn_tts_worker(gid) for gid in delta.add_gpus]
+                    health = await asyncio.gather(
+                        *[self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=180.0) for w in new_workers]
+                    )
+                    healthy_new = [w for w, ok in zip(new_workers, health) if ok]
+                    for w, ok in zip(new_workers, health):
+                        if not ok:
+                            self._stop_proc(w.proc)
+                            if w in self._tts_workers:
+                                self._tts_workers.remove(w)
+                    if healthy_new:
+                        all_urls = [w.url for w in self._tts_workers if w.proc.poll() is None]
+                        tts_provider.set_endpoints(all_urls)
+                        logger.info(
+                            "[Elastic Scale-Up] Hot-added %d worker(s)! Active TTS pool size is now %d.",
+                            len(healthy_new),
+                            len(all_urls),
+                        )
+            except Exception as exc:
+                logger.warning("[VRAM Monitor] Check failed: %s", exc)
+
+    @staticmethod
+    def _stop_proc(proc: Optional[subprocess.Popen[bytes]]) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=8)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+
+    def shutdown_all(self) -> None:
+        logger.info("Shutting down managed LLM & TTS worker processes...")
+        for w in list(self._tts_workers):
+            self._stop_proc(w.proc)
+        self._tts_workers.clear()
+        self._stop_proc(self._llm_proc)
+        self._llm_proc = None
+        for fp in self._log_files:
+            try:
+                fp.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        self._log_files.clear()

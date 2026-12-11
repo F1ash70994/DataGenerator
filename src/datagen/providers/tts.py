@@ -45,38 +45,77 @@ class _TTSDiskCache:
         path = self._key_path(key_parts)
         if path is None:
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp.wav")
-        save_wav(tmp, audio.samples, audio.sample_rate)
-        tmp.replace(path)
+        save_wav(path, audio.samples, audio.sample_rate)
 
 
 class _EndpointSlot:
     def __init__(self, url: str, max_concurrency: int) -> None:
         self.url = url.rstrip("/")
-        self.sem = asyncio.Semaphore(max(1, max_concurrency))
+        self._max_concurrency = max(1, max_concurrency)
+        self._sem: asyncio.Semaphore | None = None
         self.inflight = 0
+        self.draining = False
+
+    @property
+    def sem(self) -> asyncio.Semaphore:
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(self._max_concurrency)
+        return self._sem
 
 
 class _LeastInflightPool:
-    """Distributes TTS requests across multiple local GPU endpoints (e.g. :9001..:9004)."""
+    """Elastic least-inflight pool supporting live endpoint add & graceful drain."""
 
     def __init__(self, endpoints: list[str], max_concurrency_per_endpoint: int) -> None:
         if not endpoints:
             raise ValueError("TTS provider requires at least one endpoint URL.")
-        self._slots = [_EndpointSlot(u, max_concurrency_per_endpoint) for u in endpoints]
+        self._max_conc = max(1, max_concurrency_per_endpoint)
+        self._slots: dict[str, _EndpointSlot] = {}
+        self.set_endpoints(endpoints)
 
-    def pick_slot(self) -> _EndpointSlot:
-        return min(self._slots, key=lambda s: s.inflight)
+    def set_endpoints(self, endpoints: list[str]) -> None:
+        normalized = [u.rstrip("/") for u in endpoints if u.strip()]
+        if not normalized:
+            raise ValueError("Cannot set empty TTS endpoint list.")
+        target_set = set(normalized)
+
+        # Mark removed slots as draining (keep them in dict until inflight == 0)
+        for url, slot in list(self._slots.items()):
+            if url not in target_set:
+                slot.draining = True
+                if slot.inflight <= 0:
+                    del self._slots[url]
+
+        # Add or un-drain target slots
+        for url in normalized:
+            if url in self._slots:
+                self._slots[url].draining = False
+            else:
+                self._slots[url] = _EndpointSlot(url, self._max_conc)
+
+    @property
+    def active_endpoints(self) -> list[str]:
+        return [u for u, s in self._slots.items() if not s.draining]
+
+    def inflight_count(self, url: str) -> int:
+        slot = self._slots.get(url.rstrip("/"))
+        return slot.inflight if slot is not None else 0
+
+    def pick_slot(self, exclude: set[str] | None = None) -> _EndpointSlot:
+        active = [s for s in self._slots.values() if not s.draining]
+        if not active:
+            raise RuntimeError("No active TTS endpoints available.")
+        if exclude:
+            candidates = [s for s in active if s.url not in exclude]
+            if candidates:
+                return min(candidates, key=lambda s: s.inflight)
+        return min(active, key=lambda s: s.inflight)
 
 
 class Qwen3TTSProvider(TTSProvider):
     """Multi-endpoint async client for locally deployed Qwen3-TTS (and OpenAI-speech compat servers).
 
-    Supports two wire formats via `cfg.api_format`:
-    - `openai`: POST {endpoint}/v1/audio/speech (returns raw WAV bytes)
-    - `custom`: POST {endpoint}/tts (JSON with text/speaker/language/instruct/ref_audio;
-                returns raw WAV bytes or JSON {"audio_base64": ...})
+    Supports live endpoint hot-reload via `set_endpoints()` for elastic multi-GPU scaling.
     """
 
     def __init__(self, cfg: TTSEndpointConfig, cache_dir: str | Path | None = None) -> None:
@@ -91,6 +130,17 @@ class Qwen3TTSProvider(TTSProvider):
             headers=headers,
             timeout=httpx.Timeout(cfg.timeout_s),
         )
+
+    def set_endpoints(self, endpoints: list[str]) -> None:
+        """Hot-update active TTS worker URLs; removed URLs stop receiving new requests and drain cleanly."""
+        self._pool.set_endpoints(endpoints)
+
+    @property
+    def active_endpoints(self) -> list[str]:
+        return self._pool.active_endpoints
+
+    def inflight_count(self, url: str) -> int:
+        return self._pool.inflight_count(url)
 
     async def synthesize(
         self,
@@ -117,25 +167,36 @@ class Qwen3TTSProvider(TTSProvider):
         if cached is not None:
             return cached
 
-        slot = self._pool.pick_slot()
-        slot.inflight += 1
-        try:
-            async with slot.sem:
-                audio = await self._request_with_retry(
-                    endpoint=slot.url,
-                    text=text,
-                    voice=voice,
-                    language=language,
-                    instruct=instruct,
-                    seed=seed,
-                )
-        finally:
-            slot.inflight -= 1
+        tried: set[str] = set()
+        last_err: Exception | None = None
+        for attempt in range(3):
+            slot = self._pool.pick_slot(exclude=tried)
+            tried.add(slot.url)
+            slot.inflight += 1
+            try:
+                async with slot.sem:
+                    audio = await self._request_once(
+                        endpoint=slot.url,
+                        text=text,
+                        voice=voice,
+                        language=language,
+                        instruct=instruct,
+                        seed=seed,
+                    )
+                self._cache.put(cache_key, audio)
+                return audio
+            except Exception as exc:
+                last_err = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.4 * (2**attempt))
+            finally:
+                slot.inflight -= 1
+                if slot.draining and slot.inflight <= 0:
+                    self._pool._slots.pop(slot.url, None)
 
-        self._cache.put(cache_key, audio)
-        return audio
+        raise RuntimeError(f"TTS [{self.name}] failed after retries: {last_err}")
 
-    async def _request_with_retry(
+    async def _request_once(
         self,
         endpoint: str,
         text: str,
@@ -179,28 +240,19 @@ class Qwen3TTSProvider(TTSProvider):
         if self.cfg.extra_params:
             payload.update(self.cfg.extra_params)
 
-        last_err: Exception | None = None
-        for attempt in range(3):
-            try:
-                resp = await self._client.post(url, json=payload)
-                resp.raise_for_status()
-                ctype = resp.headers.get("content-type", "")
-                if "application/json" in ctype:
-                    body = resp.json()
-                    b64 = body.get("audio_base64") or body.get("wav_base64") or body.get("audio")
-                    if not b64:
-                        raise ValueError(f"JSON TTS response missing audio_base64 field: {list(body)}")
-                    wav_bytes = base64.b64decode(b64)
-                else:
-                    wav_bytes = resp.content
-                samples, sr = decode_wav_bytes(wav_bytes)
-                return AudioBuffer(samples=samples, sample_rate=sr)
-            except Exception as exc:
-                last_err = exc
-                if attempt < 2:
-                    await asyncio.sleep(0.4 * (2**attempt))
-
-        raise RuntimeError(f"TTS [{self.name}] failed on {url}: {last_err}")
+        resp = await self._client.post(url, json=payload)
+        resp.raise_for_status()
+        ctype = resp.headers.get("content-type", "")
+        if "application/json" in ctype:
+            body = resp.json()
+            b64 = body.get("audio_base64") or body.get("wav_base64") or body.get("audio")
+            if not b64:
+                raise ValueError(f"JSON TTS response missing audio_base64 field: {list(body)}")
+            wav_bytes = base64.b64decode(b64)
+        else:
+            wav_bytes = resp.content
+        samples, sr = decode_wav_bytes(wav_bytes)
+        return AudioBuffer(samples=samples, sample_rate=sr)
 
     async def close(self) -> None:
         await self._client.aclose()

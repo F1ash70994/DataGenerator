@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
-# 双卡 H200 智能启动脚本（兼容整卡 141GB 与每卡仅 ~20GB 可用显存的共享/切分环境）：
+# 双卡 H200 动态显存自适应启动脚本：
 #
-# 自动检测每张卡当前实际可用显存：
-#   - 根据空闲显存自动计算安全的 vLLM `--gpu-memory-utilization`（避免因读取整卡 141GB 比例而启动报错）
-#   - 显存 < 30GB 时自动开启 `--enforce-eager`、默认 `--max-model-len 4096`，且每张卡只放 2 个 TTS worker
+# 计算公式（每张卡独立计算）：
+#   空闲显存   = 全部显存 - 已用显存
+#   可用预算   = 空闲显存 - RESERVE_VRAM_GB（默认预留 18GiB 防 OOM，可在 15~20 间调整）
+#   vLLM 占比  = 可用预算 / 全部显存
+#   TTS 数量   = floor(可用预算 / 6GiB)
+#
+# 启动后会自动生成完全匹配的运行时配置：configs/models.runtime.yaml
 #
 # 常用启动方式：
-#   1) 20GB 显存双卡常驻模式（GPU0 跑 LLM，GPU1 跑 2 路 TTS）：
+#   1) 默认双卡同时启动（默认预留 18GiB 防 OOM）：
 #      bash scripts/start_h200_services.sh
 #
-#   2) 20GB 显存“分时满速”模式（推荐大批量生产）：
-#      # Stage 1 只起 LLM：
+#   2) 自定义预留显存（例如 15GiB 或 20GiB）：
+#      RESERVE_VRAM_GB=15 bash scripts/start_h200_services.sh
+#
+#   3) 分时生产（当单卡扣除 18GiB 后不够大，先全卡跑 Stage 1，再全卡跑 Stage 2/3）：
 #      RUN_MODE=llm bash scripts/start_h200_services.sh
-#      # 跑完 scripts 后停掉 LLM，双卡共起 4 路 TTS 跑 render：
+#      ... 跑完 datagen scripts 后 ...
 #      bash scripts/stop_services.sh
-#      RUN_MODE=tts TTS_GPUS=0,1 NUM_TTS_WORKERS=4 bash scripts/start_h200_services.sh
+#      RUN_MODE=tts TTS_GPUS=0,1 bash scripts/start_h200_services.sh
 
 set -euo pipefail
 
@@ -22,77 +28,81 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 VLLM_BIN="${VLLM_BIN:-${ROOT_DIR}/envs/vllm/bin/vllm}"
-VLLM_PYTHON="${VLLM_PYTHON:-${ROOT_DIR}/envs/vllm/bin/python}"
 TTS_PYTHON="${TTS_PYTHON:-${ROOT_DIR}/envs/datagen/bin/python}"
 DATAGEN_BIN="${DATAGEN_BIN:-${ROOT_DIR}/envs/datagen/bin/datagen}"
 
 if [ ! -x "${VLLM_BIN}" ]; then VLLM_BIN="$(command -v vllm)"; fi
-if [ ! -x "${VLLM_PYTHON}" ]; then VLLM_PYTHON="$(command -v python3)"; fi
 if [ ! -x "${TTS_PYTHON}" ]; then TTS_PYTHON="$(command -v python3)"; fi
 
-RUN_MODE="${RUN_MODE:-all}"   # all | llm | tts
+RUN_MODE="${RUN_MODE:-all}"         # all | llm | tts
 LLM_GPU="${LLM_GPU:-0}"
-TTS_GPUS="${TTS_GPUS:-1}"     # e.g. "1" or "0,1"
+TTS_GPUS="${TTS_GPUS:-1}"           # e.g. "1" or "0,1"
 LLM_MODEL="${LLM_MODEL:-/lizhou/models/Qwen3-8B}"
 TTS_MODEL="${TTS_MODEL:-/lizhou/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign}"
 TTS_MODE="${TTS_MODE:-voice_design}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
+RESERVE_VRAM_GB="${RESERVE_VRAM_GB:-18}"
+MAX_TTS_PER_GPU="${MAX_TTS_PER_GPU:-6}"
+RUNTIME_CONFIG="${RUNTIME_CONFIG:-configs/models.runtime.yaml}"
 LOG_DIR="${LOG_DIR:-logs/services}"
 
 mkdir -p "${LOG_DIR}"
 
-gpu_mem_info() {
-  local gpu_id="$1"
-  CUDA_VISIBLE_DEVICES="${gpu_id}" "${TTS_PYTHON}" -c "
-import torch
-free_b, total_b = torch.cuda.mem_get_info(0)
-print(f'{free_b / (1024**3):.2f} {total_b / (1024**3):.2f}')
-" 2>/dev/null || echo "20.0 20.0"
-}
+PLAN_ARGS=(
+  --run-mode "${RUN_MODE}"
+  --llm-gpu "${LLM_GPU}"
+  --tts-gpus "${TTS_GPUS}"
+  --llm-model "${LLM_MODEL}"
+  --tts-model "${TTS_MODEL}"
+  --reserve-gb "${RESERVE_VRAM_GB}"
+  --max-tts-per-gpu "${MAX_TTS_PER_GPU}"
+  --out-config "${RUNTIME_CONFIG}"
+)
+if [ -n "${NUM_TTS_WORKERS:-}" ]; then
+  PLAN_ARGS+=(--num-tts-workers "${NUM_TTS_WORKERS}")
+fi
+
+PLAN_JSON="$("${TTS_PYTHON}" scripts/vram_planner.py "${PLAN_ARGS[@]}")"
+
+# Parse plan and launch exact processes
+"${TTS_PYTHON}" -c "
+import json, sys
+p = json.loads(sys.argv[1])
+print(f'=== Dynamic VRAM Plan (extra safety reserve = {p[\"reserve_gb\"]} GiB) ===')
+if p['llm']:
+    l = p['llm']
+    print(f'  [LLM] GPU {l[\"gpu_id\"]}: total={l[\"total_gb\"]}GiB used={l[\"used_gb\"]}GiB free={l[\"free_gb\"]}GiB '
+          f'-> usable={l[\"usable_gb\"]}GiB (util={l[\"gpu_memory_utilization\"]}, max_len={l[\"max_model_len\"]}, eager={l[\"enforce_eager\"]})')
+if p['tts']:
+    for g in p['tts']['per_gpu']:
+        print(f'  [TTS] GPU {g[\"gpu_id\"]}: total={g[\"total_gb\"]}GiB used={g[\"used_gb\"]}GiB free={g[\"free_gb\"]}GiB '
+              f'-> usable={g[\"usable_gb\"]}GiB -> {g[\"assigned_workers\"]} worker(s)')
+print(f'  -> Runtime config written to: {p[\"runtime_config\"]}')
+" "${PLAN_JSON}"
 
 if [ "${RUN_MODE}" = "all" ] || [ "${RUN_MODE}" = "llm" ]; then
-  read -r FREE_GB TOTAL_GB < <(gpu_mem_info "${LLM_GPU}")
-  # Reserve ~1.5 GiB safety headroom for CUDA context / other processes, cap at 0.88 of total
-  VLLM_UTIL="$("${TTS_PYTHON}" -c "
-free_gb, total_gb = ${FREE_GB}, ${TOTAL_GB}
-target = max(4.0, free_gb - 1.5)
-util = min(0.88, max(0.08, target / max(total_gb, 1.0)))
-print(f'{util:.3f}')
-")"
+  read -r LLM_UTIL LLM_MAX_LEN LLM_EAGER < <("${TTS_PYTHON}" -c "
+import json, sys
+l = json.loads(sys.argv[1])['llm']
+print(l['gpu_memory_utilization'], l['max_model_len'], '1' if l['enforce_eager'] else '0')
+" "${PLAN_JSON}")
 
   EXTRA_VLLM_FLAGS=()
-  IS_LOW_VRAM="$("${TTS_PYTHON}" -c "print(1 if ${FREE_GB} < 30.0 else 0)")"
-  if [ "${IS_LOW_VRAM}" = "1" ]; then
+  if [ "${LLM_EAGER}" = "1" ]; then
     EXTRA_VLLM_FLAGS+=(--enforce-eager)
   fi
 
-  echo "[LLM] GPU ${LLM_GPU}: free=${FREE_GB}GiB / total=${TOTAL_GB}GiB -> gpu-memory-utilization=${VLLM_UTIL}, max-model-len=${MAX_MODEL_LEN}"
   CUDA_VISIBLE_DEVICES="${LLM_GPU}" nohup "${VLLM_BIN}" serve "${LLM_MODEL}" \
     --host 127.0.0.1 \
     --port 8000 \
-    --gpu-memory-utilization "${VLLM_UTIL}" \
-    --max-model-len "${MAX_MODEL_LEN}" \
+    --gpu-memory-utilization "${LLM_UTIL}" \
+    --max-model-len "${LLM_MAX_LEN}" \
     "${EXTRA_VLLM_FLAGS[@]}" \
     > "${LOG_DIR}/vllm_8000.log" 2>&1 &
-  echo "  -> vLLM launched on port 8000 (log: ${LOG_DIR}/vllm_8000.log)"
+  echo "  -> vLLM started on GPU ${LLM_GPU} port 8000 (log: ${LOG_DIR}/vllm_8000.log)"
 fi
 
 if [ "${RUN_MODE}" = "all" ] || [ "${RUN_MODE}" = "tts" ]; then
-  IFS=',' read -r -a GPU_ARR <<< "${TTS_GPUS}"
-  FIRST_TTS_GPU="${GPU_ARR[0]}"
-  read -r TTS_FREE_GB TTS_TOTAL_GB < <(gpu_mem_info "${FIRST_TTS_GPU}")
-
-  if [ -z "${NUM_TTS_WORKERS:-}" ]; then
-    # ~5.5 GiB per Qwen3-TTS-1.7B worker -> max 2 per 20GB card, 4 per full card
-    PER_GPU="$("${TTS_PYTHON}" -c "print(2 if ${TTS_FREE_GB} < 28.0 else 4)")"
-    NUM_TTS_WORKERS=$((PER_GPU * ${#GPU_ARR[@]}))
-  fi
-
-  echo "[TTS] GPUs=${TTS_GPUS} (free=${TTS_FREE_GB}GiB on GPU ${FIRST_TTS_GPU}) -> launching ${NUM_TTS_WORKERS} workers (${TTS_MODE})..."
-  for i in $(seq 0 $((NUM_TTS_WORKERS - 1))); do
-    PORT=$((9001 + i))
-    GPU_IDX=$((i % ${#GPU_ARR[@]}))
-    TARGET_GPU="${GPU_ARR[$GPU_IDX]}"
+  while read -r TARGET_GPU PORT; do
     CUDA_VISIBLE_DEVICES="${TARGET_GPU}" nohup "${TTS_PYTHON}" scripts/serve_qwen3_tts.py \
       --model-path "${TTS_MODEL}" \
       --mode "${TTS_MODE}" \
@@ -100,10 +110,15 @@ if [ "${RUN_MODE}" = "all" ] || [ "${RUN_MODE}" = "tts" ]; then
       --host 127.0.0.1 \
       --port "${PORT}" \
       > "${LOG_DIR}/tts_${PORT}.log" 2>&1 &
-    echo "  -> TTS worker port=${PORT} on GPU ${TARGET_GPU} (log: ${LOG_DIR}/tts_${PORT}.log)"
-  done
+    echo "  -> TTS worker started on GPU ${TARGET_GPU} port ${PORT} (log: ${LOG_DIR}/tts_${PORT}.log)"
+  done < <("${TTS_PYTHON}" -c "
+import json, sys
+for w in json.loads(sys.argv[1])['tts']['workers']:
+    print(w['gpu_id'], w['port'])
+" "${PLAN_JSON}")
 fi
 
 echo ""
-echo "Services launching in background. Wait ~30-60s, then check with:"
-echo "  ${DATAGEN_BIN} check -m configs/models.20g.yaml"
+echo "Wait ~30-60s for model loading, then verify & run using the auto-generated runtime config:"
+echo "  ${DATAGEN_BIN} check -m ${RUNTIME_CONFIG}"
+echo "  ${DATAGEN_BIN} run   -m ${RUNTIME_CONFIG} -c configs/full_duplex.yaml -n 10 -o outputs/trial10"

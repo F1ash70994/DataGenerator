@@ -50,21 +50,17 @@ bash scripts/setup_envs.sh
 # 2) 如需混用外部 API，配置环境变量
 cp .env.example .env && set -a && source .env && set +a
 
-# 3) 一键启动双卡 H200 服务（自动调用 envs/vllm 与 envs/datagen）
+# 3) 推荐生产方式：弹性显存自适应一键跑（定时巡检显存、额外留出 18GiB 防 OOM、其他训练释放显存后自动扩容加速、随时 Ctrl+C 断点续传）
+./envs/datagen/bin/python scripts/run_elastic.py -c configs/full_duplex.yaml -n 10000 -o outputs/run01
+
+# 4) 如需手动/静态管理服务，也可用启动脚本 + datagen CLI：
 bash scripts/start_h200_services.sh
+./envs/datagen/bin/datagen check -m configs/models.runtime.yaml
+./envs/datagen/bin/datagen scripts -m configs/models.runtime.yaml -c configs/full_duplex.yaml -n 10000 -o outputs/run01
+./envs/datagen/bin/datagen render  -m configs/models.runtime.yaml -c configs/full_duplex.yaml -o outputs/run01
+./envs/datagen/bin/datagen qc      -m configs/models.runtime.yaml -c configs/full_duplex.yaml -o outputs/run01
 
-# 4) 等待 ~30-60 秒模型加载完毕，一键探活所有端点：
-./envs/datagen/bin/datagen check -m configs/models.h200.yaml
-
-# 5) 分阶段生产（推荐：先审剧本，再开满 GPU 并发合成）
-./envs/datagen/bin/datagen scripts -m configs/models.h200.yaml -c configs/full_duplex.yaml -n 10000 -o outputs/run01
-./envs/datagen/bin/datagen render  -m configs/models.h200.yaml -c configs/full_duplex.yaml -o outputs/run01
-./envs/datagen/bin/datagen qc      -m configs/models.h200.yaml -c configs/full_duplex.yaml -o outputs/run01
-
-# 或一键端到端执行（支持断点续传，重跑自动跳过已完成 sample_id）
-./envs/datagen/bin/datagen run -m configs/models.h200.yaml -c configs/full_duplex.yaml -n 10000 -o outputs/run01
-
-# 6) 启动内置 Web Demo 试听与查看双轨时间轴（本地通过 ssh -L 7860:127.0.0.1:7860 访问）
+# 5) 启动内置 Web Demo 试听与查看双轨时间轴（本地通过 ssh -L 7860:127.0.0.1:7860 访问）
 ./envs/datagen/bin/python scripts/demo_viewer.py --dir outputs/run01 --port 7860
 ```
 

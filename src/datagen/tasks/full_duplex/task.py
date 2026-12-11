@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from datagen.core.config import FullDuplexConfig
 from datagen.core.runner import AsyncBatchRunner, RunStats
@@ -64,8 +65,10 @@ class FullDuplexTask(BaseTask):
         ctx: TaskContext,
         resume: bool = True,
         id_prefix: str = "fd",
+        stop_event: Optional[asyncio.Event] = None,
+        concurrency: Optional[int] = None,
     ) -> RunStats:
-        runner = AsyncBatchRunner(concurrency=self.cfg.concurrency)
+        runner = AsyncBatchRunner(concurrency=concurrency or self.cfg.concurrency)
         items = [(f"{id_prefix}_{idx:06d}", idx) for idx in range(num_samples)]
 
         async def _worker(sample_id: str, idx: int) -> dict[str, Any] | None:
@@ -76,6 +79,7 @@ class FullDuplexTask(BaseTask):
             worker_fn=_worker,
             output_jsonl=ctx.output_dir / "dataset.jsonl",
             resume=resume,
+            stop_event=stop_event,
         )
 
     async def run_stage1_scripts(
@@ -84,9 +88,11 @@ class FullDuplexTask(BaseTask):
         ctx: TaskContext,
         resume: bool = True,
         id_prefix: str = "fd",
+        stop_event: Optional[asyncio.Event] = None,
+        concurrency: Optional[int] = None,
     ) -> RunStats:
         """Stage 1 only: generate scripts.jsonl so scripts can be inspected before GPU TTS."""
-        runner = AsyncBatchRunner(concurrency=self.cfg.concurrency)
+        runner = AsyncBatchRunner(concurrency=concurrency or self.cfg.concurrency)
         items = [(f"{id_prefix}_{idx:06d}", idx) for idx in range(num_samples)]
 
         async def _worker(sample_id: str, idx: int) -> dict[str, Any]:
@@ -99,6 +105,7 @@ class FullDuplexTask(BaseTask):
             worker_fn=_worker,
             output_jsonl=ctx.output_dir / "scripts.jsonl",
             resume=resume,
+            stop_event=stop_event,
         )
 
     async def run_stage2_3_render(
@@ -106,6 +113,8 @@ class FullDuplexTask(BaseTask):
         ctx: TaskContext,
         scripts_jsonl: Path | None = None,
         resume: bool = True,
+        stop_event: Optional[asyncio.Event] = None,
+        concurrency: Optional[int] = None,
     ) -> RunStats:
         """Stages 2 & 3 only: render audio from existing scripts.jsonl into rendered.jsonl."""
         src = scripts_jsonl or (ctx.output_dir / "scripts.jsonl")
@@ -123,7 +132,7 @@ class FullDuplexTask(BaseTask):
 
         renderer = self._make_renderer(ctx)
         audio_dir = ctx.output_dir / "audio"
-        runner = AsyncBatchRunner(concurrency=self.cfg.concurrency)
+        runner = AsyncBatchRunner(concurrency=concurrency or self.cfg.concurrency)
 
         async def _worker(sample_id: str, script: DialogueScript) -> dict[str, Any]:
             sample = await renderer.render_sample(script=script, audio_dir=audio_dir)
@@ -134,6 +143,7 @@ class FullDuplexTask(BaseTask):
             worker_fn=_worker,
             output_jsonl=ctx.output_dir / "rendered.jsonl",
             resume=resume,
+            stop_event=stop_event,
         )
 
     async def run_stage4_qc(
@@ -141,6 +151,8 @@ class FullDuplexTask(BaseTask):
         ctx: TaskContext,
         rendered_jsonl: Path | None = None,
         resume: bool = True,
+        stop_event: Optional[asyncio.Event] = None,
+        concurrency: Optional[int] = None,
     ) -> RunStats:
         """Stage 4 only: filter rendered.jsonl into final dataset.jsonl."""
         src = rendered_jsonl or (ctx.output_dir / "rendered.jsonl")
@@ -156,7 +168,7 @@ class FullDuplexTask(BaseTask):
                 sp = DuplexSample.model_validate(json.loads(line))
                 samples.append((sp.sample_id, sp))
 
-        runner = AsyncBatchRunner(concurrency=self.cfg.concurrency)
+        runner = AsyncBatchRunner(concurrency=concurrency or self.cfg.concurrency)
 
         async def _worker(sample_id: str, sample: DuplexSample) -> dict[str, Any] | None:
             qc = await evaluate_sample(
@@ -176,4 +188,5 @@ class FullDuplexTask(BaseTask):
             worker_fn=_worker,
             output_jsonl=ctx.output_dir / "dataset.jsonl",
             resume=resume,
+            stop_event=stop_event,
         )

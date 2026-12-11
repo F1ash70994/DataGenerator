@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import math
+import os
 import random
 import wave
 from pathlib import Path
@@ -281,4 +282,10 @@ def load_wav(path: str | Path) -> tuple[np.ndarray, int]:
 def save_wav(path: str | Path, samples: np.ndarray, sample_rate: int) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(encode_wav_bytes(samples, sample_rate))
+    tmp = p.with_name(f".{p.stem}.tmp.{os.getpid()}.wav")
+    try:
+        tmp.write_bytes(encode_wav_bytes(samples, sample_rate))
+        tmp.replace(p)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)

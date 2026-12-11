@@ -31,6 +31,7 @@ htmlcov/
 !.env.example
 configs/*.local.yaml
 configs/*.local.yml
+configs/models.runtime.yaml
 configs/voices.jsonl
 
 # Generated datasets, caches, logs & large audio/model artifacts

@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from datagen.core.config import TTSEndpointConfig  # noqa: E402
+from datagen.core.runner import AsyncBatchRunner  # noqa: E402
+from datagen.providers.tts import Qwen3TTSProvider  # noqa: E402
+from datagen.runtime.vram import GPUStatus, plan_tts_delta  # noqa: E402
+
+
+class TestElasticRuntime(unittest.TestCase):
+    def test_elastic_scale_up_when_100gb_training_finishes_and_scale_down_on_spike(self) -> None:
+        # Phase 1: Both H200 GPUs have 100 GiB occupied by training -> 41 GiB free each
+        # GPU 0 runs LLM (~22 GiB used -> 19 GiB free), GPU 1 runs 3 TTS workers (~18 GiB used -> 23 GiB free)
+        st_busy = {
+            0: GPUStatus(gpu_id=0, total_gb=141.0, used_gb=122.0, free_gb=19.0),
+            1: GPUStatus(gpu_id=1, total_gb=141.0, used_gb=118.0, free_gb=23.0),
+        }
+        delta_steady = plan_tts_delta(
+            statuses=st_busy,
+            active_counts_by_gpu={0: 0, 1: 3},
+            reserve_gb=18.0,
+            worker_vram_gb=6.0,
+            max_workers_per_gpu=6,
+            max_total_workers=12,
+        )
+        # Neither scale up nor scale down while steady inside safe budget
+        self.assertEqual(delta_steady.add_gpus, [])
+        self.assertEqual(delta_steady.remove_gpu_counts, {})
+
+        # Phase 2: Co-located training finishes -> 100 GiB freed on BOTH GPU 0 & GPU 1!
+        st_freed = {
+            0: GPUStatus(gpu_id=0, total_gb=141.0, used_gb=22.0, free_gb=119.0),
+            1: GPUStatus(gpu_id=1, total_gb=141.0, used_gb=18.0, free_gb=123.0),
+        }
+        delta_up = plan_tts_delta(
+            statuses=st_freed,
+            active_counts_by_gpu={0: 0, 1: 3},
+            reserve_gb=18.0,
+            worker_vram_gb=6.0,
+            max_workers_per_gpu=6,
+            max_total_workers=12,
+        )
+        # Should add 3 more on GPU 1 (reaching cap 6) and 6 on GPU 0 (total 3 -> 12 workers!)
+        self.assertEqual(delta_up.add_gpus.count(0), 6)
+        self.assertEqual(delta_up.add_gpus.count(1), 3)
+        self.assertEqual(delta_up.remove_gpu_counts, {})
+
+        # Phase 3: External memory spike eats into the 18 GiB safety buffer (free drops to 11 GiB on GPU 1)
+        st_spike = {
+            0: GPUStatus(gpu_id=0, total_gb=141.0, used_gb=100.0, free_gb=41.0),
+            1: GPUStatus(gpu_id=1, total_gb=141.0, used_gb=130.0, free_gb=11.0),
+        }
+        delta_down = plan_tts_delta(
+            statuses=st_spike,
+            active_counts_by_gpu={0: 3, 1: 4},
+            reserve_gb=18.0,
+            worker_vram_gb=6.0,
+            max_workers_per_gpu=6,
+            max_total_workers=12,
+        )
+        # Deficit = 18 - 11 = 7 GiB -> ceil(7/6) = 2 workers drained from GPU 1
+        self.assertEqual(delta_down.remove_gpu_counts.get(1), 2)
+        self.assertEqual(delta_down.add_gpus, [])
+
+    def test_tts_pool_hot_add_and_graceful_drain(self) -> None:
+        async def _run() -> None:
+            cfg = TTSEndpointConfig(
+                name="qwen3",
+                kind="qwen3_tts",
+                api_format="custom",
+                endpoints=["http://127.0.0.1:9001", "http://127.0.0.1:9002"],
+            )
+            provider = Qwen3TTSProvider(cfg)
+            self.assertEqual(provider.active_endpoints, ["http://127.0.0.1:9001", "http://127.0.0.1:9002"])
+
+            # Simulate an in-flight request on :9002 before draining it
+            provider._pool._slots["http://127.0.0.1:9002"].inflight = 1
+            provider.set_endpoints(["http://127.0.0.1:9001", "http://127.0.0.1:9003", "http://127.0.0.1:9004"])
+
+            # Active endpoints immediately exclude draining :9002 and include :9003, :9004
+            self.assertEqual(
+                provider.active_endpoints,
+                ["http://127.0.0.1:9001", "http://127.0.0.1:9003", "http://127.0.0.1:9004"],
+            )
+            # In-flight count on :9002 remains tracked until request completes
+            self.assertEqual(provider.inflight_count("http://127.0.0.1:9002"), 1)
+
+            await provider.close()
+
+        asyncio.run(_run())
+
+    def test_runner_ctrl_c_stop_event_and_exact_resume(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td) / "dataset.jsonl"
+                runner = AsyncBatchRunner(concurrency=2, log_every=50)
+                items = [(f"fd_{i:06d}", i) for i in range(10)]
+                stop_ev = asyncio.Event()
+
+                async def worker(sid: str, idx: int) -> dict[str, int | str]:
+                    await asyncio.sleep(0.01)
+                    if idx >= 3:
+                        stop_ev.set()
+                    return {"sample_id": sid, "idx": idx}
+
+                # First run interrupted mid-way
+                s1 = await runner.run(items, worker, out, resume=True, stop_event=stop_ev)
+                self.assertTrue(s1.interrupted)
+                self.assertLess(s1.succeeded, 10)
+                first_done = s1.succeeded
+
+                # Simulate an extra corrupt/incomplete line from power loss (must be safely ignored)
+                with out.open("a", encoding="utf-8") as f:
+                    f.write('{"sample_id": "corrupt_partial\n')
+
+                # Second run resumes and finishes only the remaining items
+                s2 = await runner.run(items, worker, out, resume=True)
+                self.assertFalse(s2.interrupted)
+                self.assertEqual(s2.skipped_existing, first_done)
+                self.assertEqual(s2.succeeded, 10 - first_done)
+
+                valid_rows = []
+                for line in out.read_text(encoding="utf-8").splitlines():
+                    try:
+                        valid_rows.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+                self.assertEqual(len(valid_rows), 10)
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Unified elastic production runner with live VRAM OOM guard, auto scale-up, and Ctrl+C resume.
+
+Features:
+  1. Crash & Ctrl+C safe resume: press Ctrl+C anytime; re-running the exact same command
+     continues directly from completed sample_ids in dataset.jsonl / rendered.jsonl / scripts.jsonl.
+  2. Live VRAM monitor (every `--poll-interval` seconds): always keeps `--reserve-gb` (default 18 GiB,
+     within 15~20 GiB) untouched to prevent OOM.
+  3. Elastic GPU scaling: if co-located training finishes and releases VRAM (e.g. 100 GiB freed),
+     automatically spawns extra Qwen3-TTS workers across available GPUs and hot-adds them to the
+     running TTS pool without interrupting in-flight samples.
+
+Usage:
+  ./envs/datagen/bin/python scripts/run_elastic.py \
+      -c configs/full_duplex.yaml \
+      -n 10000 \
+      -o outputs/run01
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import signal
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT_DIR / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from datagen.core.config import FullDuplexConfig, LLMEndpointConfig, TTSEndpointConfig, load_yaml_config  # noqa: E402
+from datagen.core.task import TaskContext  # noqa: E402
+from datagen.providers.aligner import ProportionalAligner  # noqa: E402
+from datagen.providers.base import WeightedRouter  # noqa: E402
+from datagen.providers.llm import MockTextLLM, OpenAICompatLLM  # noqa: E402
+from datagen.providers.tts import MockTTSProvider, Qwen3TTSProvider  # noqa: E402
+from datagen.runtime.supervisor import ElasticServiceSupervisor  # noqa: E402
+from datagen.runtime.vram import DEFAULT_RESERVE_GB, TTS_WORKER_VRAM_GB  # noqa: E402
+from datagen.tasks.full_duplex import FullDuplexTask  # noqa: E402
+
+logger = logging.getLogger("run_elastic")
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Elastic GPU-aware Full-Duplex data production runner.")
+    p.add_argument("-c", "--config", default="configs/full_duplex.yaml", help="Path to full_duplex.yaml")
+    p.add_argument("-n", "--num-samples", type=int, default=100, help="Target total samples")
+    p.add_argument("-o", "--output-dir", required=True, help="Output directory")
+    p.add_argument("--id-prefix", default="fd", help="Sample ID prefix")
+    p.add_argument("--stage", default="run", choices=["run", "scripts", "render", "qc"])
+    p.add_argument("--llm-model", default="/lizhou/models/Qwen3-8B")
+    p.add_argument("--tts-model", default="/lizhou/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
+    p.add_argument("--tts-mode", default="voice_design", choices=["voice_design", "voice_clone", "custom_voice"])
+    p.add_argument("--llm-gpu", type=int, default=0)
+    p.add_argument("--tts-gpus", default="0,1", help="Comma-separated GPU IDs eligible for elastic TTS workers")
+    p.add_argument("--reserve-gb", type=float, default=DEFAULT_RESERVE_GB, help="Extra GiB to keep free (15~20)")
+    p.add_argument("--tts-worker-gb", type=float, default=TTS_WORKER_VRAM_GB)
+    p.add_argument("--max-tts-per-gpu", type=int, default=6)
+    p.add_argument("--max-total-tts", type=int, default=12)
+    p.add_argument("--poll-interval", type=float, default=15.0, help="VRAM monitor interval in seconds")
+    p.add_argument("--tts-cache-dir", default="cache/tts")
+    p.add_argument("--no-resume", action="store_true")
+    p.add_argument("--mock", action="store_true", help="Run offline with mock models (no GPU required)")
+    p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    return p.parse_args()
+
+
+async def run_async(args: argparse.Namespace) -> None:
+    task_cfg: FullDuplexConfig = load_yaml_config(args.config, FullDuplexConfig)
+    tts_gpus = [int(x.strip()) for x in args.tts_gpus.split(",") if x.strip()]
+
+    need_llm = args.stage in ("run", "scripts")
+    need_tts = args.stage in ("run", "render")
+
+    stop_event = asyncio.Event()
+    ctrl_c_count = 0
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        nonlocal ctrl_c_count
+        ctrl_c_count += 1
+        if ctrl_c_count == 1:
+            logger.warning(
+                "Signal %s received: finishing in-flight items safely & shutting down (press Ctrl+C again to force)...",
+                signum,
+            )
+            stop_event.set()
+        else:
+            raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    supervisor: ElasticServiceSupervisor | None = None
+    llm_router = None
+    tts_router = None
+    aligner = ProportionalAligner()
+    monitor_task: asyncio.Task[None] | None = None
+
+    try:
+        qwen_tts_provider: Qwen3TTSProvider | None = None
+        if args.mock:
+            llm_router = WeightedRouter([(MockTextLLM(), 1.0)])
+            tts_router = WeightedRouter(
+                [(MockTTSProvider(sample_rate=task_cfg.acoustic.sample_rate, cache_dir=args.tts_cache_dir), 1.0)]
+            )
+        else:
+            supervisor = ElasticServiceSupervisor(
+                root_dir=ROOT_DIR,
+                llm_model=args.llm_model,
+                tts_model=args.tts_model,
+                tts_mode=args.tts_mode,
+                llm_gpu=args.llm_gpu,
+                tts_gpus=tts_gpus,
+                reserve_gb=args.reserve_gb,
+                worker_vram_gb=args.tts_worker_gb,
+                max_tts_per_gpu=args.max_tts_per_gpu,
+                max_total_tts=args.max_total_tts,
+                poll_interval_s=args.poll_interval,
+            )
+            llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_tts)
+
+            if need_llm:
+                assert llm_plan is not None
+                llm_cfg = LLMEndpointConfig(
+                    name="local-llm",
+                    base_url="http://127.0.0.1:8000/v1",
+                    api_key="EMPTY",
+                    model=args.llm_model,
+                    max_concurrency=llm_plan.max_concurrency,
+                    temperature=0.8,
+                    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                )
+                llm_router = WeightedRouter([(OpenAICompatLLM(llm_cfg), 1.0)])
+            else:
+                llm_router = WeightedRouter([(MockTextLLM(), 1.0)])
+
+            if need_tts:
+                tts_cfg = TTSEndpointConfig(
+                    name="local-qwen3-tts",
+                    kind="qwen3_tts",
+                    api_format="custom",
+                    endpoints=tts_urls,
+                    model=Path(args.tts_model).name,
+                    max_concurrency_per_endpoint=1,
+                    timeout_s=120.0,
+                )
+                qwen_tts_provider = Qwen3TTSProvider(tts_cfg, cache_dir=args.tts_cache_dir)
+                tts_router = WeightedRouter([(qwen_tts_provider, 1.0)])
+            else:
+                tts_router = WeightedRouter(
+                    [(MockTTSProvider(sample_rate=task_cfg.acoustic.sample_rate, cache_dir=args.tts_cache_dir), 1.0)]
+                )
+
+            if need_tts:
+                monitor_task = asyncio.create_task(
+                    supervisor.monitor_loop(tts_provider=qwen_tts_provider, stop_event=stop_event)
+                )
+
+        ctx = TaskContext(
+            output_dir=Path(args.output_dir),
+            llm_router=llm_router,
+            tts_router=tts_router,
+            aligner=aligner,
+            audio_llm=None,
+        )
+        task = FullDuplexTask(task_cfg)
+        resume = not args.no_resume
+        # Feed enough concurrent tasks so elastic scale-up immediately saturates new TTS workers
+        pipeline_concurrency = max(task_cfg.concurrency, args.max_total_tts * 2)
+
+        if args.stage == "run":
+            stats = await task.run_end_to_end(
+                num_samples=args.num_samples,
+                ctx=ctx,
+                resume=resume,
+                id_prefix=args.id_prefix,
+                stop_event=stop_event,
+                concurrency=pipeline_concurrency,
+            )
+        elif args.stage == "scripts":
+            stats = await task.run_stage1_scripts(
+                num_samples=args.num_samples,
+                ctx=ctx,
+                resume=resume,
+                id_prefix=args.id_prefix,
+                stop_event=stop_event,
+                concurrency=pipeline_concurrency,
+            )
+        elif args.stage == "render":
+            stats = await task.run_stage2_3_render(
+                ctx=ctx,
+                resume=resume,
+                stop_event=stop_event,
+                concurrency=pipeline_concurrency,
+            )
+        else:
+            stats = await task.run_stage4_qc(
+                ctx=ctx,
+                resume=resume,
+                stop_event=stop_event,
+                concurrency=pipeline_concurrency,
+            )
+
+        status_word = "INTERRUPTED (safe to resume)" if stats.interrupted else "COMPLETED"
+        print(
+            f"[{args.stage}] {status_word} in {stats.elapsed_s:.2f}s | "
+            f"ok={stats.succeeded} filtered={stats.filtered} "
+            f"failed={stats.failed} skipped={stats.skipped_existing}"
+        )
+    finally:
+        stop_event.set()
+        if monitor_task is not None:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
+        if llm_router is not None:
+            await llm_router.close_all()
+        if tts_router is not None:
+            await tts_router.close_all()
+        await aligner.close()
+        if supervisor is not None:
+            supervisor.shutdown_all()
+
+
+def main() -> None:
+    args = parse_args()
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+    try:
+        asyncio.run(run_async(args))
+    except KeyboardInterrupt:
+        logger.warning("Forced exit via double Ctrl+C.")
+
+
+if __name__ == "__main__":
+    main()
