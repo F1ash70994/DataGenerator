@@ -91,6 +91,11 @@ class ElasticServiceSupervisor:
         self.log_dir = log_dir or (self.root_dir / "logs/services")
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
+        self._llm_proc: Optional[subprocess.Popen[bytes]] = None
+        self._tts_workers: list[ManagedTTSWorker] = []
+        self._next_port = 9001
+        self._log_files: list[object] = []
+
     @staticmethod
     def _resolve_bin(explicit: str | None, candidates: list[Path], fallback: str) -> str:
         if explicit:
@@ -99,11 +104,6 @@ class ElasticServiceSupervisor:
             if cand.exists() and os.access(cand, os.X_OK):
                 return str(cand)
         return fallback
-
-        self._llm_proc: Optional[subprocess.Popen[bytes]] = None
-        self._tts_workers: list[ManagedTTSWorker] = []
-        self._next_port = 9001
-        self._log_files: list[object] = []
 
     def _spawn_vllm(self, plan: LLMPlan) -> None:
         log_fp = (self.log_dir / "vllm_8000.log").open("wb")

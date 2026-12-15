@@ -14,6 +14,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from datagen.core.config import TTSEndpointConfig  # noqa: E402
 from datagen.core.runner import AsyncBatchRunner  # noqa: E402
 from datagen.providers.tts import Qwen3TTSProvider  # noqa: E402
+from datagen.runtime.supervisor import ElasticServiceSupervisor  # noqa: E402
 from datagen.runtime.vram import GPUStatus, plan_tts_delta  # noqa: E402
 
 
@@ -138,6 +139,22 @@ class TestElasticRuntime(unittest.TestCase):
                 self.assertEqual(len(valid_rows), 10)
 
         asyncio.run(_run())
+
+    def test_supervisor_initializes_runtime_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sup = ElasticServiceSupervisor(
+                root_dir=Path(td),
+                llm_model="/models/Qwen3-8B",
+                tts_model="/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+                llm_gpu=2,
+                tts_gpus=[2, 3],
+            )
+            self.assertIsNone(sup._llm_proc)
+            self.assertEqual(sup._tts_workers, [])
+            self.assertEqual(sup._next_port, 9001)
+            self.assertEqual(sup._log_files, [])
+            self.assertEqual(sup._active_counts_by_gpu(), {2: 0, 3: 0})
+            sup.shutdown_all()
 
 
 if __name__ == "__main__":
