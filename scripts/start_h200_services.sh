@@ -37,6 +37,8 @@ if [ ! -x "${TTS_PYTHON}" ]; then TTS_PYTHON="$(command -v python3)"; fi
 RUN_MODE="${RUN_MODE:-all}"         # all | llm | tts
 LLM_GPU="${LLM_GPU:-0}"
 TTS_GPUS="${TTS_GPUS:-1}"           # e.g. "1" or "0,1"
+LLM_PORT="${LLM_PORT:-8000}"
+TTS_BASE_PORT="${TTS_BASE_PORT:-9001}"
 LLM_MODEL="${LLM_MODEL:-/lizhou/models/Qwen3-8B}"
 TTS_MODEL="${TTS_MODEL:-/lizhou/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign}"
 TTS_MODE="${TTS_MODE:-voice_design}"
@@ -51,6 +53,8 @@ PLAN_ARGS=(
   --run-mode "${RUN_MODE}"
   --llm-gpu "${LLM_GPU}"
   --tts-gpus "${TTS_GPUS}"
+  --llm-port "${LLM_PORT}"
+  --tts-base-port "${TTS_BASE_PORT}"
   --llm-model "${LLM_MODEL}"
   --tts-model "${TTS_MODEL}"
   --reserve-gb "${RESERVE_VRAM_GB}"
@@ -93,12 +97,12 @@ print(l['gpu_memory_utilization'], l['max_model_len'], '1' if l['enforce_eager']
 
   CUDA_VISIBLE_DEVICES="${LLM_GPU}" nohup "${VLLM_BIN}" serve "${LLM_MODEL}" \
     --host 127.0.0.1 \
-    --port 8000 \
+    --port "${LLM_PORT}" \
     --gpu-memory-utilization "${LLM_UTIL}" \
     --max-model-len "${LLM_MAX_LEN}" \
     "${EXTRA_VLLM_FLAGS[@]}" \
-    > "${LOG_DIR}/vllm_8000.log" 2>&1 &
-  echo "  -> vLLM started on GPU ${LLM_GPU} port 8000 (log: ${LOG_DIR}/vllm_8000.log)"
+    > "${LOG_DIR}/vllm_${LLM_PORT}.log" 2>&1 &
+  echo "  -> vLLM started on GPU ${LLM_GPU} port ${LLM_PORT} (log: ${LOG_DIR}/vllm_${LLM_PORT}.log)"
 fi
 
 if [ "${RUN_MODE}" = "all" ] || [ "${RUN_MODE}" = "tts" ]; then

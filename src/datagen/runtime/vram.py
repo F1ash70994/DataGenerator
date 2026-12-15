@@ -268,6 +268,7 @@ def write_runtime_config(
     llm_plan: Optional[LLMPlan],
     tts_model: str,
     tts_plan: Optional[TTSPlan],
+    llm_port: int = 8000,
 ) -> None:
     existing: dict[str, Any] = {}
     if out_path.exists() and run_mode in ("llm", "tts"):
@@ -303,7 +304,7 @@ def write_runtime_config(
         data["text_llms"] = [
             {
                 "name": "local-llm",
-                "base_url": "http://127.0.0.1:8000/v1",
+                "base_url": f"http://127.0.0.1:{llm_port}/v1",
                 "api_key": "EMPTY",
                 "model": llm_model,
                 "max_concurrency": llm_plan.max_concurrency,

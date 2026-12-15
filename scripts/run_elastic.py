@@ -56,6 +56,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tts-mode", default="voice_design", choices=["voice_design", "voice_clone", "custom_voice"])
     p.add_argument("--llm-gpu", type=int, default=0)
     p.add_argument("--tts-gpus", default="0,1", help="Comma-separated GPU IDs eligible for elastic TTS workers")
+    p.add_argument("--llm-port", type=int, default=8000, help="Local port for vLLM server (change if 8000 is occupied)")
+    p.add_argument("--tts-base-port", type=int, default=9001, help="Starting local port for Qwen3-TTS workers")
     p.add_argument("--reserve-gb", type=float, default=DEFAULT_RESERVE_GB, help="Extra GiB to keep free (15~20)")
     p.add_argument("--tts-worker-gb", type=float, default=TTS_WORKER_VRAM_GB)
     p.add_argument("--max-tts-per-gpu", type=int, default=6)
@@ -123,6 +125,8 @@ async def run_async(args: argparse.Namespace) -> None:
                 poll_interval_s=args.poll_interval,
                 vllm_bin=args.vllm_bin,
                 tts_python=args.tts_python,
+                llm_port=args.llm_port,
+                tts_base_port=args.tts_base_port,
             )
             llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_tts)
 
@@ -130,7 +134,7 @@ async def run_async(args: argparse.Namespace) -> None:
                 assert llm_plan is not None
                 llm_cfg = LLMEndpointConfig(
                     name="local-llm",
-                    base_url="http://127.0.0.1:8000/v1",
+                    base_url=supervisor.llm_base_url,
                     api_key="EMPTY",
                     model=args.llm_model,
                     max_concurrency=llm_plan.max_concurrency,

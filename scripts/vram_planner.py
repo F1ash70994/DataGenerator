@@ -31,6 +31,8 @@ def main() -> None:
     parser.add_argument("--run-mode", default="all", choices=["all", "llm", "tts"])
     parser.add_argument("--llm-gpu", type=int, default=0)
     parser.add_argument("--tts-gpus", default="1")
+    parser.add_argument("--llm-port", type=int, default=8000)
+    parser.add_argument("--tts-base-port", type=int, default=9001)
     parser.add_argument("--llm-model", default="/lizhou/models/Qwen3-8B")
     parser.add_argument("--tts-model", default="/lizhou/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
     parser.add_argument("--reserve-gb", type=float, default=DEFAULT_RESERVE_GB)
@@ -73,6 +75,7 @@ def main() -> None:
         tts_p = plan_tts(
             [statuses[gid] for gid in tts_gpu_ids],
             reserve_gb=args.reserve_gb,
+            base_port=args.tts_base_port,
             worker_vram_gb=args.tts_worker_gb,
             max_workers_per_gpu=args.max_tts_per_gpu,
             explicit_total_workers=args.num_tts_workers,
@@ -85,6 +88,7 @@ def main() -> None:
         llm_plan=llm_p,
         tts_model=args.tts_model,
         tts_plan=tts_p,
+        llm_port=args.llm_port,
     )
 
     payload = {

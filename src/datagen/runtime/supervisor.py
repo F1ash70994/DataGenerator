@@ -66,6 +66,8 @@ class ElasticServiceSupervisor:
         vllm_bin: str | None = None,
         tts_python: str | None = None,
         log_dir: Path | None = None,
+        llm_port: int = 8000,
+        tts_base_port: int = 9001,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.llm_model = llm_model
@@ -78,6 +80,8 @@ class ElasticServiceSupervisor:
         self.max_tts_per_gpu = max_tts_per_gpu
         self.max_total_tts = max_total_tts
         self.poll_interval_s = poll_interval_s
+        self.llm_port = llm_port
+        self.tts_base_port = tts_base_port
         self.vllm_bin = self._resolve_bin(
             vllm_bin,
             [self.root_dir / "envs/vllm/bin/vllm"],
@@ -93,8 +97,12 @@ class ElasticServiceSupervisor:
 
         self._llm_proc: Optional[subprocess.Popen[bytes]] = None
         self._tts_workers: list[ManagedTTSWorker] = []
-        self._next_port = 9001
+        self._next_port = tts_base_port
         self._log_files: list[object] = []
+
+    @property
+    def llm_base_url(self) -> str:
+        return f"http://127.0.0.1:{self.llm_port}/v1"
 
     @staticmethod
     def _resolve_bin(explicit: str | None, candidates: list[Path], fallback: str) -> str:
@@ -106,7 +114,7 @@ class ElasticServiceSupervisor:
         return fallback
 
     def _spawn_vllm(self, plan: LLMPlan) -> None:
-        log_fp = (self.log_dir / "vllm_8000.log").open("wb")
+        log_fp = (self.log_dir / f"vllm_{self.llm_port}.log").open("wb")
         self._log_files.append(log_fp)
 
         cmd = [
@@ -116,7 +124,7 @@ class ElasticServiceSupervisor:
             "--host",
             "127.0.0.1",
             "--port",
-            "8000",
+            str(self.llm_port),
             "--gpu-memory-utilization",
             str(plan.gpu_memory_utilization),
             "--max-model-len",
@@ -128,8 +136,9 @@ class ElasticServiceSupervisor:
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = str(plan.gpu_id)
         logger.info(
-            "Launching vLLM on GPU %d (free=%.1fGiB, reserve=%.1fGiB, usable=%.1fGiB, util=%.3f, eager=%s)",
+            "Launching vLLM on GPU %d port %d (free=%.1fGiB, reserve=%.1fGiB, usable=%.1fGiB, util=%.3f, eager=%s)",
             plan.gpu_id,
+            self.llm_port,
             plan.free_gb,
             plan.reserve_gb,
             plan.usable_gb,
@@ -212,10 +221,12 @@ class ElasticServiceSupervisor:
             llm_plan = plan_llm(statuses[self.llm_gpu], self.llm_model, self.reserve_gb)
             self._spawn_vllm(llm_plan)
             assert self._llm_proc is not None
-            ok = await self._wait_for_health("http://127.0.0.1:8000/v1/models", self._llm_proc, timeout_s=240.0)
+            ok = await self._wait_for_health(f"{self.llm_base_url}/models", self._llm_proc, timeout_s=240.0)
             if not ok:
-                raise RuntimeError(f"vLLM failed to become ready. Check {self.log_dir / 'vllm_8000.log'}")
-            logger.info("vLLM is ready on http://127.0.0.1:8000/v1")
+                raise RuntimeError(
+                    f"vLLM failed to become ready. Check {self.log_dir / f'vllm_{self.llm_port}.log'}"
+                )
+            logger.info("vLLM is ready on %s", self.llm_base_url)
 
         if need_tts:
             # Re-query GPUs after vLLM claimed its memory so shared GPUs (e.g. GPU 0) reflect remaining free VRAM

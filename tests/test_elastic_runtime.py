@@ -148,10 +148,14 @@ class TestElasticRuntime(unittest.TestCase):
                 tts_model="/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
                 llm_gpu=2,
                 tts_gpus=[2, 3],
+                llm_port=18000,
+                tts_base_port=19001,
             )
             self.assertIsNone(sup._llm_proc)
             self.assertEqual(sup._tts_workers, [])
-            self.assertEqual(sup._next_port, 9001)
+            self.assertEqual(sup.llm_port, 18000)
+            self.assertEqual(sup.llm_base_url, "http://127.0.0.1:18000/v1")
+            self.assertEqual(sup._next_port, 19001)
             self.assertEqual(sup._log_files, [])
             self.assertEqual(sup._active_counts_by_gpu(), {2: 0, 3: 0})
             sup.shutdown_all()
