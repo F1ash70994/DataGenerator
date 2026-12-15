@@ -1,34 +1,46 @@
 #!/usr/bin/env python3
-"""Lightweight web inspector for Full-Duplex generated datasets AND reference Voice Banks.
+"""Lightweight, high-speed web inspector for Full-Duplex datasets AND reference Voice Banks.
+
+Performance optimizations for remote servers / SSH port forwarding:
+  - Automatic on-the-fly MP3 compression (ffmpeg libmp3lame with `-joint_stereo 0` for strict
+    L/R separation, or soundfile native MP3 fallback) shrinking transfer size by ~8x-10x,
+    with a one-click UI toggle back to lossless WAV.
+  - Thread-safe in-memory LRU audio cache + background pre-warming for Voice Bank clips.
+  - Full RFC 7233 HTTP Range (206) + ETag + Cache-Control support for instant seeking & browser caching.
+  - Cached JSONL / voice bank metadata (avoids repeated NFS directory/WAV scans) + GZip for JSON APIs.
 
 Run on the server:
-  # 1) 试听第 5/6 步生成的参考音色库（无需先生成数据集）
-  ./envs/datagen/bin/python scripts/demo_viewer.py --voices configs/voices.local.jsonl --port 7860
-  #    或直接传 WAV 目录：
-  ./envs/datagen/bin/python scripts/demo_viewer.py --voices data/voice_bank --port 7860
+  # 1) 试听参考音色库
+  ./envs/datagen/bin/python scripts/demo_viewer.py --voices configs/voices.local.jsonl --port 17860
 
-  # 2) 试听生成的全双工数据集（若存在 configs/voices.local.jsonl 会自动附带“音色库试听”页签）
-  ./envs/datagen/bin/python scripts/demo_viewer.py --dir outputs/trial10 --port 7860
-
-  # 3) 同时显式指定数据集和音色库
-  ./envs/datagen/bin/python scripts/demo_viewer.py --dir outputs/trial10 --voices configs/voices.local.jsonl --port 7860
+  # 2) 试听全双工数据集（若有 configs/voices.local.jsonl 会自动附带音色库页签）
+  ./envs/datagen/bin/python scripts/demo_viewer.py --dir outputs/trial10 --port 17860
 
 Then forward the port from your local Mac:
-  ssh -L 7860:127.0.0.1:7860 <user>@<SERVER_IP>
-and open http://127.0.0.1:7860 in your local browser.
+  ssh -L 17860:127.0.0.1:17860 <user>@<SERVER_IP>
+and open http://127.0.0.1:17860 in your local browser.
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import re
+import shutil
+import subprocess
+import threading
 import wave
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, Response
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -46,7 +58,7 @@ HTML_PAGE = """<!DOCTYPE html>
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
   header { padding: 12px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 16px; background: var(--panel-2); flex-wrap: wrap; }
   header h1 { margin: 0; font-size: 16px; font-weight: 600; }
-  .header-right { display: flex; align-items: center; gap: 10px; }
+  .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .tabs { display: flex; gap: 6px; background: var(--bg); padding: 4px; border-radius: 8px; border: 1px solid var(--border); }
   .tab-btn { padding: 6px 12px; border-radius: 6px; border: none; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; }
   .tab-btn:hover { color: var(--text); }
@@ -58,7 +70,8 @@ HTML_PAGE = """<!DOCTYPE html>
   .layout { display: grid; grid-template-columns: 320px 1fr; flex: 1; min-height: 0; width: 100%; }
   .sidebar { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; background: var(--panel-2); }
   .filters { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
-  .filters select, .filters input, .voice-toolbar select, .voice-toolbar input { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; }
+  .filters select, .filters input, .voice-toolbar select, .voice-toolbar input, .header-select { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; }
+  .filters select, .filters input, .voice-toolbar select, .voice-toolbar input { width: 100%; }
   .sample-list { overflow-y: auto; flex: 1; padding: 6px; }
   .sample-item { padding: 10px; border-radius: 8px; cursor: pointer; margin-bottom: 6px; border: 1px solid transparent; background: rgba(30,41,59,0.55); }
   .sample-item:hover { border-color: var(--border); }
@@ -130,6 +143,10 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="sub" id="summaryBar">Loading...</div>
   </div>
   <div class="header-right">
+    <select id="audioFormatSelect" class="header-select" onchange="onAudioFormatChange()" title="切换音频传输模式">
+      <option value="fast">极速模式 (MP3 · 省 ~10x 流量)</option>
+      <option value="wav">无损模式 (原始 WAV)</option>
+    </select>
     <div class="tabs">
       <button class="tab-btn active" id="tabDataset" onclick="switchTab('dataset')">
         样本检视 <span class="tab-count" id="datasetCount">0</span>
@@ -138,7 +155,7 @@ HTML_PAGE = """<!DOCTYPE html>
         音色库试听 <span class="tab-count" id="voicesCount">0</span>
       </button>
     </div>
-    <button class="btn" onclick="reloadAll()">刷新</button>
+    <button class="btn" onclick="reloadAll(true)">刷新</button>
   </div>
 </header>
 
@@ -195,10 +212,11 @@ let ALL_SAMPLES = [];
 let ALL_VOICES = [];
 let DATASET_META = {};
 let VOICES_META = {};
+let AUDIO_MODE = "fast";
+let ENCODER_LABEL = "wav";
 let CURRENT = null;
 let CURRENT_TAB = "dataset";
 let INITIALIZED_TAB = false;
-let REFRESH_TS = Date.now();
 let AUDIO_CTX = null;
 let STEREO_NODE = null;
 let STEREO_GAINS = null;
@@ -211,6 +229,14 @@ function switchTab(tab) {
   document.getElementById("viewDataset").classList.toggle("active", tab === "dataset");
   document.getElementById("viewVoices").classList.toggle("active", tab === "voices");
   updateSummaryBar();
+}
+
+function onAudioFormatChange() {
+  AUDIO_MODE = document.getElementById("audioFormatSelect").value;
+  renderVoices();
+  if (CURRENT) {
+    selectSample(CURRENT.sample_id);
+  }
 }
 
 function pauseOtherAudios(activeEl) {
@@ -229,12 +255,12 @@ function updateSummaryBar() {
   if (VOICES_META.voices_source) {
     parts.push(`音色库: ${VOICES_META.voices_source} (${ALL_VOICES.length} 个音色)`);
   }
-  document.getElementById("summaryBar").textContent = parts.length ? parts.join("  |  ") : "未加载数据或音色库";
+  parts.push(`音频引擎: ${ENCODER_LABEL}`);
+  document.getElementById("summaryBar").textContent = parts.join("  |  ");
 }
 
-async function reloadAll() {
-  REFRESH_TS = Date.now();
-  await Promise.all([loadSamples(), loadVoices()]);
+async function reloadAll(forceRefresh = false) {
+  await Promise.all([loadSamples(forceRefresh), loadVoices(forceRefresh)]);
   if (!INITIALIZED_TAB) {
     INITIALIZED_TAB = true;
     if (ALL_SAMPLES.length === 0 && ALL_VOICES.length > 0) {
@@ -247,10 +273,11 @@ async function reloadAll() {
   }
 }
 
-async function loadSamples() {
-  const res = await fetch("/api/samples");
+async function loadSamples(forceRefresh = false) {
+  const res = await fetch(forceRefresh ? "/api/samples?refresh=1" : "/api/samples");
   const data = await res.json();
   DATASET_META = data;
+  if (data.encoder) ENCODER_LABEL = data.encoder;
   ALL_SAMPLES = data.samples || [];
   document.getElementById("datasetCount").textContent = ALL_SAMPLES.length;
 
@@ -270,10 +297,11 @@ async function loadSamples() {
   }
 }
 
-async function loadVoices() {
-  const res = await fetch("/api/voices");
+async function loadVoices(forceRefresh = false) {
+  const res = await fetch(forceRefresh ? "/api/voices?refresh=1" : "/api/voices");
   const data = await res.json();
   VOICES_META = data;
+  if (data.encoder) ENCODER_LABEL = data.encoder;
   ALL_VOICES = data.voices || [];
   document.getElementById("voicesCount").textContent = ALL_VOICES.length;
   renderVoices();
@@ -303,12 +331,13 @@ function renderVoices() {
   }
 
   const readyCount = items.filter(v => v.has_audio).length;
-  sumEl.textContent = `来源: ${VOICES_META.voices_source || "-"} | 当前筛选显示 ${items.length} / ${ALL_VOICES.length} 个音色（其中 ${readyCount} 个有音频文件）`;
+  sumEl.textContent = `来源: ${VOICES_META.voices_source || "-"} | 当前筛选显示 ${items.length} / ${ALL_VOICES.length} 个音色（其中 ${readyCount} 个有音频文件 · 服务端已后台预压缩缓存）`;
 
   grid.innerHTML = items.map(v => {
     const roleCls = v.role_hint === "assistant" ? "assistant" : (v.role_hint === "user" ? "user" : "");
     const durBadge = v.duration_s != null ? `<span class="badge ok">${v.duration_s.toFixed(2)}s</span>` : "";
-    const audioUrl = `/api/voice_audio?voice_id=${encodeURIComponent(v.voice_id)}&t=${REFRESH_TS}`;
+    const ver = v.mtime_ns || 0;
+    const audioUrl = `/api/voice_audio?voice_id=${encodeURIComponent(v.voice_id)}&fmt=${AUDIO_MODE}&v=${ver}`;
     const audioHtml = v.has_audio
       ? `<audio controls preload="none" src="${audioUrl}" onplay="pauseOtherAudios(this)"></audio>`
       : `<div class="sub" style="color:#fb7185">未找到对应 WAV 文件（请检查 ref_audio_path 或运行 build_voice_bank.py）</div>`;
@@ -416,7 +445,7 @@ function setStereoChannel(mode) {
 function jumpToMs(ms) {
   const mono = document.getElementById("monoPlayer");
   const stereo = document.getElementById("stereoPlayer");
-  const target = (mono && !mono.paused) ? mono : (stereo || mono);
+  const target = (stereo && !stereo.paused) ? stereo : (mono || stereo);
   if (!target) return;
   target.currentTime = ms / 1000.0;
   target.play().catch(() => {});
@@ -485,8 +514,8 @@ function selectSample(sampleId) {
       </tr>`;
   }).join("");
 
-  const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}&t=${REFRESH_TS}` : "";
-  const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}&t=${REFRESH_TS}` : "";
+  const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}&fmt=${AUDIO_MODE}` : "";
+  const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}&fmt=${AUDIO_MODE}` : "";
 
   document.getElementById("detailArea").innerHTML = `
     <div class="card">
@@ -504,16 +533,16 @@ function selectSample(sampleId) {
     </div>
 
     <div class="card">
-      <h2>音频试听（点击下方时间轴任意块可跳转播放）</h2>
+      <h2>音频试听（按需加载 · 点击时间轴任意块可跳转播放）</h2>
       <div class="players">
         <div class="player-box">
           <label>混音单声道 (_mono.wav) — 推荐整体听感</label>
-          ${monoUrl ? `<audio id="monoPlayer" controls src="${monoUrl}" onplay="pauseOtherAudios(this)"></audio>` : `<div class="sub">未生成 mono_audio</div>`}
+          ${monoUrl ? `<audio id="monoPlayer" controls preload="metadata" src="${monoUrl}" onplay="pauseOtherAudios(this)"></audio>` : `<div class="sub">未生成 mono_audio</div>`}
         </div>
         <div class="player-box">
-          <label>双声道 (_stereo.wav: 左=User, 右=Assistant)</label>
+          <label>双声道 (_stereo.wav: 左=User, 右=Assistant · 点击播放再加载)</label>
           ${stereoUrl ? `
-            <audio id="stereoPlayer" controls src="${stereoUrl}" onplay="pauseOtherAudios(this)"></audio>
+            <audio id="stereoPlayer" controls preload="none" src="${stereoUrl}" onplay="pauseOtherAudios(this)"></audio>
             <div class="channel-btns">
               <button class="btn ch-btn active" data-mode="both" onclick="setStereoChannel('both')">双轨立体声</button>
               <button class="btn ch-btn" data-mode="user" onclick="setStereoChannel('user')">只听 User (Ch0)</button>
@@ -555,11 +584,214 @@ function selectSample(sampleId) {
   }
 }
 
-reloadAll();
+reloadAll(false);
 </script>
 </body>
 </html>
 """
+
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+@dataclass
+class _CachedAudio:
+    data: bytes
+    media_type: str
+    etag: str
+    filename: str
+
+
+class _FastAudioStore:
+    """In-memory LRU audio cache with fast on-the-fly MP3 compression (~8-10x smaller over SSH)."""
+
+    def __init__(self, max_bytes: int = 256 * 1024 * 1024) -> None:
+        self._max_bytes = max_bytes
+        self._cur_bytes = 0
+        self._cache: OrderedDict[tuple[str, int, int, str], _CachedAudio] = OrderedDict()
+        self._lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="audio_prewarm")
+        self._ffmpeg_bin = shutil.which("ffmpeg")
+        self.encoder: Literal["ffmpeg_mp3", "soundfile_mp3", "wav"] = self._detect_encoder()
+
+    def _detect_encoder(self) -> Literal["ffmpeg_mp3", "soundfile_mp3", "wav"]:
+        if self._ffmpeg_bin:
+            try:
+                out = subprocess.check_output(
+                    [self._ffmpeg_bin, "-hide_banner", "-encoders"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+                if "libmp3lame" in out:
+                    return "ffmpeg_mp3"
+            except Exception:
+                pass
+        try:
+            import numpy as np
+            import soundfile as sf
+
+            if "MP3" in sf.available_formats():
+                buf = io.BytesIO()
+                sf.write(buf, np.zeros(1600, dtype=np.float32), 16000, format="MP3")
+                if buf.tell() > 0:
+                    return "soundfile_mp3"
+        except Exception:
+            pass
+        return "wav"
+
+    @property
+    def encoder_label(self) -> str:
+        if self.encoder == "ffmpeg_mp3":
+            return "ffmpeg MP3 (极速压缩 · 独立双声道)"
+        if self.encoder == "soundfile_mp3":
+            return "soundfile MP3 (极速压缩)"
+        return "原始 WAV (未检测到 MP3 编码器)"
+
+    @staticmethod
+    def _wav_channels(path: Path) -> int:
+        try:
+            with wave.open(str(path), "rb") as wf:
+                return max(1, int(wf.getnchannels()))
+        except Exception:
+            return 1
+
+    def _encode_fast(self, path: Path) -> tuple[bytes, str, str]:
+        if self.encoder == "ffmpeg_mp3" and self._ffmpeg_bin:
+            channels = self._wav_channels(path)
+            cmd = [
+                self._ffmpeg_bin,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(path),
+                "-vn",
+                "-ac",
+                str(2 if channels >= 2 else 1),
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "96k" if channels >= 2 else "64k",
+            ]
+            if channels >= 2:
+                # Strict simple stereo so Ch0 (User) and Ch1 (Assistant) never bleed when soloed
+                cmd.extend(["-joint_stereo", "0"])
+            cmd.extend(["-f", "mp3", "pipe:1"])
+            try:
+                mp3_bytes = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=30)
+                if mp3_bytes:
+                    return mp3_bytes, "audio/mpeg", f"{path.stem}.mp3"
+            except Exception:
+                pass
+
+        if self.encoder == "soundfile_mp3":
+            try:
+                import soundfile as sf
+
+                data, sr = sf.read(str(path), dtype="float32")
+                buf = io.BytesIO()
+                sf.write(buf, data, int(sr), format="MP3")
+                mp3_bytes = buf.getvalue()
+                if mp3_bytes:
+                    return mp3_bytes, "audio/mpeg", f"{path.stem}.mp3"
+            except Exception:
+                pass
+
+        return path.read_bytes(), "audio/wav", path.name
+
+    def get(self, path: Path, fmt: str = "fast") -> _CachedAudio | None:
+        st = path.stat()
+        mode = "fast" if fmt == "fast" and self.encoder != "wav" else "wav"
+        # Skip RAM caching for unusually huge raw WAV files (> 32 MiB)
+        if mode == "wav" and st.st_size > 32 * 1024 * 1024:
+            return None
+
+        key = (str(path), st.st_mtime_ns, st.st_size, mode)
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+                return hit
+
+        if mode == "fast":
+            raw, media_type, fname = self._encode_fast(path)
+        else:
+            raw, media_type, fname = path.read_bytes(), "audio/wav", path.name
+
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-{mode}"'
+        entry = _CachedAudio(data=raw, media_type=media_type, etag=etag, filename=fname)
+
+        with self._lock:
+            if key not in self._cache:
+                self._cache[key] = entry
+                self._cur_bytes += len(raw)
+                while self._cur_bytes > self._max_bytes and len(self._cache) > 1:
+                    _, evicted = self._cache.popitem(last=False)
+                    self._cur_bytes -= len(evicted.data)
+            else:
+                self._cache.move_to_end(key)
+        return entry
+
+    def prewarm(self, paths: list[Path], limit: int = 40) -> None:
+        for p in paths[:limit]:
+            if p.is_file():
+                self._pool.submit(self._safe_prewarm_one, p)
+
+    def _safe_prewarm_one(self, path: Path) -> None:
+        try:
+            self.get(path, fmt="fast")
+        except Exception:
+            pass
+
+
+def _serve_bytes_with_range(request: Request, entry: _CachedAudio) -> Response:
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=3600",
+        "ETag": entry.etag,
+        "Content-Disposition": f'inline; filename="{entry.filename}"',
+    }
+    if request.headers.get("if-none-match") == entry.etag:
+        return Response(status_code=304, headers=base_headers)
+
+    total = len(entry.data)
+    range_hdr = request.headers.get("range")
+    if not range_hdr:
+        base_headers["Content-Length"] = str(total)
+        return Response(content=entry.data, media_type=entry.media_type, headers=base_headers)
+
+    m = _RANGE_RE.match(range_hdr.strip())
+    if not m or total == 0:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{total}", **base_headers},
+        )
+
+    start_s, end_s = m.group(1), m.group(2)
+    if start_s == "" and end_s == "":
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{total}", **base_headers},
+        )
+    if start_s == "":
+        suffix = int(end_s)
+        start = max(0, total - suffix)
+        end = total - 1
+    else:
+        start = int(start_s)
+        end = min(total - 1, int(end_s)) if end_s else (total - 1)
+
+    if start >= total or start > end:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{total}", **base_headers},
+        )
+
+    chunk = entry.data[start : end + 1]
+    base_headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+    base_headers["Content-Length"] = str(len(chunk))
+    return Response(content=chunk, status_code=206, media_type=entry.media_type, headers=base_headers)
 
 
 def _find_manifest(data_dir: Path, explicit_manifest: str | None) -> Path:
@@ -642,6 +874,7 @@ def _load_voices(voices_source: Path | None) -> tuple[list[dict[str, Any]], dict
             lang = "zh" if low.startswith("zh") else ("en" if low.startswith("en") else "")
             role = "assistant" if "asst" in low or "assistant" in low else ("user" if "user" in low else "")
             resolved = wav.resolve()
+            st = resolved.stat()
             audio_map[vid] = resolved
             voices.append(
                 {
@@ -654,6 +887,7 @@ def _load_voices(voices_source: Path | None) -> tuple[list[dict[str, Any]], dict
                     "instruct": "",
                     "has_audio": True,
                     "duration_s": _wav_duration_s(resolved),
+                    "mtime_ns": st.st_mtime_ns,
                 }
             )
         return voices, audio_map
@@ -666,8 +900,10 @@ def _load_voices(voices_source: Path | None) -> tuple[list[dict[str, Any]], dict
             rec = json.loads(line)
             vid = str(rec.get("voice_id") or f"voice_{idx:02d}")
             wav_path = _resolve_voice_wav(rec.get("ref_audio_path"), voices_source)
+            mtime_ns = 0
             if wav_path is not None:
                 audio_map[vid] = wav_path
+                mtime_ns = wav_path.stat().st_mtime_ns
             voices.append(
                 {
                     "voice_id": vid,
@@ -680,6 +916,7 @@ def _load_voices(voices_source: Path | None) -> tuple[list[dict[str, Any]], dict
                     "instruct": rec.get("instruct", ""),
                     "has_audio": wav_path is not None,
                     "duration_s": _wav_duration_s(wav_path) if wav_path is not None else None,
+                    "mtime_ns": mtime_ns,
                 }
             )
     return voices, audio_map
@@ -692,26 +929,68 @@ def create_app(
 ) -> FastAPI:
     resolved_dir = data_dir.resolve() if data_dir is not None else None
     resolved_voices = voices_source.resolve() if voices_source is not None else _discover_default_voices_source()
+
+    audio_store = _FastAudioStore()
+    meta_lock = threading.Lock()
+    manifest_cache: dict[str, Any] = {"sig": None, "manifest_name": None, "records": []}
+    voice_cache: dict[str, Any] = {"loaded": False, "voices": [], "audio_map": {}}
+
+    def _get_voices_cached(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Path]]:
+        with meta_lock:
+            if not force and voice_cache["loaded"]:
+                return voice_cache["voices"], voice_cache["audio_map"]
+        voices, audio_map = _load_voices(resolved_voices)
+        with meta_lock:
+            voice_cache["loaded"] = True
+            voice_cache["voices"] = voices
+            voice_cache["audio_map"] = audio_map
+        if audio_map:
+            audio_store.prewarm(list(audio_map.values()))
+        return voices, audio_map
+
+    def _get_samples_cached(force: bool = False) -> tuple[str | None, list[dict[str, Any]]]:
+        if resolved_dir is None:
+            return None, []
+        mf = _find_manifest(resolved_dir, str(manifest_path) if manifest_path else None)
+        st = mf.stat()
+        sig = (str(mf), st.st_mtime_ns, st.st_size)
+        with meta_lock:
+            if not force and manifest_cache["sig"] == sig:
+                return manifest_cache["manifest_name"], manifest_cache["records"]
+        records = _load_records(mf)
+        with meta_lock:
+            manifest_cache["sig"] = sig
+            manifest_cache["manifest_name"] = mf.name
+            manifest_cache["records"] = records
+        return mf.name, records
+
+    # Pre-load & pre-warm Voice Bank at startup so first click is instant
+    if resolved_voices is not None:
+        _get_voices_cached(force=True)
+
     app = FastAPI(title="DataGenerator Full-Duplex & Voice Bank Inspector")
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return HTML_PAGE
 
     @app.get("/api/samples")
-    def list_samples() -> dict[str, Any]:
-        if resolved_dir is None:
-            return {"data_dir": None, "manifest": None, "samples": []}
-        mf = _find_manifest(resolved_dir, str(manifest_path) if manifest_path else None)
-        records = _load_records(mf)
+    def list_samples(refresh: int = Query(0)) -> dict[str, Any]:
+        mf_name, records = _get_samples_cached(force=bool(refresh))
         return {
-            "data_dir": str(resolved_dir),
-            "manifest": mf.name,
+            "data_dir": str(resolved_dir) if resolved_dir else None,
+            "manifest": mf_name,
+            "encoder": audio_store.encoder_label,
             "samples": records,
         }
 
     @app.get("/api/audio")
-    def get_audio(path: str = Query(..., description="Relative audio path under data_dir")) -> FileResponse:
+    def get_audio(
+        request: Request,
+        path: str = Query(..., description="Relative audio path under data_dir"),
+        fmt: Literal["fast", "wav"] = Query("fast"),
+    ) -> Response:
         if resolved_dir is None:
             raise HTTPException(status_code=404, detail="No dataset directory configured.")
         target = (resolved_dir / path).resolve()
@@ -721,23 +1000,39 @@ def create_app(
             raise HTTPException(status_code=403, detail="Access outside data_dir is forbidden.") from exc
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail=f"Audio file not found: {path}")
-        return FileResponse(target, media_type="audio/wav", filename=target.name)
+
+        entry = audio_store.get(target, fmt=fmt)
+        if entry is None:
+            return FileResponse(target, media_type="audio/wav", filename=target.name)
+        return _serve_bytes_with_range(request, entry)
 
     @app.get("/api/voices")
-    def list_voices() -> dict[str, Any]:
-        voices, _ = _load_voices(resolved_voices)
+    def list_voices(refresh: int = Query(0)) -> dict[str, Any]:
+        voices, _ = _get_voices_cached(force=bool(refresh))
         return {
             "voices_source": str(resolved_voices) if resolved_voices else None,
+            "encoder": audio_store.encoder_label,
             "voices": voices,
         }
 
     @app.get("/api/voice_audio")
-    def get_voice_audio(voice_id: str = Query(..., description="Voice ID from loaded voice bank")) -> FileResponse:
-        _, audio_map = _load_voices(resolved_voices)
+    def get_voice_audio(
+        request: Request,
+        voice_id: str = Query(..., description="Voice ID from loaded voice bank"),
+        fmt: Literal["fast", "wav"] = Query("fast"),
+    ) -> Response:
+        _, audio_map = _get_voices_cached(force=False)
         target = audio_map.get(voice_id)
         if target is None or not target.is_file():
+            _, audio_map = _get_voices_cached(force=True)
+            target = audio_map.get(voice_id)
+        if target is None or not target.is_file():
             raise HTTPException(status_code=404, detail=f"Voice audio not found for voice_id={voice_id}")
-        return FileResponse(target, media_type="audio/wav", filename=target.name)
+
+        entry = audio_store.get(target, fmt=fmt)
+        if entry is None:
+            return FileResponse(target, media_type="audio/wav", filename=target.name)
+        return _serve_bytes_with_range(request, entry)
 
     return app
 
