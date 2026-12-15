@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
-"""Lightweight web inspector for Full-Duplex generated datasets.
+"""Lightweight web inspector for Full-Duplex generated datasets AND reference Voice Banks.
 
-Run on the H200 server:
+Run on the server:
+  # 1) 试听第 5/6 步生成的参考音色库（无需先生成数据集）
+  ./envs/datagen/bin/python scripts/demo_viewer.py --voices configs/voices.local.jsonl --port 7860
+  #    或直接传 WAV 目录：
+  ./envs/datagen/bin/python scripts/demo_viewer.py --voices data/voice_bank --port 7860
+
+  # 2) 试听生成的全双工数据集（若存在 configs/voices.local.jsonl 会自动附带“音色库试听”页签）
   ./envs/datagen/bin/python scripts/demo_viewer.py --dir outputs/trial10 --port 7860
 
+  # 3) 同时显式指定数据集和音色库
+  ./envs/datagen/bin/python scripts/demo_viewer.py --dir outputs/trial10 --voices configs/voices.local.jsonl --port 7860
+
 Then forward the port from your local Mac:
-  ssh -L 7860:127.0.0.1:7860 root@<SERVER_IP>
+  ssh -L 7860:127.0.0.1:7860 <user>@<SERVER_IP>
 and open http://127.0.0.1:7860 in your local browser.
 """
 
@@ -13,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +35,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>DataGenerator · Full-Duplex Audio Inspector</title>
+<title>DataGenerator · Full-Duplex & Voice Bank Inspector</title>
 <style>
   :root {
     --bg: #0f172a; --panel: #1e293b; --panel-2: #0b1220; --border: #334155;
@@ -34,13 +44,21 @@ HTML_PAGE = """<!DOCTYPE html>
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
-  header { padding: 12px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; background: var(--panel-2); }
+  header { padding: 12px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 16px; background: var(--panel-2); flex-wrap: wrap; }
   header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  .header-right { display: flex; align-items: center; gap: 10px; }
+  .tabs { display: flex; gap: 6px; background: var(--bg); padding: 4px; border-radius: 8px; border: 1px solid var(--border); }
+  .tab-btn { padding: 6px 12px; border-radius: 6px; border: none; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+  .tab-count { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: rgba(148,163,184,0.18); }
   .sub { color: var(--muted); font-size: 12px; }
-  .layout { display: grid; grid-template-columns: 320px 1fr; flex: 1; min-height: 0; }
+  .view-panel { display: none; flex: 1; min-height: 0; }
+  .view-panel.active { display: flex; }
+  .layout { display: grid; grid-template-columns: 320px 1fr; flex: 1; min-height: 0; width: 100%; }
   .sidebar { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; background: var(--panel-2); }
   .filters { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
-  .filters select, .filters input { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; }
+  .filters select, .filters input, .voice-toolbar select, .voice-toolbar input { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; }
   .sample-list { overflow-y: auto; flex: 1; padding: 6px; }
   .sample-item { padding: 10px; border-radius: 8px; cursor: pointer; margin-bottom: 6px; border: 1px solid transparent; background: rgba(30,41,59,0.55); }
   .sample-item:hover { border-color: var(--border); }
@@ -50,9 +68,11 @@ HTML_PAGE = """<!DOCTYPE html>
   .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 11px; background: #334155; color: #e2e8f0; }
   .badge.ok { background: rgba(16,185,129,0.2); color: #34d399; }
   .badge.warn { background: rgba(244,63,94,0.2); color: #fb7185; }
+  .badge.user { background: rgba(56,189,248,0.2); color: #7dd3fc; }
+  .badge.assistant { background: rgba(167,139,250,0.22); color: #c4b5fd; }
   .main { overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
-  .card h2 { margin: 0 0 10px 0; font-size: 14px; color: #f8fafc; display: flex; justify-content: space-between; align-items: center; }
+  .card h2 { margin: 0 0 10px 0; font-size: 14px; color: #f8fafc; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .meta-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; font-size: 12px; }
   .kv { background: var(--panel-2); padding: 8px 10px; border-radius: 6px; }
   .kv .k { color: var(--muted); font-size: 11px; }
@@ -62,7 +82,8 @@ HTML_PAGE = """<!DOCTYPE html>
   .player-box label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
   audio { width: 100%; height: 36px; }
   .channel-btns { display: flex; gap: 6px; margin-top: 8px; }
-  .btn { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; cursor: pointer; }
+  .btn { padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; cursor: pointer; }
+  .btn:hover { border-color: #64748b; }
   .btn.active { border-color: var(--user); background: rgba(56,189,248,0.2); color: #7dd3fc; }
   .timeline-wrap { position: relative; background: var(--panel-2); border-radius: 8px; padding: 12px; border: 1px solid var(--border); }
   .lane { display: grid; grid-template-columns: 88px 1fr; align-items: center; gap: 10px; margin-bottom: 10px; }
@@ -81,55 +102,157 @@ HTML_PAGE = """<!DOCTYPE html>
   th { color: var(--muted); font-weight: 600; }
   .cut-tail { color: #fb7185; text-decoration: line-through; opacity: 0.75; }
   pre { margin: 0; background: var(--panel-2); padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 11px; max-height: 360px; }
-  @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } .players { grid-template-columns: 1fr; } }
+
+  /* Voice Bank View */
+  .voices-wrap { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; width: 100%; }
+  .voice-toolbar { display: grid; grid-template-columns: 160px 160px 160px 1fr; gap: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+  .voice-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 14px; }
+  .voice-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .voice-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .voice-id { font-size: 15px; font-weight: 700; color: #f8fafc; }
+  .voice-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+  .voice-field { background: var(--panel-2); border-radius: 6px; padding: 8px 10px; font-size: 12px; line-height: 1.5; }
+  .voice-field .k { color: var(--muted); font-size: 11px; margin-bottom: 2px; }
+  .voice-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
+
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: 1fr; }
+    .players { grid-template-columns: 1fr; }
+    .voice-toolbar { grid-template-columns: 1fr 1fr; }
+    .voice-grid { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
 <header>
   <div>
-    <h1>DataGenerator · Full-Duplex Audio Inspector</h1>
-    <div class="sub" id="summaryBar">Loading dataset...</div>
+    <h1>DataGenerator · Full-Duplex & Voice Bank Inspector</h1>
+    <div class="sub" id="summaryBar">Loading...</div>
   </div>
-  <div>
-    <button class="btn" onclick="loadSamples()">刷新列表</button>
+  <div class="header-right">
+    <div class="tabs">
+      <button class="tab-btn active" id="tabDataset" onclick="switchTab('dataset')">
+        样本检视 <span class="tab-count" id="datasetCount">0</span>
+      </button>
+      <button class="tab-btn" id="tabVoices" onclick="switchTab('voices')">
+        音色库试听 <span class="tab-count" id="voicesCount">0</span>
+      </button>
+    </div>
+    <button class="btn" onclick="reloadAll()">刷新</button>
   </div>
 </header>
 
-<div class="layout">
-  <aside class="sidebar">
-    <div class="filters">
-      <select id="patternFilter" onchange="renderList()">
-        <option value="">全部 Pattern (10类)</option>
-      </select>
-      <select id="langFilter" onchange="renderList()">
+<div class="view-panel active" id="viewDataset">
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="filters">
+        <select id="patternFilter" onchange="renderList()">
+          <option value="">全部 Pattern (10类)</option>
+        </select>
+        <select id="langFilter" onchange="renderList()">
+          <option value="">全部语言 (ZH + EN)</option>
+          <option value="zh">中文 (zh)</option>
+          <option value="en">英文 (en)</option>
+        </select>
+        <input id="searchBox" placeholder="搜索 sample_id / 文本..." oninput="renderList()" />
+      </div>
+      <div class="sample-list" id="sampleList"></div>
+    </aside>
+
+    <main class="main" id="detailArea">
+      <div class="card">左侧选择一条样本开始查看时间轴与试听。</div>
+    </main>
+  </div>
+</div>
+
+<div class="view-panel" id="viewVoices">
+  <div class="voices-wrap">
+    <div class="voice-toolbar">
+      <select id="vLangFilter" onchange="renderVoices()">
         <option value="">全部语言 (ZH + EN)</option>
         <option value="zh">中文 (zh)</option>
         <option value="en">英文 (en)</option>
       </select>
-      <input id="searchBox" placeholder="搜索 sample_id / 文本..." oninput="renderList()" />
+      <select id="vRoleFilter" onchange="renderVoices()">
+        <option value="">全部角色</option>
+        <option value="assistant">助手 (assistant)</option>
+        <option value="user">用户 (user)</option>
+      </select>
+      <select id="vGenderFilter" onchange="renderVoices()">
+        <option value="">全部性别</option>
+        <option value="female">女声 (female)</option>
+        <option value="male">男声 (male)</option>
+      </select>
+      <input id="vSearchBox" placeholder="搜索 voice_id / 文本 / 风格描述..." oninput="renderVoices()" />
     </div>
-    <div class="sample-list" id="sampleList"></div>
-  </aside>
-
-  <main class="main" id="detailArea">
-    <div class="card">左侧选择一条样本开始查看时间轴与试听。</div>
-  </main>
+    <div id="voicesSummary" class="sub"></div>
+    <div class="voice-grid" id="voiceGrid"></div>
+  </div>
 </div>
 
 <script>
 let ALL_SAMPLES = [];
+let ALL_VOICES = [];
+let DATASET_META = {};
+let VOICES_META = {};
 let CURRENT = null;
+let CURRENT_TAB = "dataset";
+let INITIALIZED_TAB = false;
+let REFRESH_TS = Date.now();
 let AUDIO_CTX = null;
 let STEREO_NODE = null;
 let STEREO_GAINS = null;
 let STEREO_MODE = "both";
 
+function switchTab(tab) {
+  CURRENT_TAB = tab;
+  document.getElementById("tabDataset").classList.toggle("active", tab === "dataset");
+  document.getElementById("tabVoices").classList.toggle("active", tab === "voices");
+  document.getElementById("viewDataset").classList.toggle("active", tab === "dataset");
+  document.getElementById("viewVoices").classList.toggle("active", tab === "voices");
+  updateSummaryBar();
+}
+
+function pauseOtherAudios(activeEl) {
+  document.querySelectorAll("audio").forEach(a => {
+    if (a !== activeEl && !a.paused) {
+      a.pause();
+    }
+  });
+}
+
+function updateSummaryBar() {
+  const parts = [];
+  if (DATASET_META.data_dir) {
+    parts.push(`数据集: ${DATASET_META.data_dir} (${ALL_SAMPLES.length} 条)`);
+  }
+  if (VOICES_META.voices_source) {
+    parts.push(`音色库: ${VOICES_META.voices_source} (${ALL_VOICES.length} 个音色)`);
+  }
+  document.getElementById("summaryBar").textContent = parts.length ? parts.join("  |  ") : "未加载数据或音色库";
+}
+
+async function reloadAll() {
+  REFRESH_TS = Date.now();
+  await Promise.all([loadSamples(), loadVoices()]);
+  if (!INITIALIZED_TAB) {
+    INITIALIZED_TAB = true;
+    if (ALL_SAMPLES.length === 0 && ALL_VOICES.length > 0) {
+      switchTab("voices");
+    } else {
+      switchTab("dataset");
+    }
+  } else {
+    updateSummaryBar();
+  }
+}
+
 async function loadSamples() {
   const res = await fetch("/api/samples");
   const data = await res.json();
+  DATASET_META = data;
   ALL_SAMPLES = data.samples || [];
-  document.getElementById("summaryBar").textContent =
-    `目录: ${data.data_dir} | 清单: ${data.manifest} | 共 ${ALL_SAMPLES.length} 条样本`;
+  document.getElementById("datasetCount").textContent = ALL_SAMPLES.length;
 
   const pSel = document.getElementById("patternFilter");
   const prevVal = pSel.value;
@@ -139,7 +262,74 @@ async function loadSamples() {
   pSel.value = prevVal;
 
   renderList();
-  if (!CURRENT && ALL_SAMPLES.length > 0) selectSample(ALL_SAMPLES[0].sample_id);
+  if (ALL_SAMPLES.length === 0) {
+    document.getElementById("detailArea").innerHTML =
+      `<div class="card">当前未加载全双工数据集（可用 <code>--dir outputs/trial10</code> 启动）。如只需试听参考音色，请切换到右上角「音色库试听」页签。</div>`;
+  } else if (!CURRENT) {
+    selectSample(ALL_SAMPLES[0].sample_id);
+  }
+}
+
+async function loadVoices() {
+  const res = await fetch("/api/voices");
+  const data = await res.json();
+  VOICES_META = data;
+  ALL_VOICES = data.voices || [];
+  document.getElementById("voicesCount").textContent = ALL_VOICES.length;
+  renderVoices();
+}
+
+function renderVoices() {
+  const lf = document.getElementById("vLangFilter").value;
+  const rf = document.getElementById("vRoleFilter").value;
+  const gf = document.getElementById("vGenderFilter").value;
+  const q = document.getElementById("vSearchBox").value.trim().toLowerCase();
+
+  const items = ALL_VOICES.filter(v => {
+    if (lf && v.language !== lf) return false;
+    if (rf && v.role_hint !== rf) return false;
+    if (gf && v.gender !== gf) return false;
+    if (q && !JSON.stringify(v).toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const sumEl = document.getElementById("voicesSummary");
+  const grid = document.getElementById("voiceGrid");
+
+  if (ALL_VOICES.length === 0) {
+    sumEl.textContent = "未检测到音色库。启动时传入 --voices configs/voices.local.jsonl 或 --voices data/voice_bank 即可试听。";
+    grid.innerHTML = "";
+    return;
+  }
+
+  const readyCount = items.filter(v => v.has_audio).length;
+  sumEl.textContent = `来源: ${VOICES_META.voices_source || "-"} | 当前筛选显示 ${items.length} / ${ALL_VOICES.length} 个音色（其中 ${readyCount} 个有音频文件）`;
+
+  grid.innerHTML = items.map(v => {
+    const roleCls = v.role_hint === "assistant" ? "assistant" : (v.role_hint === "user" ? "user" : "");
+    const durBadge = v.duration_s != null ? `<span class="badge ok">${v.duration_s.toFixed(2)}s</span>` : "";
+    const audioUrl = `/api/voice_audio?voice_id=${encodeURIComponent(v.voice_id)}&t=${REFRESH_TS}`;
+    const audioHtml = v.has_audio
+      ? `<audio controls preload="none" src="${audioUrl}" onplay="pauseOtherAudios(this)"></audio>`
+      : `<div class="sub" style="color:#fb7185">未找到对应 WAV 文件（请检查 ref_audio_path 或运行 build_voice_bank.py）</div>`;
+
+    return `
+      <div class="voice-card">
+        <div class="voice-card-head">
+          <div class="voice-id">${escapeHtml(v.voice_id)}</div>
+          <div class="voice-badges">
+            ${v.language ? `<span class="badge">${escapeHtml(v.language)}</span>` : ""}
+            ${v.role_hint ? `<span class="badge ${roleCls}">${escapeHtml(v.role_hint)}</span>` : ""}
+            ${v.gender ? `<span class="badge">${escapeHtml(v.gender)}</span>` : ""}
+            ${durBadge}
+          </div>
+        </div>
+        ${audioHtml}
+        ${v.ref_text ? `<div class="voice-field"><div class="k">参考文本 (ref_text)</div><div>${escapeHtml(v.ref_text)}</div></div>` : ""}
+        ${v.instruct ? `<div class="voice-field"><div class="k">音色描述 (instruct)</div><div>${escapeHtml(v.instruct)}</div></div>` : ""}
+        ${v.ref_audio_path ? `<div class="voice-path">${escapeHtml(v.ref_audio_path)}</div>` : ""}
+      </div>`;
+  }).join("");
 }
 
 function renderList() {
@@ -179,7 +369,6 @@ function renderList() {
 }
 
 function setupStereoRouting(audioEl) {
-  // Use Web Audio ChannelSplitter so user can solo Ch0 (User) or Ch1 (Assistant) live
   if (STEREO_NODE) { try { STEREO_NODE.disconnect(); } catch (e) {} }
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx) return;
@@ -197,7 +386,6 @@ function setupStereoRouting(audioEl) {
   audioEl._sourceNode.connect(splitter);
   splitter.connect(gLeft, 0);
   splitter.connect(gRight, 1);
-  // Route selected channels to both ears when soloed so it's comfortable on headphones
   gLeft.connect(merger, 0, 0);
   gRight.connect(merger, 0, 1);
   merger.connect(AUDIO_CTX.destination);
@@ -297,8 +485,8 @@ function selectSample(sampleId) {
       </tr>`;
   }).join("");
 
-  const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}` : "";
-  const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}` : "";
+  const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}&t=${REFRESH_TS}` : "";
+  const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}&t=${REFRESH_TS}` : "";
 
   document.getElementById("detailArea").innerHTML = `
     <div class="card">
@@ -320,12 +508,12 @@ function selectSample(sampleId) {
       <div class="players">
         <div class="player-box">
           <label>混音单声道 (_mono.wav) — 推荐整体听感</label>
-          ${monoUrl ? `<audio id="monoPlayer" controls src="${monoUrl}"></audio>` : `<div class="sub">未生成 mono_audio</div>`}
+          ${monoUrl ? `<audio id="monoPlayer" controls src="${monoUrl}" onplay="pauseOtherAudios(this)"></audio>` : `<div class="sub">未生成 mono_audio</div>`}
         </div>
         <div class="player-box">
           <label>双声道 (_stereo.wav: 左=User, 右=Assistant)</label>
           ${stereoUrl ? `
-            <audio id="stereoPlayer" controls src="${stereoUrl}"></audio>
+            <audio id="stereoPlayer" controls src="${stereoUrl}" onplay="pauseOtherAudios(this)"></audio>
             <div class="channel-btns">
               <button class="btn ch-btn active" data-mode="both" onclick="setStereoChannel('both')">双轨立体声</button>
               <button class="btn ch-btn" data-mode="user" onclick="setStereoChannel('user')">只听 User (Ch0)</button>
@@ -367,7 +555,7 @@ function selectSample(sampleId) {
   }
 }
 
-loadSamples();
+reloadAll();
 </script>
 </body>
 </html>
@@ -400,9 +588,111 @@ def _load_records(manifest_path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def create_app(data_dir: Path, manifest_path: Path | None = None) -> FastAPI:
-    resolved_dir = data_dir.resolve()
-    app = FastAPI(title="DataGenerator Full-Duplex Inspector")
+def _wav_duration_s(wav_path: Path) -> float | None:
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            frames = wf.getnframes()
+            sr = wf.getframerate()
+            if sr > 0:
+                return round(frames / float(sr), 3)
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_voice_wav(raw_path: str | None, source_path: Path) -> Path | None:
+    if not raw_path:
+        return None
+    cand = Path(raw_path)
+    if cand.is_file():
+        return cand.resolve()
+    for base in (source_path.parent, Path.cwd(), Path.cwd() / "data/voice_bank"):
+        alt = (base / raw_path) if not cand.is_absolute() else (base / cand.name)
+        if alt.is_file():
+            return alt.resolve()
+    return None
+
+
+def _discover_default_voices_source() -> Path | None:
+    root = Path(__file__).resolve().parents[1]
+    for cand in (
+        Path.cwd() / "configs/voices.local.jsonl",
+        root / "configs/voices.local.jsonl",
+        Path.cwd() / "data/voice_bank",
+        root / "data/voice_bank",
+    ):
+        if cand.is_file():
+            return cand.resolve()
+        if cand.is_dir() and any(cand.glob("*.wav")):
+            return cand.resolve()
+    return None
+
+
+def _load_voices(voices_source: Path | None) -> tuple[list[dict[str, Any]], dict[str, Path]]:
+    if voices_source is None or not voices_source.exists():
+        return [], {}
+
+    voices: list[dict[str, Any]] = []
+    audio_map: dict[str, Path] = {}
+
+    if voices_source.is_dir():
+        for wav in sorted(voices_source.glob("*.wav")):
+            vid = wav.stem
+            low = vid.lower()
+            lang = "zh" if low.startswith("zh") else ("en" if low.startswith("en") else "")
+            role = "assistant" if "asst" in low or "assistant" in low else ("user" if "user" in low else "")
+            resolved = wav.resolve()
+            audio_map[vid] = resolved
+            voices.append(
+                {
+                    "voice_id": vid,
+                    "language": lang,
+                    "gender": "",
+                    "role_hint": role,
+                    "ref_audio_path": str(resolved),
+                    "ref_text": "",
+                    "instruct": "",
+                    "has_audio": True,
+                    "duration_s": _wav_duration_s(resolved),
+                }
+            )
+        return voices, audio_map
+
+    with voices_source.open("r", encoding="utf-8") as f:
+        for idx, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            vid = str(rec.get("voice_id") or f"voice_{idx:02d}")
+            wav_path = _resolve_voice_wav(rec.get("ref_audio_path"), voices_source)
+            if wav_path is not None:
+                audio_map[vid] = wav_path
+            voices.append(
+                {
+                    "voice_id": vid,
+                    "language": rec.get("language", ""),
+                    "gender": rec.get("gender", ""),
+                    "role_hint": rec.get("role_hint", ""),
+                    "speaker_name": rec.get("speaker_name", ""),
+                    "ref_audio_path": str(wav_path) if wav_path else (rec.get("ref_audio_path") or ""),
+                    "ref_text": rec.get("ref_text", ""),
+                    "instruct": rec.get("instruct", ""),
+                    "has_audio": wav_path is not None,
+                    "duration_s": _wav_duration_s(wav_path) if wav_path is not None else None,
+                }
+            )
+    return voices, audio_map
+
+
+def create_app(
+    data_dir: Path | None = None,
+    manifest_path: Path | None = None,
+    voices_source: Path | None = None,
+) -> FastAPI:
+    resolved_dir = data_dir.resolve() if data_dir is not None else None
+    resolved_voices = voices_source.resolve() if voices_source is not None else _discover_default_voices_source()
+    app = FastAPI(title="DataGenerator Full-Duplex & Voice Bank Inspector")
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
@@ -410,6 +700,8 @@ def create_app(data_dir: Path, manifest_path: Path | None = None) -> FastAPI:
 
     @app.get("/api/samples")
     def list_samples() -> dict[str, Any]:
+        if resolved_dir is None:
+            return {"data_dir": None, "manifest": None, "samples": []}
         mf = _find_manifest(resolved_dir, str(manifest_path) if manifest_path else None)
         records = _load_records(mf)
         return {
@@ -420,6 +712,8 @@ def create_app(data_dir: Path, manifest_path: Path | None = None) -> FastAPI:
 
     @app.get("/api/audio")
     def get_audio(path: str = Query(..., description="Relative audio path under data_dir")) -> FileResponse:
+        if resolved_dir is None:
+            raise HTTPException(status_code=404, detail="No dataset directory configured.")
         target = (resolved_dir / path).resolve()
         try:
             target.relative_to(resolved_dir)
@@ -429,19 +723,51 @@ def create_app(data_dir: Path, manifest_path: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Audio file not found: {path}")
         return FileResponse(target, media_type="audio/wav", filename=target.name)
 
+    @app.get("/api/voices")
+    def list_voices() -> dict[str, Any]:
+        voices, _ = _load_voices(resolved_voices)
+        return {
+            "voices_source": str(resolved_voices) if resolved_voices else None,
+            "voices": voices,
+        }
+
+    @app.get("/api/voice_audio")
+    def get_voice_audio(voice_id: str = Query(..., description="Voice ID from loaded voice bank")) -> FileResponse:
+        _, audio_map = _load_voices(resolved_voices)
+        target = audio_map.get(voice_id)
+        if target is None or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Voice audio not found for voice_id={voice_id}")
+        return FileResponse(target, media_type="audio/wav", filename=target.name)
+
     return app
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Web inspector for Full-Duplex generated datasets.")
-    parser.add_argument("--dir", required=True, help="Output directory containing dataset.jsonl and audio/")
-    parser.add_argument("--manifest", default=None, help="Optional explicit JSONL path")
+    parser = argparse.ArgumentParser(description="Web inspector for Full-Duplex datasets and reference Voice Banks.")
+    parser.add_argument("--dir", default=None, help="Optional dataset output directory containing dataset.jsonl and audio/")
+    parser.add_argument("--manifest", default=None, help="Optional explicit dataset JSONL path")
+    parser.add_argument(
+        "--voices",
+        default=None,
+        help="Optional voice bank JSONL (e.g. configs/voices.local.jsonl) or WAV directory (e.g. data/voice_bank)",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)
     args = parser.parse_args()
 
-    app = create_app(Path(args.dir), Path(args.manifest) if args.manifest else None)
+    data_dir = Path(args.dir) if args.dir else None
+    manifest_path = Path(args.manifest) if args.manifest else None
+    voices_source = Path(args.voices) if args.voices else _discover_default_voices_source()
+
+    if data_dir is None and voices_source is None:
+        parser.error("请至少指定 --dir <数据集目录> 或 --voices <音色库 JSONL / WAV 目录>。")
+
+    app = create_app(data_dir=data_dir, manifest_path=manifest_path, voices_source=voices_source)
     print(f"Inspector running at http://{args.host}:{args.port}")
+    if data_dir:
+        print(f"  Dataset dir  : {data_dir.resolve()}")
+    if voices_source:
+        print(f"  Voice bank   : {voices_source.resolve()}")
     print(f"On your local Mac, forward with: ssh -L {args.port}:127.0.0.1:{args.port} <user>@<server_ip>")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
