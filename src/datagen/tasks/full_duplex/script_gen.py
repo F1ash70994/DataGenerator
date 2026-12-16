@@ -13,6 +13,17 @@ from datagen.tasks.full_duplex.planner import BACKCHANNEL_POOL, DialoguePlan, bu
 logger = logging.getLogger(__name__)
 
 _BARGE_IN_TYPES = {"barge_in_correction", "barge_in_pivot", "barge_in_stop"}
+_VALID_EVENT_TYPES = {
+    "normal",
+    "user_hesitation",
+    "barge_in_correction",
+    "barge_in_pivot",
+    "barge_in_stop",
+    "user_backchannel",
+    "noise_interference",
+    "assistant_backchannel",
+    "double_start",
+}
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
@@ -33,20 +44,180 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return obj
 
 
+def _normalize_speaker(raw_speaker: Any, fallback_idx: int) -> str:
+    s = str(raw_speaker or "").strip().lower()
+    if s in ("user", "human", "customer", "caller", "speaker_user"):
+        return "user"
+    if s in ("assistant", "ai", "bot", "agent", "system", "model", "speaker_assistant"):
+        return "assistant"
+    return "user" if fallback_idx % 2 == 1 else "assistant"
+
+
+def _clamp_ratio(val: Any, default: float = 0.5) -> float:
+    try:
+        r = float(val)
+    except (TypeError, ValueError):
+        return default
+    if 1.0 < r <= 100.0:
+        r /= 100.0
+    return round(max(0.15, min(0.85, r)), 2)
+
+
+def _normalize_event_type(raw_ev: Any, speaker: str, plan: DialoguePlan) -> str:
+    s = str(raw_ev or "normal").strip().lower().replace("-", "_").replace(" ", "_")
+    if s in _VALID_EVENT_TYPES:
+        return s
+    if s in ("user_hesitation_hold", "hesitation", "hesitation_hold", "hesitation_pause"):
+        return "user_hesitation"
+    if s in ("barge_in", "interrupt", "interruption", "user_barge_in", "bargein"):
+        return plan.pattern if plan.pattern in _BARGE_IN_TYPES else "barge_in_pivot"
+    if "correction" in s and "barge" in s:
+        return "barge_in_correction"
+    if "pivot" in s and "barge" in s:
+        return "barge_in_pivot"
+    if "stop" in s and "barge" in s:
+        return "barge_in_stop"
+    if s in ("backchannel", "listener_backchannel"):
+        return "assistant_backchannel" if speaker == "user" else "user_backchannel"
+    if s in ("noise", "transient_noise", "transient_noise_interference", "background_noise"):
+        return "noise_interference"
+    if s in ("double_start_yield", "simultaneous_start", "collision"):
+        return "double_start"
+    return "normal"
+
+
+def _sanitize_raw_turn(item: dict[str, Any], idx: int, plan: DialoguePlan) -> dict[str, Any]:
+    """Tolerate common 7B/8B LLM JSON quirks (null optionals, alias event_types, missing text)."""
+    speaker = _normalize_speaker(item.get("speaker"), fallback_idx=idx)
+    other_speaker = "assistant" if speaker == "user" else "user"
+    event_type = _normalize_event_type(item.get("event_type"), speaker=speaker, plan=plan)
+
+    spoken_prefix = item.get("spoken_prefix")
+    spoken_prefix = str(spoken_prefix).strip() if isinstance(spoken_prefix, str) and spoken_prefix.strip() else None
+    unspoken_suffix = item.get("unspoken_suffix")
+    unspoken_suffix = (
+        str(unspoken_suffix) if isinstance(unspoken_suffix, str) and unspoken_suffix.strip() else None
+    )
+
+    raw_hp = item.get("hesitation_parts")
+    hesitation_parts: list[str] | None = None
+    if isinstance(raw_hp, list):
+        cleaned = [str(p).strip() for p in raw_hp if p is not None and str(p).strip()]
+        if len(cleaned) >= 2:
+            hesitation_parts = cleaned
+
+    raw_text = item.get("text")
+    text = str(raw_text).strip() if raw_text is not None else ""
+    if spoken_prefix and unspoken_suffix:
+        text = f"{spoken_prefix}{unspoken_suffix}"
+    elif not text and hesitation_parts:
+        sep = "……" if plan.language == "zh" else "... "
+        text = sep.join(hesitation_parts)
+    if not text:
+        raise ValueError(f"Turn {idx} has empty text.")
+
+    raw_bcs = item.get("backchannels")
+    if isinstance(raw_bcs, dict):
+        raw_bcs = [raw_bcs]
+    elif not isinstance(raw_bcs, list):
+        raw_bcs = []
+
+    backchannels: list[dict[str, Any]] = []
+    default_ratios = [0.45, 0.72, 0.3, 0.6]
+    for bc_i, bc in enumerate(raw_bcs):
+        if isinstance(bc, str) and bc.strip():
+            backchannels.append(
+                {
+                    "speaker": other_speaker,
+                    "text": bc.strip(),
+                    "trigger_ratio": default_ratios[bc_i % len(default_ratios)],
+                }
+            )
+        elif isinstance(bc, dict):
+            bc_text = str(bc.get("text") or "").strip()
+            if not bc_text:
+                continue
+            bc_spk = _normalize_speaker(bc.get("speaker"), fallback_idx=0) if bc.get("speaker") else other_speaker
+            backchannels.append(
+                {
+                    "speaker": bc_spk,
+                    "text": bc_text,
+                    "trigger_ratio": _clamp_ratio(
+                        bc.get("trigger_ratio"), default=default_ratios[bc_i % len(default_ratios)]
+                    ),
+                }
+            )
+
+    raw_pause = item.get("hesitation_pause_ms")
+    hesitation_pause_ms: int | None = None
+    if raw_pause is not None:
+        try:
+            hesitation_pause_ms = max(200, int(raw_pause))
+        except (TypeError, ValueError):
+            hesitation_pause_ms = None
+
+    raw_nratio = item.get("noise_trigger_ratio")
+    noise_trigger_ratio = _clamp_ratio(raw_nratio, default=0.45) if raw_nratio is not None else None
+
+    raw_tid = item.get("turn_id", idx)
+    try:
+        turn_id = int(raw_tid)
+    except (TypeError, ValueError):
+        turn_id = idx
+
+    style_instruct = item.get("style_instruct")
+    style_instruct = str(style_instruct).strip() if isinstance(style_instruct, str) and style_instruct.strip() else None
+
+    return {
+        "turn_id": turn_id,
+        "speaker": speaker,
+        "event_type": event_type,
+        "text": text,
+        "spoken_prefix": spoken_prefix,
+        "unspoken_suffix": unspoken_suffix,
+        "hesitation_parts": hesitation_parts,
+        "hesitation_pause_ms": hesitation_pause_ms,
+        "backchannels": backchannels,
+        "inject_noise": bool(item.get("inject_noise")),
+        "noise_trigger_ratio": noise_trigger_ratio,
+        "style_instruct": style_instruct,
+    }
+
+
+def _has_barge_in_pair(turns: list[TurnSpec]) -> bool:
+    return any(
+        turns[i].speaker == "assistant"
+        and turns[i + 1].speaker == "user"
+        and turns[i + 1].event_type in _BARGE_IN_TYPES
+        for i in range(len(turns) - 1)
+    )
+
+
+def _has_double_start_pair(turns: list[TurnSpec]) -> bool:
+    return any(
+        turns[i].speaker == "assistant"
+        and turns[i].event_type == "double_start"
+        and turns[i + 1].speaker == "user"
+        and turns[i + 1].event_type == "double_start"
+        for i in range(len(turns) - 1)
+    )
+
+
 def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> list[TurnSpec]:
-    """Validate and lightly repair minor small-LLM formatting quirks so Stage 2 never crashes."""
+    """Validate, repair minor 8B LLM formatting quirks, and enforce full-duplex pattern semantics."""
     rng = random.Random(plan.seed + 7919)
     turns: list[TurnSpec] = []
 
     for i, item in enumerate(raw_turns, start=1):
-        turn = TurnSpec.model_validate({**item, "turn_id": item.get("turn_id", i)})
-        # Reconcile spoken_prefix + unspoken_suffix with text
-        if turn.spoken_prefix and turn.unspoken_suffix:
-            turn.text = f"{turn.spoken_prefix}{turn.unspoken_suffix}"
-        elif turn.hesitation_parts and len(turn.hesitation_parts) >= 2:
-            if not turn.text.strip():
-                sep = "……" if plan.language == "zh" else "... "
-                turn.text = sep.join(turn.hesitation_parts)
+        if not isinstance(item, dict):
+            continue
+        sanitized = _sanitize_raw_turn(item, idx=i, plan=plan)
+        turn = TurnSpec.model_validate(sanitized)
+
+        # If model provided hesitation_parts on a user turn but left event_type='normal', promote it
+        if turn.speaker == "user" and turn.hesitation_parts and len(turn.hesitation_parts) >= 2:
+            if turn.event_type == "normal":
+                turn.event_type = "user_hesitation"
 
         # Ensure user_hesitation has 2 split parts
         if turn.event_type == "user_hesitation" and (
@@ -70,6 +241,21 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
 
         turns.append(turn)
 
+    if len(turns) < 2:
+        raise ValueError("Dialogue script must contain at least 2 turns.")
+
+    # Auto-promote barge-in if assistant turn has spoken_prefix + unspoken_suffix followed by a user turn
+    target_barge_type = plan.pattern if plan.pattern in _BARGE_IN_TYPES else "barge_in_pivot"
+    for idx in range(len(turns) - 1):
+        if (
+            turns[idx].speaker == "assistant"
+            and turns[idx].spoken_prefix
+            and turns[idx].unspoken_suffix
+            and turns[idx + 1].speaker == "user"
+            and turns[idx + 1].event_type == "normal"
+        ):
+            turns[idx + 1].event_type = target_barge_type  # type: ignore[assignment]
+
     # Guarantee every barge-in user turn has a preceding assistant turn with spoken_prefix & unspoken_suffix
     for idx in range(1, len(turns)):
         if turns[idx].speaker == "user" and turns[idx].event_type in _BARGE_IN_TYPES:
@@ -86,9 +272,54 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
                     prev.spoken_prefix = txt[:split_i]
                     prev.unspoken_suffix = txt[split_i:]
 
-    if len(turns) < 2:
-        raise ValueError("Dialogue script must contain at least 2 turns.")
+    # Auto-pair double_start if model only tagged one side of an adjacent (assistant, user) pair
+    if plan.pattern == "double_start" and not _has_double_start_pair(turns):
+        for idx in range(len(turns) - 1):
+            if turns[idx].speaker == "assistant" and turns[idx + 1].speaker == "user":
+                if turns[idx].event_type == "double_start" or turns[idx + 1].event_type == "double_start":
+                    turns[idx].event_type = "double_start"
+                    turns[idx + 1].event_type = "double_start"
+                    break
+
+    # Strict semantic check: never silently accept a plain dialogue when a full-duplex pattern was planned
+    _verify_pattern_present(turns, plan)
     return turns
+
+
+def _verify_pattern_present(turns: list[TurnSpec], plan: DialoguePlan) -> None:
+    p = plan.pattern
+    has_hesitation = any(
+        t.speaker == "user" and t.event_type == "user_hesitation" and t.hesitation_parts and len(t.hesitation_parts) >= 2
+        for t in turns
+    )
+    has_barge_in = _has_barge_in_pair(turns)
+    has_user_bc = any(
+        t.speaker == "assistant" and any(bc.speaker == "user" for bc in t.backchannels) for t in turns
+    )
+    has_asst_bc = any(
+        t.speaker == "user" and any(bc.speaker == "assistant" for bc in t.backchannels) for t in turns
+    )
+    has_noise = any(t.speaker == "assistant" and t.inject_noise for t in turns)
+    has_double = _has_double_start_pair(turns)
+
+    if p == "user_hesitation_hold" and not has_hesitation:
+        raise ValueError("Pattern user_hesitation_hold missing user_hesitation turn with hesitation_parts.")
+    if p in _BARGE_IN_TYPES and not has_barge_in:
+        raise ValueError(f"Pattern {p} missing assistant->user barge-in pair.")
+    if p == "user_backchannel" and not has_user_bc:
+        raise ValueError("Pattern user_backchannel missing user backchannel on assistant turn.")
+    if p == "assistant_backchannel" and not has_asst_bc:
+        raise ValueError("Pattern assistant_backchannel missing assistant backchannel on user turn.")
+    if p == "noise_interference" and not has_noise:
+        raise ValueError("Pattern noise_interference missing inject_noise on assistant turn.")
+    if p == "double_start" and not has_double:
+        raise ValueError("Pattern double_start missing adjacent assistant+user double_start turns.")
+    if p == "multi_turn_mixed":
+        distinct_events = sum([has_hesitation, has_barge_in, has_user_bc or has_asst_bc, has_noise, has_double])
+        if distinct_events < 2:
+            raise ValueError(
+                f"Pattern multi_turn_mixed requires >=2 distinct full-duplex events, got {distinct_events}."
+            )
 
 
 async def generate_dialogue_script(
@@ -124,6 +355,13 @@ async def generate_dialogue_script(
             )
         except Exception as exc:
             last_err = exc
-            logger.debug("Script generation attempt %d failed for %s: %s", attempt + 1, plan.sample_id, exc)
+            logger.info(
+                "Script attempt %d/%d failed for %s (%s): %s",
+                attempt + 1,
+                max_retries,
+                plan.sample_id,
+                plan.pattern,
+                exc,
+            )
 
     raise RuntimeError(f"Failed to generate valid script for {plan.sample_id}: {last_err}")

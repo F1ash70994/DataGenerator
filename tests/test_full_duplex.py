@@ -17,7 +17,7 @@ from datagen.tasks.full_duplex import FullDuplexTask
 from datagen.tasks.full_duplex.planner import PATTERN_EVENTS, DialoguePlan
 from datagen.tasks.full_duplex.qc import evaluate_sample
 from datagen.tasks.full_duplex.renderer import FullDuplexRenderer, VoiceBank
-from datagen.tasks.full_duplex.script_gen import _extract_json_object, generate_dialogue_script
+from datagen.tasks.full_duplex.script_gen import _extract_json_object, _normalize_turns, generate_dialogue_script
 
 
 class TestFullDuplexPipeline(unittest.TestCase):
@@ -25,6 +25,77 @@ class TestFullDuplexPipeline(unittest.TestCase):
         raw = '<think>let me plan the dialogue carefully...</think>\n```json\n{"turns": [{"turn_id": 1}]}\n```'
         parsed = _extract_json_object(raw)
         self.assertEqual(parsed["turns"][0]["turn_id"], 1)
+
+    def test_normalize_repairs_8b_llm_quirks_and_enforces_pattern(self) -> None:
+        # 1) Typical 8B quirks: pattern name in event_type, null backchannels/inject_noise, missing text
+        plan_hes = DialoguePlan(
+            sample_id="q1",
+            seed=1,
+            language="zh",
+            pattern="user_hesitation_hold",
+            scenario="test",
+            user_persona="u",
+            assistant_persona="a",
+            planned_events=PATTERN_EVENTS["user_hesitation_hold"],
+        )
+        raw_turns = [
+            {
+                "turn_id": 1,
+                "speaker": "User",
+                "event_type": "user_hesitation_hold",
+                "hesitation_parts": ["我想订一张去", "嗯，去杭州的高铁票"],
+                "backchannels": None,
+                "inject_noise": None,
+            },
+            {
+                "turn_id": 2,
+                "speaker": "Assistant",
+                "event_type": None,
+                "text": "好的，帮您查一下去杭州的高铁。",
+                "backchannels": None,
+            },
+        ]
+        turns = _normalize_turns(raw_turns, plan_hes)
+        self.assertEqual(turns[0].event_type, "user_hesitation")
+        self.assertTrue(turns[0].text)
+        self.assertEqual(turns[0].hesitation_parts, ["我想订一张去", "嗯，去杭州的高铁票"])
+
+        # 2) Barge-in auto-promoted when assistant has spoken_prefix + unspoken_suffix, and plain dialogue rejected
+        plan_barge = DialoguePlan(
+            sample_id="q2",
+            seed=2,
+            language="en",
+            pattern="barge_in_stop",
+            scenario="test",
+            user_persona="u",
+            assistant_persona="a",
+            planned_events=PATTERN_EVENTS["barge_in_stop"],
+        )
+        turns_b = _normalize_turns(
+            [
+                {"turn_id": 1, "speaker": "user", "event_type": "normal", "text": "Read the headlines."},
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "spoken_prefix": "First story, markets opened higher",
+                    "unspoken_suffix": " led by semiconductor stocks.",
+                },
+                {"turn_id": 3, "speaker": "user", "event_type": "normal", "text": "Okay stop, that is enough."},
+                {"turn_id": 4, "speaker": "assistant", "event_type": "normal", "text": "Stopping now."},
+            ],
+            plan_barge,
+        )
+        self.assertEqual(turns_b[2].event_type, "barge_in_stop")
+
+        with self.assertRaises(ValueError):
+            _normalize_turns(
+                [
+                    {"turn_id": 1, "speaker": "user", "event_type": "normal", "text": "Hello"},
+                    {"turn_id": 2, "speaker": "assistant", "event_type": "normal", "text": "Hi there!"},
+                ],
+                plan_barge,
+            )
     def _make_ctx(self, tmpdir: Path, enable_audio_llm: bool = False) -> TaskContext:
         models_cfg = ModelsConfig(
             tts_cache_dir=str(tmpdir / "tts_cache"),

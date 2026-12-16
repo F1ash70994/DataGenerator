@@ -160,9 +160,13 @@ def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "你是一位专业的多模态全双工语音对话数据编剧。\n"
         "请严格输出合法的 JSON 对象，格式为 {\"turns\": [...]}，不要输出任何额外解释或 Markdown 标记。\n"
         "所有台词必须高度口语化、自然真实，适合直接送给 TTS 朗读（不要出现括号动作描写、表情符号、列表编号，数字尽量写成口语汉字）。\n"
-        "每个 turn 对象允许字段：turn_id (int), speaker ('user'|'assistant'), event_type, text, "
-        "spoken_prefix (可选), unspoken_suffix (可选), hesitation_parts (可选 string 列表), "
-        "backchannels (可选列表，元素含 speaker, text, trigger_ratio), inject_noise (可选 bool), noise_trigger_ratio (可选 float)。"
+        "每个 turn 对象必填字段：turn_id (int), speaker ('user' 或 'assistant'), event_type, text。\n"
+        "event_type 仅允许以下 9 个枚举值之一（切勿把 PATTERN 名如 user_hesitation_hold / multi_turn_mixed 填进 event_type）：\n"
+        "  normal | user_hesitation | barge_in_correction | barge_in_pivot | barge_in_stop | "
+        "user_backchannel | noise_interference | assistant_backchannel | double_start\n"
+        "可选字段（不需要时直接省略，不要填 null）：spoken_prefix, unspoken_suffix, "
+        "hesitation_parts (长度为2的字符串列表), backchannels (列表，元素含 speaker, text, trigger_ratio 介于 0.2~0.8), "
+        "inject_noise (bool), noise_trigger_ratio (float 介于 0.2~0.8)。"
     )
     user = (
         f"LANGUAGE: zh\n"
@@ -238,9 +242,13 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "You are an expert spoken dialogue scriptwriter for full-duplex speech AI.\n"
         "Return ONLY a valid JSON object of the form {\"turns\": [...]} with no markdown fences or commentary.\n"
         "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points; spell out numbers naturally).\n"
-        "Allowed fields per turn: turn_id (int), speaker ('user'|'assistant'), event_type, text, "
-        "spoken_prefix (optional), unspoken_suffix (optional), hesitation_parts (optional list of 2 strings), "
-        "backchannels (optional list of {speaker, text, trigger_ratio}), inject_noise (optional bool), noise_trigger_ratio (optional float)."
+        "Required fields per turn: turn_id (int), speaker ('user' or 'assistant'), event_type, text.\n"
+        "event_type MUST be one of these exact 9 values (NEVER put pattern names like user_hesitation_hold or multi_turn_mixed here):\n"
+        "  normal | user_hesitation | barge_in_correction | barge_in_pivot | barge_in_stop | "
+        "user_backchannel | noise_interference | assistant_backchannel | double_start\n"
+        "Optional fields (omit them when unused; do NOT set them to null): spoken_prefix, unspoken_suffix, "
+        "hesitation_parts (list of 2 strings), backchannels (list of {speaker, text, trigger_ratio in 0.2..0.8}), "
+        "inject_noise (bool), noise_trigger_ratio (float in 0.2..0.8)."
     )
     user = (
         f"LANGUAGE: en\n"

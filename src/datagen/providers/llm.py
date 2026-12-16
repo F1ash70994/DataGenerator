@@ -412,7 +412,54 @@ class MockTextLLM(TextLLMProvider):
                 },
             ]
 
-        if pattern in ("barge_in_correction", "barge_in_pivot", "barge_in_stop", "multi_turn_mixed"):
+        if pattern == "multi_turn_mixed":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "user_hesitation",
+                    "text": "I want to check... uh, flights to Denver next Friday afternoon.",
+                    "hesitation_parts": [
+                        "I want to check",
+                        "uh, flights to Denver next Friday afternoon.",
+                    ],
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "user_backchannel",
+                    "text": "There are several nonstop flights to Denver next Friday afternoon, starting around two hundred forty dollars in economy.",
+                    "backchannels": [{"speaker": "user", "text": "uh-huh", "trigger_ratio": 0.5}],
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "What about something leaving after three p m?",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "There is a three twenty nonstop flight for two hundred sixty dollars, and a six fifteen evening flight for two hundred eighty with free carry-on.",
+                    "spoken_prefix": "There is a three twenty nonstop flight for two hundred sixty dollars",
+                    "unspoken_suffix": ", and a six fifteen evening flight for two hundred eighty with free carry-on.",
+                },
+                {
+                    "turn_id": 5,
+                    "speaker": "user",
+                    "event_type": "barge_in_pivot",
+                    "text": "Let's go with the three twenty one, can you hold a window seat?",
+                },
+                {
+                    "turn_id": 6,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Sure thing, holding a window seat on the three twenty flight to Denver.",
+                },
+            ]
+
+        if pattern in ("barge_in_correction", "barge_in_pivot", "barge_in_stop"):
             return [
                 {
                     "turn_id": 1,
