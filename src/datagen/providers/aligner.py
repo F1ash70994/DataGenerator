@@ -215,6 +215,9 @@ def snap_cutoff_to_word_boundary(
     for i, ts in enumerate(timestamps):
         if i + 1 < len(timestamps):
             next_start = timestamps[i + 1].start_ms
+            # If target_cutoff_ms already lands cleanly inside an inter-word silence/comma pause, keep it!
+            if ts.end_ms <= target_cutoff_ms <= next_start and min_cutoff_ms <= target_cutoff_ms <= max_cutoff_ms:
+                return min(duration_ms, target_cutoff_ms)
             # Stay cleanly between ts.end_ms and next_start
             if next_start > ts.end_ms:
                 cut = min(ts.end_ms + tail_pad_ms, next_start)

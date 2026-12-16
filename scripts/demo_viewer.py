@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import wave
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -493,7 +494,8 @@ async function reloadAll(forceRefresh = false) {
 }
 
 async function loadSamples(forceRefresh = false) {
-  const res = await fetch(forceRefresh ? "/api/samples?refresh=1" : "/api/samples");
+  const url = forceRefresh ? `/api/samples?refresh=1&t=${Date.now()}` : `/api/samples?t=${Date.now()}`;
+  const res = await fetch(url, { cache: "no-store" });
   const data = await res.json();
   DATASET_META = data;
   if (data.encoder) ENCODER_LABEL = data.encoder;
@@ -743,8 +745,9 @@ function selectSample(sampleId) {
   }).join("");
 
   const pInfo = getPatternInfo(s.pattern);
-  const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}&fmt=${AUDIO_MODE}` : "";
-  const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}&fmt=${AUDIO_MODE}` : "";
+  const vTok = encodeURIComponent(DATASET_META.cache_token || "");
+  const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}&fmt=${AUDIO_MODE}&v=${vTok}` : "";
+  const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}&fmt=${AUDIO_MODE}&v=${vTok}` : "";
 
   document.getElementById("detailArea").innerHTML = `
     <div class="card">
@@ -978,7 +981,7 @@ class _FastAudioStore:
 def _serve_bytes_with_range(request: Request, entry: _CachedAudio) -> Response:
     base_headers = {
         "Accept-Ranges": "bytes",
-        "Cache-Control": "private, max-age=3600",
+        "Cache-Control": "private, no-cache",
         "ETag": entry.etag,
         "Content-Disposition": f'inline; filename="{entry.filename}"',
     }
@@ -1159,6 +1162,7 @@ def create_app(
 ) -> FastAPI:
     resolved_dir = data_dir.resolve() if data_dir is not None else None
     resolved_voices = voices_source.resolve() if voices_source is not None else _discover_default_voices_source()
+    boot_token = str(time.time_ns())
 
     audio_store = _FastAudioStore()
     meta_lock = threading.Lock()
@@ -1208,9 +1212,12 @@ def create_app(
     @app.get("/api/samples")
     def list_samples(refresh: int = Query(0)) -> dict[str, Any]:
         mf_name, records = _get_samples_cached(force=bool(refresh))
+        sig = manifest_cache.get("sig")
+        mtime_part = sig[1] if isinstance(sig, tuple) and len(sig) >= 2 else 0
         return {
             "data_dir": str(resolved_dir) if resolved_dir else None,
             "manifest": mf_name,
+            "cache_token": f"{boot_token}_{mtime_part}",
             "encoder": audio_store.encoder_label,
             "samples": records,
         }
