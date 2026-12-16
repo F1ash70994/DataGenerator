@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -113,7 +114,35 @@ class ElasticServiceSupervisor:
                 return str(cand)
         return fallback
 
+    @staticmethod
+    def _is_port_free(port: int, host: str = "127.0.0.1") -> bool:
+        # 1) Active connect check catches listeners on 0.0.0.0, ::, or 127.0.0.1
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            if probe.connect_ex((host, port)) == 0:
+                return False
+        # 2) Bind check without SO_REUSEADDR catches reserved/bound sockets
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, port))
+                return True
+            except OSError:
+                return False
+
+    def _allocate_free_tts_port(self) -> int:
+        while not self._is_port_free(self._next_port):
+            logger.warning("TTS port %d is already in use; skipping to %d", self._next_port, self._next_port + 1)
+            self._next_port += 1
+        port = self._next_port
+        self._next_port += 1
+        return port
+
     def _spawn_vllm(self, plan: LLMPlan) -> None:
+        if not self._is_port_free(self.llm_port):
+            raise RuntimeError(
+                f"LLM port {self.llm_port} is already in use by another process! "
+                f"Pass a free port via --llm-port (e.g. --llm-port 18000)."
+            )
         log_fp = (self.log_dir / f"vllm_{self.llm_port}.log").open("wb")
         self._log_files.append(log_fp)
 
@@ -155,8 +184,7 @@ class ElasticServiceSupervisor:
         )
 
     def _spawn_tts_worker(self, gpu_id: int) -> ManagedTTSWorker:
-        port = self._next_port
-        self._next_port += 1
+        port = self._allocate_free_tts_port()
         log_fp = (self.log_dir / f"tts_{port}.log").open("wb")
         self._log_files.append(log_fp)
 

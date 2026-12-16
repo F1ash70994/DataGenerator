@@ -53,7 +53,9 @@ class OpenAICompatLLM(TextLLMProvider):
             for attempt in range(3):
                 try:
                     resp = await self._client.post("/chat/completions", json=payload)
-                    resp.raise_for_status()
+                    if resp.status_code >= 400:
+                        detail = resp.text.strip()[:400]
+                        raise RuntimeError(f"HTTP {resp.status_code} from {resp.request.url}: {detail}")
                     data = resp.json()
                     content = data["choices"][0]["message"]["content"]
                     return content or ""
