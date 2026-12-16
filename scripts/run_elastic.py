@@ -118,6 +118,8 @@ async def run_async(args: argparse.Namespace) -> None:
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _on_signal)
 
     supervisor: ElasticServiceSupervisor | None = None
     llm_router = None
@@ -266,14 +268,23 @@ async def run_async(args: argparse.Namespace) -> None:
         stop_event.set()
         if monitor_task is not None:
             monitor_task.cancel()
-            await asyncio.gather(monitor_task, return_exceptions=True)
-        if llm_router is not None:
-            await llm_router.close_all()
-        if tts_router is not None:
-            await tts_router.close_all()
-        await aligner.close()
+            try:
+                await asyncio.gather(monitor_task, return_exceptions=True)
+            except BaseException:
+                pass
+        # Always shut down child GPU processes first (masked against extra Ctrl+C) so GPU VRAM is guaranteed freed
         if supervisor is not None:
             supervisor.shutdown_all()
+        for closer in (
+            llm_router.close_all() if llm_router is not None else None,
+            tts_router.close_all() if tts_router is not None else None,
+            aligner.close(),
+        ):
+            if closer is not None:
+                try:
+                    await closer
+                except BaseException:
+                    pass
 
 
 def main() -> None:

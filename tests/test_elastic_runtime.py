@@ -170,6 +170,45 @@ class TestElasticRuntime(unittest.TestCase):
             self.assertEqual(sup._active_counts_by_gpu(), {2: 0, 3: 0})
             sup.shutdown_all()
 
+    def test_supervisor_shutdown_kills_parent_and_grandchild_processes(self) -> None:
+        import os
+        import subprocess
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "grandchild.pid"
+            sup = ElasticServiceSupervisor(
+                root_dir=Path(td),
+                llm_model="/models/Qwen3-8B",
+                tts_model="/models/Qwen3-TTS-12Hz-1.7B-Base",
+                llm_gpu=3,
+                tts_gpus=[2],
+            )
+            # Simulate vllm serve spawning a detached/slow grandchild (like VLLM::EngineCore)
+            helper_code = (
+                "import subprocess, sys, time\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"open({str(pid_file)!r}, 'w').write(str(gc.pid))\n"
+                "time.sleep(60)\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", helper_code],
+                preexec_fn=sup._make_child_preexec(),
+            )
+            sup._llm_proc = proc
+
+            deadline = time.monotonic() + 5.0
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists(), "Grandchild PID file not created")
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            self.assertTrue(sup._pid_alive(gc_pid))
+
+            sup.shutdown_all()
+            time.sleep(0.2)
+            self.assertIsNotNone(proc.poll())
+            self.assertFalse(sup._pid_alive(gc_pid), f"Grandchild pid {gc_pid} survived shutdown_all!")
+
 
 if __name__ == "__main__":
     unittest.main()

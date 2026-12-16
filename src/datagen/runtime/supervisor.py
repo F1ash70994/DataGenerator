@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
+import ctypes
 import logging
 import os
 import shutil
@@ -122,6 +124,23 @@ class ElasticServiceSupervisor:
         self._tts_workers: list[ManagedTTSWorker] = []
         self._next_port = tts_base_port
         self._log_files: list[object] = []
+        self._cleaned_up = False
+        atexit.register(self.shutdown_all)
+
+    @staticmethod
+    def _make_child_preexec():
+        """Start child in its own process group AND bind Linux PR_SET_PDEATHSIG so parent death kills children."""
+        def _preexec() -> None:
+            os.setsid()
+            if sys.platform.startswith("linux"):
+                try:
+                    libc = ctypes.CDLL("libc.so.6")
+                    PR_SET_PDEATHSIG = 1
+                    libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+                except Exception:
+                    pass
+
+        return _preexec
 
     @property
     def llm_base_url(self) -> str:
@@ -200,13 +219,14 @@ class ElasticServiceSupervisor:
             plan.gpu_memory_utilization,
             plan.enforce_eager,
         )
+        self._cleaned_up = False
         self._llm_proc = subprocess.Popen(
             cmd,
             cwd=str(self.root_dir),
             env=env,
             stdout=log_fp,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            preexec_fn=self._make_child_preexec(),
         )
 
     def _spawn_aligner(self) -> None:
@@ -239,13 +259,14 @@ class ElasticServiceSupervisor:
             self.aligner_port,
             self.aligner_model,
         )
+        self._cleaned_up = False
         self._aligner_proc = subprocess.Popen(
             cmd,
             cwd=str(self.root_dir),
             env=env,
             stdout=log_fp,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            preexec_fn=self._make_child_preexec(),
         )
 
     def _spawn_tts_worker(self, gpu_id: int) -> ManagedTTSWorker:
@@ -271,13 +292,14 @@ class ElasticServiceSupervisor:
         ]
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        self._cleaned_up = False
         proc = subprocess.Popen(
             cmd,
             cwd=str(self.root_dir),
             env=env,
             stdout=log_fp,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            preexec_fn=self._make_child_preexec(),
         )
         worker = ManagedTTSWorker(
             gpu_id=gpu_id,
@@ -501,38 +523,149 @@ class ElasticServiceSupervisor:
                 logger.warning("[VRAM Monitor] Check failed: %s", exc)
 
     @staticmethod
-    def _stop_proc(proc: Optional[subprocess.Popen[bytes]]) -> None:
-        if proc is None or proc.poll() is not None:
-            return
-        try:
-            pgid = os.getpgid(proc.pid)
-        except Exception:
-            pgid = None
-        try:
-            if pgid is not None:
-                os.killpg(pgid, signal.SIGTERM)
+    def _collect_descendant_pids(root_pid: int) -> list[int]:
+        """Recursively discover child/grandchild PIDs (e.g. VLLM::EngineCore) via /proc or pgrep."""
+        found: set[int] = set()
+        stack = [root_pid]
+        while stack:
+            pid = stack.pop()
+            children: list[int] = []
+            proc_task_dir = Path(f"/proc/{pid}/task")
+            if proc_task_dir.is_dir():
+                for child_file in proc_task_dir.glob("*/children"):
+                    try:
+                        for tok in child_file.read_text(encoding="utf-8").split():
+                            if tok.isdigit():
+                                children.append(int(tok))
+                    except Exception:
+                        pass
             else:
-                proc.terminate()
-            proc.wait(timeout=8)
+                try:
+                    out = subprocess.check_output(
+                        ["pgrep", "-P", str(pid)], text=True, stderr=subprocess.DEVNULL
+                    )
+                    for tok in out.split():
+                        if tok.isdigit():
+                            children.append(int(tok))
+                except Exception:
+                    pass
+            for cid in children:
+                if cid not in found and cid != root_pid:
+                    found.add(cid)
+                    stack.append(cid)
+        return list(found)
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
         except Exception:
+            return False
+
+    @classmethod
+    def _stop_procs_parallel(cls, procs: list[subprocess.Popen[bytes]], term_timeout_s: float = 6.0) -> None:
+        """Stop all managed processes AND their entire process groups / descendants (e.g. VLLM::EngineCore)."""
+        targets = [p for p in procs if p is not None]
+        if not targets:
+            return
+
+        # Snapshot process groups & all descendant PIDs BEFORE sending SIGTERM
+        pgids: set[int] = set()
+        all_pids: set[int] = set()
+        for p in targets:
+            all_pids.add(p.pid)
+            for dpid in cls._collect_descendant_pids(p.pid):
+                all_pids.add(dpid)
             try:
-                if pgid is not None:
-                    os.killpg(pgid, signal.SIGKILL)
-                else:
-                    proc.kill()
-                proc.wait(timeout=3)
+                pgids.add(os.getpgid(p.pid))
             except Exception:
                 pass
 
+        # Phase 1: Send SIGTERM simultaneously to every process group and descendant
+        for pgid in pgids:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except Exception:
+                pass
+        for pid in all_pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+
+        # Wait until BOTH direct procs and all descendants (like VLLM::EngineCore) have exited
+        deadline = time.monotonic() + term_timeout_s
+        while time.monotonic() < deadline:
+            for p in targets:
+                if p.poll() is None:
+                    try:
+                        p.wait(timeout=0.05)
+                    except subprocess.TimeoutExpired:
+                        pass
+            still_alive = [pid for pid in all_pids if cls._pid_alive(pid)]
+            if not still_alive and all(p.poll() is not None for p in targets):
+                return
+            time.sleep(0.15)
+
+        # Phase 2: Force SIGKILL on any surviving process group or stubborn descendant
+        for pgid in pgids:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except Exception:
+                pass
+        for pid in all_pids:
+            if cls._pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
+        for p in targets:
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                pass
+
+    @classmethod
+    def _stop_proc(cls, proc: Optional[subprocess.Popen[bytes]]) -> None:
+        if proc is None:
+            return
+        cls._stop_procs_parallel([proc])
+
     def shutdown_all(self) -> None:
-        logger.info("Shutting down managed LLM, Aligner & TTS worker processes...")
+        procs: list[subprocess.Popen[bytes]] = []
         for w in list(self._tts_workers):
-            self._stop_proc(w.proc)
+            procs.append(w.proc)
         self._tts_workers.clear()
-        self._stop_proc(self._aligner_proc)
-        self._aligner_proc = None
-        self._stop_proc(self._llm_proc)
-        self._llm_proc = None
+        if self._aligner_proc is not None:
+            procs.append(self._aligner_proc)
+            self._aligner_proc = None
+        if self._llm_proc is not None:
+            procs.append(self._llm_proc)
+            self._llm_proc = None
+
+        if procs:
+            logger.info("Shutting down %d managed model service process(es) (LLM/Aligner/TTS)...", len(procs))
+            # Temporarily ignore SIGINT so a second Ctrl+C cannot abort GPU cleanup halfway
+            prev_sigint = None
+            try:
+                prev_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            except Exception:
+                pass
+            try:
+                self._stop_procs_parallel(procs, term_timeout_s=6.0)
+            finally:
+                if prev_sigint is not None:
+                    try:
+                        signal.signal(signal.SIGINT, prev_sigint)
+                    except Exception:
+                        pass
+
+        self._cleaned_up = True
         for fp in self._log_files:
             try:
                 fp.close()  # type: ignore[attr-defined]
