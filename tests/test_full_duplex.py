@@ -260,6 +260,43 @@ class TestFullDuplexPipeline(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_word_boundary_snap_and_punctuation_preserving_slice(self) -> None:
+        from datagen.core.schema import WordTimestamp
+        from datagen.providers.aligner import slice_text_until_ms, snap_cutoff_to_word_boundary
+
+        full_text = "今天天气总体来说还不错，不过早晚温差有点大。"
+        # Simulated Qwen3-ForcedAligner output with a 340ms comma pause after "不错"
+        ts = [
+            WordTimestamp(text="今", start_ms=50, end_ms=190),
+            WordTimestamp(text="天", start_ms=190, end_ms=330),
+            WordTimestamp(text="天", start_ms=330, end_ms=470),
+            WordTimestamp(text="气", start_ms=470, end_ms=620),
+            WordTimestamp(text="总", start_ms=620, end_ms=780),
+            WordTimestamp(text="体", start_ms=780, end_ms=940),
+            WordTimestamp(text="来", start_ms=940, end_ms=1100),
+            WordTimestamp(text="说", start_ms=1100, end_ms=1260),
+            WordTimestamp(text="还", start_ms=1260, end_ms=1430),
+            WordTimestamp(text="不", start_ms=1430, end_ms=1600),
+            WordTimestamp(text="错", start_ms=1600, end_ms=1780),
+            # 340ms comma pause here
+            WordTimestamp(text="不", start_ms=2120, end_ms=2280),
+            WordTimestamp(text="过", start_ms=2280, end_ms=2450),
+        ]
+        # Target cutoff lands near end of "不错" (1720ms): snaps cleanly to 1795ms (after "错", well before "不"@2120ms)
+        cut = snap_cutoff_to_word_boundary(
+            ts, target_cutoff_ms=1720, min_cutoff_ms=1500, max_cutoff_ms=1950, duration_ms=3200
+        )
+        self.assertGreaterEqual(cut, 1780)
+        self.assertLessEqual(cut, 2120)
+        spoken = slice_text_until_ms(ts, cut, full_text=full_text)
+        self.assertEqual(spoken, "今天天气总体来说还不错")
+        self.assertTrue(full_text.startswith(spoken))
+
+        # Cutoff crossing the comma keeps the original comma inside actual_spoken_text
+        spoken_with_comma = slice_text_until_ms(ts, 2460, full_text=full_text)
+        self.assertEqual(spoken_with_comma, "今天天气总体来说还不错，不过")
+        self.assertTrue(full_text.startswith(spoken_with_comma))
+
 
 if __name__ == "__main__":
     unittest.main()

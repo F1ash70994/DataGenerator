@@ -31,10 +31,16 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from datagen.core.config import FullDuplexConfig, LLMEndpointConfig, TTSEndpointConfig, load_yaml_config  # noqa: E402
+from datagen.core.config import (  # noqa: E402
+    AlignerConfig,
+    FullDuplexConfig,
+    LLMEndpointConfig,
+    TTSEndpointConfig,
+    load_yaml_config,
+)
 from datagen.core.task import TaskContext  # noqa: E402
-from datagen.providers.aligner import ProportionalAligner  # noqa: E402
-from datagen.providers.base import WeightedRouter  # noqa: E402
+from datagen.providers.aligner import HTTPAlignerProvider, ProportionalAligner  # noqa: E402
+from datagen.providers.base import AlignerProvider, WeightedRouter  # noqa: E402
 from datagen.providers.llm import MockTextLLM, OpenAICompatLLM  # noqa: E402
 from datagen.providers.tts import MockTTSProvider, Qwen3TTSProvider  # noqa: E402
 from datagen.runtime.supervisor import ElasticServiceSupervisor  # noqa: E402
@@ -64,6 +70,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tts-gpus", default="0,1", help="Comma-separated GPU IDs eligible for elastic TTS workers")
     p.add_argument("--llm-port", type=int, default=8000, help="Local port for vLLM server (change if 8000 is occupied)")
     p.add_argument("--tts-base-port", type=int, default=9001, help="Starting local port for Qwen3-TTS workers")
+    p.add_argument(
+        "--aligner-model",
+        default=None,
+        help="Optional local path to Qwen3-ForcedAligner-0.6B for millisecond-accurate barge-in cutoffs",
+    )
+    p.add_argument("--aligner-gpu", type=int, default=None, help="GPU ID for ForcedAligner (defaults to first TTS GPU)")
+    p.add_argument("--aligner-port", type=int, default=9100, help="Local port for ForcedAligner HTTP server")
+    p.add_argument("--aligner-python", default=None, help="Optional python binary for aligner (defaults to envs/aligner/bin/python)")
     p.add_argument("--reserve-gb", type=float, default=DEFAULT_RESERVE_GB, help="Extra GiB to keep free (15~20)")
     p.add_argument("--tts-worker-gb", type=float, default=TTS_WORKER_VRAM_GB)
     p.add_argument("--max-tts-per-gpu", type=int, default=6)
@@ -107,7 +121,7 @@ async def run_async(args: argparse.Namespace) -> None:
     supervisor: ElasticServiceSupervisor | None = None
     llm_router = None
     tts_router = None
-    aligner = ProportionalAligner()
+    aligner: AlignerProvider = ProportionalAligner()
     monitor_task: asyncio.Task[None] | None = None
 
     try:
@@ -135,8 +149,22 @@ async def run_async(args: argparse.Namespace) -> None:
                 llm_port=args.llm_port,
                 tts_base_port=args.tts_base_port,
                 startup_timeout_s=args.startup_timeout,
+                aligner_model=args.aligner_model,
+                aligner_gpu=args.aligner_gpu,
+                aligner_port=args.aligner_port,
+                aligner_python=args.aligner_python,
             )
             llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_tts)
+
+            if need_tts and supervisor.aligner_url:
+                aligner = HTTPAlignerProvider(
+                    AlignerConfig(
+                        kind="http_aligner",
+                        endpoints=[supervisor.aligner_url],
+                        max_concurrency_per_endpoint=4,
+                        timeout_s=60.0,
+                    )
+                )
 
             if need_llm:
                 assert llm_plan is not None

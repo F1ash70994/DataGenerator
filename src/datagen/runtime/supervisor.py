@@ -71,6 +71,10 @@ class ElasticServiceSupervisor:
         llm_port: int = 8000,
         tts_base_port: int = 9001,
         startup_timeout_s: float = 600.0,
+        aligner_model: str | None = None,
+        aligner_gpu: int | None = None,
+        aligner_port: int = 9100,
+        aligner_python: str | None = None,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.llm_model = llm_model
@@ -86,6 +90,9 @@ class ElasticServiceSupervisor:
         self.llm_port = llm_port
         self.tts_base_port = tts_base_port
         self.startup_timeout_s = startup_timeout_s
+        self.aligner_model = aligner_model
+        self.aligner_gpu = aligner_gpu if aligner_gpu is not None else (self.tts_gpus[0] if self.tts_gpus else self.llm_gpu)
+        self.aligner_port = aligner_port
         self.vllm_bin = self._resolve_bin(
             vllm_bin,
             [self.root_dir / "envs/vllm/bin/vllm"],
@@ -96,10 +103,20 @@ class ElasticServiceSupervisor:
             [self.root_dir / "envs/datagen/bin/python", self.root_dir / "envs/datagen/bin/python3"],
             fallback=sys.executable,
         )
+        self.aligner_python = self._resolve_bin(
+            aligner_python,
+            [
+                self.root_dir / "envs/aligner/bin/python",
+                self.root_dir / "envs/aligner/bin/python3",
+                self.root_dir / "envs/datagen/bin/python",
+            ],
+            fallback=sys.executable,
+        )
         self.log_dir = log_dir or (self.root_dir / "logs/services")
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
         self._llm_proc: Optional[subprocess.Popen[bytes]] = None
+        self._aligner_proc: Optional[subprocess.Popen[bytes]] = None
         self._tts_workers: list[ManagedTTSWorker] = []
         self._next_port = tts_base_port
         self._log_files: list[object] = []
@@ -107,6 +124,10 @@ class ElasticServiceSupervisor:
     @property
     def llm_base_url(self) -> str:
         return f"http://127.0.0.1:{self.llm_port}/v1"
+
+    @property
+    def aligner_url(self) -> str | None:
+        return f"http://127.0.0.1:{self.aligner_port}" if self.aligner_model else None
 
     @staticmethod
     def _resolve_bin(explicit: str | None, candidates: list[Path], fallback: str) -> str:
@@ -178,6 +199,45 @@ class ElasticServiceSupervisor:
             plan.enforce_eager,
         )
         self._llm_proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.root_dir),
+            env=env,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    def _spawn_aligner(self) -> None:
+        assert self.aligner_model is not None
+        if not self._is_port_free(self.aligner_port):
+            raise RuntimeError(
+                f"Aligner port {self.aligner_port} is already in use by another process! "
+                f"Pass a free port via --aligner-port (e.g. --aligner-port 19100)."
+            )
+        log_fp = (self.log_dir / f"aligner_{self.aligner_port}.log").open("wb")
+        self._log_files.append(log_fp)
+
+        cmd = [
+            self.aligner_python,
+            "scripts/serve_aligner.py",
+            "--model-path",
+            self.aligner_model,
+            "--device",
+            "cuda:0",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.aligner_port),
+        ]
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = str(self.aligner_gpu)
+        logger.info(
+            "Launching Qwen3-ForcedAligner on GPU %d port %d (%s)",
+            self.aligner_gpu,
+            self.aligner_port,
+            self.aligner_model,
+        )
+        self._aligner_proc = subprocess.Popen(
             cmd,
             cwd=str(self.root_dir),
             env=env,
@@ -262,7 +322,20 @@ class ElasticServiceSupervisor:
             logger.info("vLLM is ready on %s", self.llm_base_url)
 
         if need_tts:
-            # Re-query GPUs after vLLM claimed its memory so shared GPUs (e.g. GPU 0) reflect remaining free VRAM
+            # Start forced aligner first (~1.5-2 GiB) so subsequent TTS planning accounts for its VRAM
+            if self.aligner_model:
+                self._spawn_aligner()
+                assert self._aligner_proc is not None and self.aligner_url is not None
+                ok = await self._wait_for_health(
+                    f"{self.aligner_url}/health", self._aligner_proc, timeout_s=self.startup_timeout_s
+                )
+                if not ok:
+                    raise RuntimeError(
+                        f"ForcedAligner failed to become ready. Check {self.log_dir / f'aligner_{self.aligner_port}.log'}"
+                    )
+                logger.info("Qwen3-ForcedAligner is ready on %s", self.aligner_url)
+
+            # Re-query GPUs after vLLM / Aligner claimed memory so remaining free VRAM is accurate
             statuses = query_gpu_statuses(all_gpus)
             candidate_statuses = [
                 statuses[gid]
@@ -434,10 +507,12 @@ class ElasticServiceSupervisor:
                 pass
 
     def shutdown_all(self) -> None:
-        logger.info("Shutting down managed LLM & TTS worker processes...")
+        logger.info("Shutting down managed LLM, Aligner & TTS worker processes...")
         for w in list(self._tts_workers):
             self._stop_proc(w.proc)
         self._tts_workers.clear()
+        self._stop_proc(self._aligner_proc)
+        self._aligner_proc = None
         self._stop_proc(self._llm_proc)
         self._llm_proc = None
         for fp in self._log_files:

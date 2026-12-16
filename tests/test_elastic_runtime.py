@@ -150,11 +150,16 @@ class TestElasticRuntime(unittest.TestCase):
                 tts_gpus=[2, 3],
                 llm_port=18000,
                 tts_base_port=19001,
+                aligner_model="/models/Qwen3-ForcedAligner-0.6B",
+                aligner_gpu=2,
+                aligner_port=19100,
             )
             self.assertIsNone(sup._llm_proc)
+            self.assertIsNone(sup._aligner_proc)
             self.assertEqual(sup._tts_workers, [])
             self.assertEqual(sup.llm_port, 18000)
             self.assertEqual(sup.llm_base_url, "http://127.0.0.1:18000/v1")
+            self.assertEqual(sup.aligner_url, "http://127.0.0.1:19100")
             self.assertEqual(sup._next_port, 19001)
             self.assertEqual(sup._log_files, [])
             self.assertEqual(sup._active_counts_by_gpu(), {2: 0, 3: 0})

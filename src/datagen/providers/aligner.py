@@ -18,7 +18,9 @@ logger = logging.getLogger(__name__)
 
 # Matches CJK characters individually OR Latin word/number chunks
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?")
-_PUNCT_RE = re.compile(r"[，。！？、；：,.!?;:…]+")
+_PUNCT_PAUSE_RE = re.compile(r"([，、；：,;:])|([。！？!?…]+)")
+_MINOR_PAUSE_WEIGHT = 1.6
+_MAJOR_PAUSE_WEIGHT = 2.4
 
 
 def tokenize_bilingual(text: str) -> list[str]:
@@ -63,7 +65,11 @@ def _active_speech_bounds_ms(audio: AudioBuffer, threshold: float = 0.008) -> tu
 
 
 class ProportionalAligner(AlignerProvider):
-    """Zero-dependency bilingual token aligner estimating timestamps from active speech bounds."""
+    """Zero-dependency bilingual token aligner estimating timestamps from active speech bounds.
+
+    Accounts for approximate punctuation pause durations (commas / sentence breaks) as a fallback
+    when no neural forced aligner (e.g. Qwen3-ForcedAligner-0.6B) is configured.
+    """
 
     name = "proportional-aligner"
 
@@ -73,24 +79,37 @@ class ProportionalAligner(AlignerProvider):
         text: str,
         language: str = "zh",
     ) -> list[WordTimestamp]:
-        tokens = tokenize_bilingual(text)
-        if not tokens:
+        # Build token + pause-after-token sequence from original text
+        entries: list[tuple[str, float, float]] = []  # (token, token_weight, trailing_pause_weight)
+        matches = list(_TOKEN_RE.finditer(text))
+        if not matches:
             return []
+
+        for idx, m in enumerate(matches):
+            tok = m.group(0)
+            gap_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            between = text[m.end() : gap_end]
+            pause_w = 0.0
+            if idx < len(matches) - 1 and between:
+                if any(ch in between for ch in "。！？!?…"):
+                    pause_w = _MAJOR_PAUSE_WEIGHT
+                elif any(ch in between for ch in "，、；：,;:"):
+                    pause_w = _MINOR_PAUSE_WEIGHT
+            entries.append((tok, _token_weight(tok), pause_w))
 
         start_ms, end_ms = _active_speech_bounds_ms(audio)
         span_ms = max(1, end_ms - start_ms)
 
-        weights = [_token_weight(tok) for tok in tokens]
-        total_w = sum(weights) or 1.0
+        total_w = sum(tw + pw for _, tw, pw in entries) or 1.0
 
         timestamps: list[WordTimestamp] = []
         cursor = float(start_ms)
-        for tok, w in zip(tokens, weights):
-            dur = span_ms * (w / total_w)
+        for tok, tw, pw in entries:
             t0 = int(round(cursor))
-            cursor += dur
+            cursor += span_ms * (tw / total_w)
             t1 = int(round(cursor))
             timestamps.append(WordTimestamp(text=tok, start_ms=t0, end_ms=max(t0 + 1, t1)))
+            cursor += span_ms * (pw / total_w)
 
         if timestamps:
             timestamps[-1].end_ms = max(timestamps[-1].start_ms + 1, end_ms)
@@ -176,14 +195,79 @@ def find_prefix_end_ms(
     return timestamps[idx].end_ms
 
 
+def snap_cutoff_to_word_boundary(
+    timestamps: list[WordTimestamp],
+    target_cutoff_ms: int,
+    min_cutoff_ms: int,
+    max_cutoff_ms: int,
+    duration_ms: int,
+    tail_pad_ms: int = 15,
+) -> int:
+    """Snap a barge-in cutoff cleanly to the boundary between two spoken words/characters.
+
+    Prevents slicing mid-syllable and prevents audible extra characters bleeding past `actual_spoken_text`.
+    """
+    if not timestamps:
+        return min(duration_ms, max(min_cutoff_ms, target_cutoff_ms))
+
+    # Candidate cutoffs right after each token finishes, without intruding into the next token
+    candidates: list[int] = []
+    for i, ts in enumerate(timestamps):
+        if i + 1 < len(timestamps):
+            next_start = timestamps[i + 1].start_ms
+            # Stay cleanly between ts.end_ms and next_start
+            if next_start > ts.end_ms:
+                cut = min(ts.end_ms + tail_pad_ms, next_start)
+            else:
+                cut = ts.end_ms
+        else:
+            cut = min(duration_ms, ts.end_ms + tail_pad_ms)
+        candidates.append(min(duration_ms, cut))
+
+    in_range = [c for c in candidates if min_cutoff_ms <= c <= max_cutoff_ms]
+    if in_range:
+        return min(in_range, key=lambda c: abs(c - target_cutoff_ms))
+
+    # If no boundary falls strictly inside [min, max], pick the earliest boundary >= min_cutoff_ms
+    after_min = [c for c in candidates if c >= min_cutoff_ms]
+    if after_min:
+        return min(duration_ms, after_min[0])
+
+    return min(duration_ms, max(min_cutoff_ms, target_cutoff_ms))
+
+
 def slice_text_until_ms(
     timestamps: list[WordTimestamp],
     cutoff_ms: int,
+    full_text: str | None = None,
 ) -> str:
-    """Reconstruct the exact spoken text whose midpoint falls before `cutoff_ms`."""
+    """Reconstruct the exact spoken text whose midpoint falls before `cutoff_ms`.
+
+    When `full_text` is provided, maps the kept tokens back to a clean prefix of `full_text`
+    so original punctuation inside the spoken portion is preserved.
+    """
     kept: list[str] = []
     for ts in timestamps:
         mid_ms = (ts.start_ms + ts.end_ms) / 2.0
         if mid_ms <= cutoff_ms:
             kept.append(ts.text)
+    if not kept:
+        return ""
+
+    if full_text:
+        pos = 0
+        matched_end = 0
+        low_full = full_text.lower()
+        all_matched = True
+        for tok in kept:
+            low_tok = tok.lower()
+            idx = low_full.find(low_tok, pos)
+            if idx == -1:
+                all_matched = False
+                break
+            pos = idx + len(low_tok)
+            matched_end = pos
+        if all_matched and matched_end > 0:
+            return full_text[:matched_end]
+
     return join_bilingual_tokens(kept)

@@ -29,7 +29,11 @@ from datagen.core.schema import (
     TurnSpec,
     VoiceProfile,
 )
-from datagen.providers.aligner import find_prefix_end_ms, slice_text_until_ms
+from datagen.providers.aligner import (
+    find_prefix_end_ms,
+    slice_text_until_ms,
+    snap_cutoff_to_word_boundary,
+)
 from datagen.providers.base import AlignerProvider, AudioBuffer, TTSProvider, WeightedRouter
 
 _BARGE_IN_TYPES = {"barge_in_correction", "barge_in_pivot", "barge_in_stop"}
@@ -176,12 +180,19 @@ class FullDuplexRenderer:
                 user_buf, user_prov = clips[f"turn_{user_turn.turn_id}"]
 
                 offset_ms = rng.randint(*ac.double_start_offset_ms)
-                yield_ms = min(asst_buf.duration_ms, rng.randint(*ac.double_start_yield_ms))
+                raw_yield_ms = min(asst_buf.duration_ms, rng.randint(*ac.double_start_yield_ms))
                 fade_ms = rng.randint(*ac.barge_in_fade_out_ms)
 
                 asst_ts = await self.aligner.align(asst_buf, asst_turn.text, script.language)
+                yield_ms = snap_cutoff_to_word_boundary(
+                    asst_ts,
+                    target_cutoff_ms=raw_yield_ms,
+                    min_cutoff_ms=min(asst_buf.duration_ms, max(offset_ms + 80, ac.double_start_yield_ms[0])),
+                    max_cutoff_ms=min(asst_buf.duration_ms, ac.double_start_yield_ms[1] + 150),
+                    duration_ms=asst_buf.duration_ms,
+                )
                 asst_cut = cut_with_fade_out(asst_buf.samples, sr, cutoff_ms=yield_ms, fade_out_ms=fade_ms)
-                actual_asst_text = slice_text_until_ms(asst_ts, yield_ms)
+                actual_asst_text = slice_text_until_ms(asst_ts, yield_ms, full_text=asst_turn.text)
 
                 asst_start = cursor_ms
                 user_start = cursor_ms + offset_ms
@@ -244,12 +255,20 @@ class FullDuplexRenderer:
 
                 reaction_ms = rng.randint(*ac.barge_in_reaction_ms)
                 fade_ms = rng.randint(*ac.barge_in_fade_out_ms)
-                cutoff_rel_ms = min(asst_buf.duration_ms, anchor_rel_ms + reaction_ms)
+                raw_cutoff_ms = min(asst_buf.duration_ms, anchor_rel_ms + reaction_ms)
+                cutoff_rel_ms = snap_cutoff_to_word_boundary(
+                    asst_ts,
+                    target_cutoff_ms=raw_cutoff_ms,
+                    min_cutoff_ms=min(asst_buf.duration_ms, anchor_rel_ms + 60),
+                    max_cutoff_ms=min(asst_buf.duration_ms, anchor_rel_ms + ac.barge_in_reaction_ms[1] + 150),
+                    duration_ms=asst_buf.duration_ms,
+                )
+                effective_reaction_ms = max(0, cutoff_rel_ms - anchor_rel_ms)
 
                 asst_cut = cut_with_fade_out(
                     asst_buf.samples, sr, cutoff_ms=cutoff_rel_ms, fade_out_ms=fade_ms
                 )
-                actual_asst_text = slice_text_until_ms(asst_ts, cutoff_rel_ms)
+                actual_asst_text = slice_text_until_ms(asst_ts, cutoff_rel_ms, full_text=asst_turn.text)
 
                 asst_start = cursor_ms
                 user_start = asst_start + anchor_rel_ms
@@ -268,7 +287,7 @@ class FullDuplexRenderer:
                         actual_spoken_text=actual_asst_text,
                         interrupted=True,
                         interrupt_anchor_ms=user_start,
-                        reaction_delay_ms=reaction_ms,
+                        reaction_delay_ms=effective_reaction_ms,
                         fade_out_ms=fade_ms,
                         tts_provider=asst_prov,
                         voice_id=asst_voice.voice_id,
