@@ -164,10 +164,14 @@ async def _dispatch(args: argparse.Namespace) -> None:
         else:  # pragma: no cover
             raise ValueError(f"Unknown command: {args.command}")
 
+        total_saved = stats.skipped_existing + stats.succeeded
+        dur_hours = stats.total_duration_ms / 3600000.0
+        dur_mins = stats.total_duration_ms / 60000.0
+        dur_str = f" | total_audio={dur_hours:.2f}h ({dur_mins:.1f}min)" if stats.total_duration_ms > 0 else ""
         print(
             f"[{args.command}] done in {stats.elapsed_s:.2f}s | "
-            f"ok={stats.succeeded} filtered={stats.filtered} "
-            f"failed={stats.failed} skipped={stats.skipped_existing}"
+            f"total_saved={total_saved} (ok={stats.succeeded} skipped={stats.skipped_existing} "
+            f"filtered={stats.filtered} failed={stats.failed}){dur_str}"
         )
     finally:
         await llm_router.close_all()
@@ -184,6 +188,8 @@ def main(argv: list[str] | None = None) -> None:
         level=getattr(logging, args.log_level),
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    for noisy_logger in ("httpx", "httpcore", "urllib3"):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
     asyncio.run(_dispatch(args))
 
 

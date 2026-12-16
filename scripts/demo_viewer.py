@@ -778,6 +778,7 @@ function selectSample(sampleId) {
       ${pInfo.desc ? `<div class="sub" style="margin-bottom:10px;">特征说明：${escapeHtml(pInfo.desc)}</div>` : ""}
       <div class="meta-grid">
         <div class="kv"><div class="k">语言 / 总时长</div><div class="v">${s.language} / ${(s.duration_ms/1000).toFixed(2)}s</div></div>
+        ${s.user_emotion ? `<div class="kv"><div class="k">用户情绪</div><div class="v">${escapeHtml(s.user_emotion)}</div></div>` : ""}
         <div class="kv"><div class="k">User 音色</div><div class="v">${escapeHtml(s.user_voice_id)}</div></div>
         <div class="kv"><div class="k">Assistant 音色</div><div class="v">${escapeHtml(s.assistant_voice_id)}</div></div>
         <div class="kv"><div class="k">底噪 / AEC 回声残余</div><div class="v">${s.ambient_noise_dbfs ?? "-"} dBFS / ${s.has_aec_echo ? "有" : "无"}</div></div>

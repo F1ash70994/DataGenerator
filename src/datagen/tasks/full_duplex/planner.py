@@ -10,29 +10,119 @@ from datagen.core.schema import EventType, PatternType
 ZH_SCENARIOS = [
     ("机票高铁预订", "赶时间的商务旅客，说话直爽", "专业耐心的语音出行助手"),
     ("智能家居控制", "下班在家的年轻用户，口语随意", "响应迅速的家庭语音助手"),
-    ("电商与会员客服", "想快速弄清优惠和退换规则的买家", "礼貌清晰的智能客服"),
+    ("电商售后与退换货", "想快速弄清优惠和退换规则的买家", "礼貌清晰的智能客服"),
     ("日常百科与生活查询", "一边做事一边随口提问的用户", "简洁友好的全双工助手"),
-    ("会议日程与待办整理", "正在通勤、一边想一边安排工作的职场人", "干练高效的个人助理"),
+    ("职场会议与日程管理", "正在通勤、一边想一边安排工作的职场人", "干练高效的个人助理"),
     ("周末旅行与美食规划", "打算带家人短途出游的用户，边聊边调整想法", "热情贴心的旅行顾问"),
+    ("车载导航与实时路况", "正在开车的司机，说话简短直接", "清晰稳重的车载语音助手"),
+    ("外卖点餐与餐厅预订", "午休纠结吃什么的上班族", "麻利贴心的生活服务助手"),
+    ("医疗挂号与健康咨询", "想查科室预约和注意事项的患者家属", "温和严谨的健康导诊助手"),
+    ("银行金融与账单查询", "核对信用卡分期与转账限额的用户", "专业清晰的金融客服助手"),
+    ("数码电子与网络排障", "家里路由器断网或电脑卡顿的用户", "条理清楚的技术支持助手"),
+    ("学习辅导与考试备考", "复习英语和专业课的大学生", "耐心清晰的语音学习伙伴"),
+    ("健身训练与饮食热量", "正在减脂打卡的运动爱好者", "积极爽朗的健康管理助手"),
+    ("租房看房与家政维修", "周末打算约看房或预约空调清洗的租客", "高效务实的生活管家助手"),
+    ("宠物喂养与护理咨询", "刚养猫狗的新手铲屎官", "细致耐心的宠物养护助手"),
+    ("育儿早教与校园接送", "一边照顾孩子一边安排接送时间的家长", "温暖可靠的家庭助理"),
+    ("影音追剧与音乐播客", "晚上在家放松想找片单或歌单的用户", "懂审美的娱乐推荐助手"),
+    ("快递寄件与物流追踪", "急着寄重要文件并查件的职场人", "准确高效的物流语音客服"),
+    ("企业差旅与费用报销", "出差归来核对发票和报销政策的员工", "规范干练的办公助理"),
+    ("摄影剪辑与创作灵感", "准备拍旅行短片的自媒体创作者", "有创意的智能创作助手"),
+    ("政务社保与证件办理", "查询护照续签、医保异地备案流程的市民", "准确耐心的政务咨询助手"),
+    ("户外露营与天气装备", "计划周末去山里露营的户外玩家", "实用周到的出行规划助手"),
+    ("社交聚会与礼物挑选", "筹备朋友生日聚会和挑礼物的年轻人", "点子多又贴心的生活顾问"),
+    ("个人记账与消费预算", "月底盘点开支并设存钱目标的上班族", "理性清晰的财务助手"),
+    ("家电选购与参数对比", "对比洗碗机、扫地机或手机配置的消费者", "客观专业的导购语音助手"),
 ]
 
 EN_SCENARIOS = [
-    ("Travel & Hotel Booking", "Busy traveler speaking casually", "Helpful, concise voice travel assistant"),
+    ("Travel & Flight Booking", "Busy traveler speaking casually", "Helpful, concise voice travel assistant"),
     ("Smart Home Control", "User multitasking at home", "Fast, responsive home voice assistant"),
-    ("Customer Support & Billing", "Customer wanting quick answers on a subscription", "Polite, clear voice support agent"),
-    ("Daily Assistant & Reminders", "Commuter setting reminders and checking weather", "Friendly full-duplex voice assistant"),
+    ("Customer Support & Returns", "Customer wanting quick answers on an order return", "Polite, clear voice support agent"),
+    ("Daily Assistant & Reminders", "Commuter setting reminders and checking errands", "Friendly full-duplex voice assistant"),
     ("Work Schedule & Meeting Prep", "Product manager organizing tomorrow's standup", "Efficient executive voice assistant"),
-    ("Weekend Trip & Restaurant Planning", "User brainstorming a weekend getaway aloud", "Warm, natural voice concierge"),
+    ("Weekend Trip & Dining Plans", "User brainstorming a weekend getaway aloud", "Warm, natural voice concierge"),
+    ("In-Car Navigation & Traffic", "Driver hands-free on the highway speaking briefly", "Clear, steady in-car voice copilot"),
+    ("Food Delivery & Table Booking", "Office worker picking lunch or dinner spot", "Snappy, helpful dining assistant"),
+    ("Clinic Appointments & Wellness", "Patient checking clinic hours and prep steps", "Calm, reassuring healthcare assistant"),
+    ("Banking & Credit Card Billing", "Customer reviewing card fees and transfer limits", "Professional banking voice assistant"),
+    ("Tech Troubleshooting & Wi-Fi", "Home user fixing a router or laptop glitch", "Structured, patient tech support agent"),
+    ("Study Help & Exam Prep", "University student reviewing concepts aloud", "Encouraging, clear study tutor"),
+    ("Fitness & Nutrition Tracking", "Gym-goer planning workouts and protein intake", "Upbeat fitness & nutrition coach"),
+    ("Apartment Hunting & Home Repair", "Renter scheduling tours or a plumber visit", "Practical home services concierge"),
+    ("Pet Care & Vet Scheduling", "New dog or cat owner asking care tips", "Warm, attentive pet care assistant"),
+    ("Parenting & School Logistics", "Busy parent juggling school pickup and chores", "Reliable family organizer assistant"),
+    ("Movies, Podcasts & Music", "User relaxing at night looking for recommendations", "Conversational media guide"),
+    ("Package Shipping & Tracking", "Sender checking express delivery cutoffs", "Fast, accurate courier support agent"),
+    ("Business Travel & Expenses", "Employee submitting receipts and per-diem claims", "Crisp corporate admin assistant"),
+    ("Content Creation & Photography", "Creator planning a weekend video shoot", "Creative brainstorming voice partner"),
+    ("Civic Services & Documents", "Resident checking passport renewal and DMV slots", "Clear, accurate public-service guide"),
+    ("Camping & Outdoor Gear", "Hiker preparing gear for a mountain trip", "Practical outdoor trip planner"),
+    ("Party Planning & Gift Ideas", "Friend organizing a birthday dinner and gift", "Thoughtful event planning assistant"),
+    ("Personal Budgeting & Savings", "Young professional reviewing monthly spending", "Clear, objective finance helper"),
+    ("Electronics & Product Comparison", "Shopper comparing laptops or headphones", "Objective, concise shopping advisor"),
+]
+
+ZH_EMOTIONS: list[tuple[str, str, str]] = [
+    ("neutral", "自然平和", "语气自然平和、语速适中的日常口语"),
+    ("hurried", "急促赶时间", "语速偏快、略显急促赶时间的口吻"),
+    ("happy", "开心愉悦", "心情愉悦轻快、声音略带笑意"),
+    ("anxious", "焦急担忧", "略带焦急和担心、说话急切紧绷"),
+    ("annoyed", "不耐烦抱怨", "语气略带不耐烦和轻微抱怨、表达直接生硬"),
+    ("curious", "好奇探索", "兴致勃勃带点好奇感、语调微微上扬"),
+    ("tired", "疲惫慵懒", "下班略显疲惫、语速稍慢声音偏轻放松"),
+    ("confused", "疑惑不解", "略带困惑迟疑、确认细节时的试探口吻"),
+    ("excited", "兴奋热情", "情绪饱满兴奋、声音明亮且语调起伏大"),
+    ("calm_serious", "冷静严肃", "低沉克制、偏正式理性的商务沟通语气"),
+    ("friendly_casual", "亲切随和", "像老朋友聊天一样轻松随意、带生活化松弛感"),
+    ("hesitant_shy", "拘谨试探", "语气柔和略带犹豫客气、语速不快"),
+]
+
+EN_EMOTIONS: list[tuple[str, str, str]] = [
+    ("neutral", "calm and natural", "Natural, relaxed everyday conversational tone"),
+    ("hurried", "rushed and in a hurry", "Fast-paced, brisk and slightly rushed tone"),
+    ("happy", "cheerful and upbeat", "Warm, cheerful voice with a light smile"),
+    ("anxious", "anxious and worried", "Slightly tense, urgent and worried delivery"),
+    ("annoyed", "mildly frustrated", "Impatient, blunt and mildly frustrated tone"),
+    ("curious", "curious and engaged", "Inquisitive, lively tone with curious inflection"),
+    ("tired", "tired and low-energy", "Slightly weary, slower relaxed low-energy pacing"),
+    ("confused", "puzzled and uncertain", "Puzzled, questioning tone seeking clarity"),
+    ("excited", "excited and enthusiastic", "Energetic, bright and enthusiastic delivery"),
+    ("calm_serious", "composed and formal", "Measured, serious and businesslike delivery"),
+    ("friendly_casual", "warm and laid-back", "Easygoing, friendly casual chat style"),
+    ("hesitant_shy", "polite and tentative", "Soft-spoken, polite and slightly tentative tone"),
+]
+
+ZH_CONTEXT_HINTS = [
+    "时间背景：周一早高峰通勤中",
+    "时间背景：工作日午休间隙",
+    "时间背景：周五傍晚快下班前",
+    "时间背景：周末上午在家放松",
+    "时间背景：深夜加班准备收尾",
+    "时间背景：机场或车站候车途中",
+    "时间背景：一边做家务一边语音操作",
+    "时间背景：散步买咖啡的路上",
+]
+
+EN_CONTEXT_HINTS = [
+    "Context: Monday morning commute",
+    "Context: quick weekday lunch break",
+    "Context: late Friday afternoon before wrapping up work",
+    "Context: relaxed Saturday morning at home",
+    "Context: late evening winding down",
+    "Context: waiting at the airport or train station",
+    "Context: multitasking while cooking or tidying up",
+    "Context: walking outdoors grabbing coffee",
 ]
 
 BACKCHANNEL_POOL: dict[str, dict[str, list[str]]] = {
     "zh": {
-        "user": ["嗯", "嗯嗯", "对", "明白", "好的", "哦哦", "有道理"],
-        "assistant": ["嗯嗯", "明白", "好的", "了解", "嗯"],
+        "user": ["嗯", "嗯嗯", "对", "明白", "好的", "哦哦", "有道理", "了解", "行"],
+        "assistant": ["嗯嗯", "明白", "好的", "了解", "嗯", "收到"],
     },
     "en": {
-        "user": ["uh-huh", "yeah", "right", "got it", "mm-hmm", "okay"],
-        "assistant": ["mm-hmm", "got it", "sure", "right", "uh-huh"],
+        "user": ["uh-huh", "yeah", "right", "got it", "mm-hmm", "okay", "makes sense", "sure"],
+        "assistant": ["mm-hmm", "got it", "sure", "right", "uh-huh", "okay"],
     },
 }
 
@@ -46,6 +136,18 @@ BYSTANDER_POOL: dict[str, list[str]] = {
         "外面风突然好大，窗户记得关一下。",
         "我一会儿去打印材料，你要不要顺便打一份？",
         "刚那家店排队太长了，要不换旁边那家吧。",
+        "你那份表格发邮件给我了吗，我邮箱还没收到。",
+        "下班顺路去趟超市吧，家里鸡蛋快吃完了。",
+        "刚刚物业通知说今晚十点要临时停水半小时。",
+        "这套方案的预算表我改完放共享文件夹里了。",
+        "谁看见我的充电宝了，放茶水间桌上了吗？",
+        "周末那场球赛你买到票了没有，帮我多看一张。",
+        "空调是不是开太低了，我都有点觉得冷了。",
+        "刚楼下咖啡店新出的桂花拿铁味道还不错。",
+        "明天早上有客户来访，前台接待单填好了吗？",
+        "你刚才说那个餐厅叫什么名字来着，我搜一下。",
+        "快递员打电话说大件包裹放东门驿站了。",
+        "今晚聚餐订了七点半，别忘了提前半小时出发。",
     ],
     "en": [
         "Hey, are we grabbing tacos or sandwiches for lunch today?",
@@ -56,6 +158,18 @@ BYSTANDER_POOL: dict[str, list[str]] = {
         "It is getting pretty windy outside, could you close that window?",
         "I am walking over to the printer, need me to grab your slides?",
         "The line at the cafe is huge right now, let us try next door.",
+        "Did you already send over the updated spreadsheet? I do not see it yet.",
+        "We should stop by the grocery store after work, we are out of eggs.",
+        "Building management just said water will be off for twenty minutes tonight.",
+        "I dropped the revised budget deck into the shared drive.",
+        "Has anyone seen my portable charger? Maybe I left it in the kitchen.",
+        "Did you manage to get tickets for Saturday's game?",
+        "Is the air conditioning turned up super high in here or is it just me?",
+        "The bakery across the street just put out fresh croissants.",
+        "Remember the client team is visiting tomorrow morning at ten.",
+        "What was the name of that ramen spot you recommended yesterday?",
+        "The delivery driver left the large box by the side entrance.",
+        "Dinner is at seven thirty tonight, so let us leave a bit early.",
     ],
 }
 
@@ -85,6 +199,10 @@ class DialoguePlan:
     user_persona: str
     assistant_persona: str
     planned_events: list[EventType]
+    user_emotion: str = "neutral"
+    user_emotion_label: str = ""
+    user_emotion_instruct: str = ""
+    context_hint: str = ""
 
 
 def sample_plan(
@@ -112,6 +230,9 @@ def sample_plan(
 
     pool = ZH_SCENARIOS if language == "zh" else EN_SCENARIOS
     scenario, user_persona, assistant_persona = rng.choice(pool)
+    emo_pool = ZH_EMOTIONS if language == "zh" else EN_EMOTIONS
+    emo_id, emo_label, emo_instruct = rng.choice(emo_pool)
+    ctx_hint = rng.choice(ZH_CONTEXT_HINTS if language == "zh" else EN_CONTEXT_HINTS)
     planned_events = list(PATTERN_EVENTS[pattern])
 
     return DialoguePlan(
@@ -123,6 +244,10 @@ def sample_plan(
         user_persona=user_persona,
         assistant_persona=assistant_persona,
         planned_events=planned_events,
+        user_emotion=emo_id,
+        user_emotion_label=emo_label,
+        user_emotion_instruct=emo_instruct,
+        context_hint=ctx_hint,
     )
 
 
@@ -267,7 +392,9 @@ def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         f"LANGUAGE: zh\n"
         f"PATTERN: {plan.pattern}\n"
         f"场景：{plan.scenario}\n"
+        f"{plan.context_hint}\n"
         f"用户人设：{plan.user_persona}\n"
+        f"用户当前情绪与语气：{plan.user_emotion_label}（{plan.user_emotion_instruct}，请在台词用词和口吻中自然体现这种情绪，避免套话，尽量构造具体的生活细节）\n"
         f"助手人设：{plan.assistant_persona}\n"
         f"具体编排要求：{_pattern_rule_zh(plan.pattern)}\n"
         "请直接输出 JSON："
@@ -366,7 +493,9 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         f"LANGUAGE: en\n"
         f"PATTERN: {plan.pattern}\n"
         f"Scenario: {plan.scenario}\n"
+        f"{plan.context_hint}\n"
         f"User persona: {plan.user_persona}\n"
+        f"User emotion & speaking style: {plan.user_emotion_label} ({plan.user_emotion_instruct}; reflect this emotion naturally in phrasing and use concrete, fresh everyday details instead of generic clichés)\n"
         f"Assistant persona: {plan.assistant_persona}\n"
         f"Requirements: {_pattern_rule_en(plan.pattern)}\n"
         "Output JSON directly:"

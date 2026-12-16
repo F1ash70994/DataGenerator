@@ -453,6 +453,10 @@ async def generate_dialogue_script(
             if not isinstance(raw_turns, list) or not raw_turns:
                 raise ValueError("JSON missing non-empty `turns` list.")
             turns = _normalize_turns(raw_turns, plan)
+            if plan.user_emotion_instruct:
+                for t in turns:
+                    if t.speaker == "user" and not t.style_instruct:
+                        t.style_instruct = plan.user_emotion_instruct
             return DialogueScript(
                 sample_id=plan.sample_id,
                 pattern=plan.pattern,
@@ -464,6 +468,8 @@ async def generate_dialogue_script(
                 turns=turns,
                 seed=plan.seed,
                 llm_model=llm.name,
+                user_emotion=plan.user_emotion,
+                user_emotion_instruct=plan.user_emotion_instruct,
             )
         except Exception as exc:
             last_err = exc

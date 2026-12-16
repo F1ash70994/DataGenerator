@@ -119,6 +119,8 @@ class DialogueScript(BaseModel):
     turns: list[TurnSpec]
     seed: int = 42
     llm_model: Optional[str] = None
+    user_emotion: Optional[str] = None
+    user_emotion_instruct: Optional[str] = None
 
 
 class RenderedEvent(BaseModel):
@@ -156,6 +158,7 @@ class DuplexSample(BaseModel):
     pattern: PatternType
     language: Literal["zh", "en"]
     scenario: str
+    user_emotion: Optional[str] = None
     user_voice_id: str
     assistant_voice_id: str
     stereo_audio: AudioMeta

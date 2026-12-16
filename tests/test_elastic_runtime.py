@@ -112,13 +112,14 @@ class TestElasticRuntime(unittest.TestCase):
                     await asyncio.sleep(0.01)
                     if idx >= 3:
                         stop_ev.set()
-                    return {"sample_id": sid, "idx": idx}
+                    return {"sample_id": sid, "idx": idx, "duration_ms": 15000}
 
                 # First run interrupted mid-way
                 s1 = await runner.run(items, worker, out, resume=True, stop_event=stop_ev)
                 self.assertTrue(s1.interrupted)
                 self.assertLess(s1.succeeded, 10)
                 first_done = s1.succeeded
+                self.assertEqual(s1.batch_duration_ms, first_done * 15000)
 
                 # Simulate an extra corrupt/incomplete line from power loss (must be safely ignored)
                 with out.open("a", encoding="utf-8") as f:
@@ -129,6 +130,8 @@ class TestElasticRuntime(unittest.TestCase):
                 self.assertFalse(s2.interrupted)
                 self.assertEqual(s2.skipped_existing, first_done)
                 self.assertEqual(s2.succeeded, 10 - first_done)
+                self.assertEqual(s2.existing_duration_ms, first_done * 15000)
+                self.assertEqual(s2.total_duration_ms, 10 * 15000)
 
                 valid_rows = []
                 for line in out.read_text(encoding="utf-8").splitlines():

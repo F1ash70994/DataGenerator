@@ -253,10 +253,14 @@ async def run_async(args: argparse.Namespace) -> None:
             )
 
         status_word = "INTERRUPTED (safe to resume)" if stats.interrupted else "COMPLETED"
+        total_saved = stats.skipped_existing + stats.succeeded
+        dur_hours = stats.total_duration_ms / 3600000.0
+        dur_mins = stats.total_duration_ms / 60000.0
+        dur_str = f" | total_audio={dur_hours:.2f}h ({dur_mins:.1f}min)" if stats.total_duration_ms > 0 else ""
         print(
             f"[{args.stage}] {status_word} in {stats.elapsed_s:.2f}s | "
-            f"ok={stats.succeeded} filtered={stats.filtered} "
-            f"failed={stats.failed} skipped={stats.skipped_existing}"
+            f"total_saved={total_saved} (ok={stats.succeeded} skipped={stats.skipped_existing} "
+            f"filtered={stats.filtered} failed={stats.failed}){dur_str}"
         )
     finally:
         stop_event.set()
@@ -278,6 +282,9 @@ def main() -> None:
         level=getattr(logging, args.log_level),
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+    # Suppress noisy per-request HTTP 200 INFO logs from httpx/httpcore (still show WARNING/ERROR)
+    for noisy_logger in ("httpx", "httpcore", "urllib3"):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
     try:
         asyncio.run(run_async(args))
     except KeyboardInterrupt:

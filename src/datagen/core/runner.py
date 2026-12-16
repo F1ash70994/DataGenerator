@@ -11,11 +11,12 @@ from typing import Any, Awaitable, Callable, Iterable, Optional
 logger = logging.getLogger(__name__)
 
 
-def load_existing_ids(jsonl_path: Path, id_field: str = "sample_id") -> set[str]:
-    """Read already-completed sample IDs from a JSONL file for crash-safe resume."""
+def load_existing_stats(jsonl_path: Path, id_field: str = "sample_id") -> tuple[set[str], int]:
+    """Read already-completed sample IDs and cumulative audio duration (ms) for crash-safe resume."""
     existing: set[str] = set()
+    total_duration_ms = 0
     if not jsonl_path.exists():
-        return existing
+        return existing, 0
     with jsonl_path.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -24,11 +25,30 @@ def load_existing_ids(jsonl_path: Path, id_field: str = "sample_id") -> set[str]
             try:
                 obj = json.loads(line)
                 if id_field in obj:
-                    existing.add(str(obj[id_field]))
+                    sid = str(obj[id_field])
+                    if sid not in existing:
+                        existing.add(sid)
+                        dur = obj.get("duration_ms")
+                        if isinstance(dur, (int, float)) and dur > 0:
+                            total_duration_ms += int(dur)
             except json.JSONDecodeError:
                 # Safely ignore any incomplete trailing line from an abrupt power-off
                 continue
+    return existing, total_duration_ms
+
+
+def load_existing_ids(jsonl_path: Path, id_field: str = "sample_id") -> set[str]:
+    """Read already-completed sample IDs from a JSONL file for crash-safe resume."""
+    existing, _ = load_existing_stats(jsonl_path, id_field=id_field)
     return existing
+
+
+def _fmt_duration(ms: int) -> str:
+    mins = ms / 60000.0
+    hours = mins / 60.0
+    if hours >= 1.0:
+        return f"{hours:.2f}h ({mins:.1f}min)"
+    return f"{mins:.2f}min ({ms / 1000.0:.0f}s)"
 
 
 @dataclass
@@ -40,14 +60,21 @@ class RunStats:
     failed: int = 0
     interrupted: bool = False
     elapsed_s: float = 0.0
+    existing_duration_ms: int = 0
+    batch_duration_ms: int = 0
+
+    @property
+    def total_duration_ms(self) -> int:
+        return self.existing_duration_ms + self.batch_duration_ms
 
 
 class AsyncBatchRunner:
-    """Queue-backed concurrent async runner with atomic JSONL append, progress logging, and Ctrl+C resume."""
+    """Queue-backed concurrent async runner with atomic JSONL append, live duration/count logging, and Ctrl+C resume."""
 
-    def __init__(self, concurrency: int = 16, log_every: int = 20) -> None:
+    def __init__(self, concurrency: int = 16, log_every: int = 10, log_interval_s: float = 15.0) -> None:
         self.concurrency = max(1, concurrency)
         self.log_every = max(1, log_every)
+        self.log_interval_s = max(1.0, log_interval_s)
 
     async def run(
         self,
@@ -59,10 +86,12 @@ class AsyncBatchRunner:
         stop_event: Optional[asyncio.Event] = None,
     ) -> RunStats:
         output_jsonl.parent.mkdir(parents=True, exist_ok=True)
-        existing_ids = load_existing_ids(output_jsonl, id_field=id_field) if resume else set()
+        existing_ids, existing_dur_ms = (
+            load_existing_stats(output_jsonl, id_field=id_field) if resume else (set(), 0)
+        )
 
         item_list = list(items)
-        stats = RunStats(total_requested=len(item_list))
+        stats = RunStats(total_requested=len(item_list), existing_duration_ms=existing_dur_ms)
         pending: list[tuple[str, Any]] = []
         for item_id, payload in item_list:
             if item_id in existing_ids:
@@ -71,7 +100,12 @@ class AsyncBatchRunner:
                 pending.append((item_id, payload))
 
         if not pending:
-            logger.info("All %d items already exist in %s.", stats.total_requested, output_jsonl)
+            logger.info(
+                "All %d items already exist in %s (累计时长 %s).",
+                stats.total_requested,
+                output_jsonl,
+                _fmt_duration(stats.total_duration_ms),
+            )
             return stats
 
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -80,6 +114,7 @@ class AsyncBatchRunner:
 
         write_lock = asyncio.Lock()
         t0 = time.perf_counter()
+        last_log_t = t0
         total_pending = len(pending)
         processed = 0
 
@@ -87,7 +122,7 @@ class AsyncBatchRunner:
         with output_jsonl.open(mode, encoding="utf-8") as fp:
 
             async def _worker() -> None:
-                nonlocal processed
+                nonlocal processed, last_log_t
                 while True:
                     if stop_event is not None and stop_event.is_set():
                         return
@@ -110,25 +145,49 @@ class AsyncBatchRunner:
                         if result is None:
                             stats.filtered += 1
                         else:
+                            dur = result.get("duration_ms")
+                            if isinstance(dur, (int, float)) and dur > 0:
+                                stats.batch_duration_ms += int(dur)
                             line = json.dumps(result, ensure_ascii=False)
                             async with write_lock:
                                 fp.write(line + "\n")
                                 fp.flush()
                             stats.succeeded += 1
 
-                        if processed % self.log_every == 0 or processed == total_pending:
-                            dt = max(0.01, time.perf_counter() - t0)
-                            rate = processed / dt * 60.0
-                            logger.info(
-                                "Progress %d/%d (skipped=%d, ok=%d, filtered=%d, failed=%d, %.1f samples/min)",
-                                processed,
-                                total_pending,
-                                stats.skipped_existing,
-                                stats.succeeded,
-                                stats.filtered,
-                                stats.failed,
-                                rate,
-                            )
+                        now = time.perf_counter()
+                        if (
+                            processed % self.log_every == 0
+                            or (now - last_log_t) >= self.log_interval_s
+                            or processed == total_pending
+                        ):
+                            last_log_t = now
+                            dt = max(0.01, now - t0)
+                            sample_rate = processed / dt * 60.0
+                            total_saved = stats.skipped_existing + stats.succeeded
+                            if stats.total_duration_ms > 0:
+                                audio_min_per_min = (stats.batch_duration_ms / 60000.0) / (dt / 60.0)
+                                logger.info(
+                                    "[生产进度] 累计 %d 条 (本次 +%d/%d, 过滤=%d, 失败=%d) | 累计时长 %s (本次 +%s) | 速率 %.1f条/min (%.1fmin音频/min)",
+                                    total_saved,
+                                    stats.succeeded,
+                                    total_pending,
+                                    stats.filtered,
+                                    stats.failed,
+                                    _fmt_duration(stats.total_duration_ms),
+                                    _fmt_duration(stats.batch_duration_ms),
+                                    sample_rate,
+                                    audio_min_per_min,
+                                )
+                            else:
+                                logger.info(
+                                    "[生产进度] 累计 %d 条 (本次 +%d/%d, 过滤=%d, 失败=%d) | 速率 %.1f条/min",
+                                    total_saved,
+                                    stats.succeeded,
+                                    total_pending,
+                                    stats.filtered,
+                                    stats.failed,
+                                    sample_rate,
+                                )
                     finally:
                         queue.task_done()
 
@@ -146,14 +205,18 @@ class AsyncBatchRunner:
                 stats.interrupted = True
 
         stats.elapsed_s = round(time.perf_counter() - t0, 3)
+        total_saved = stats.skipped_existing + stats.succeeded
+        dur_part = f" | 累计时长 {_fmt_duration(stats.total_duration_ms)}" if stats.total_duration_ms > 0 else ""
         logger.info(
-            "Batch %s in %.2fs: ok=%d filtered=%d failed=%d skipped=%d -> %s",
+            "Batch %s in %.2fs: 累计=%d条 (本次 ok=%d, skipped=%d, filtered=%d, failed=%d)%s -> %s",
             "interrupted" if stats.interrupted else "finished",
             stats.elapsed_s,
+            total_saved,
             stats.succeeded,
+            stats.skipped_existing,
             stats.filtered,
             stats.failed,
-            stats.skipped_existing,
+            dur_part,
             output_jsonl,
         )
         return stats

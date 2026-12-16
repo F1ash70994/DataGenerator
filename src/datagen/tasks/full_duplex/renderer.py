@@ -162,16 +162,17 @@ class FullDuplexRenderer:
         synth_tasks: dict[str, Any] = {}
         for turn in script.turns:
             voice = user_voice if turn.speaker == "user" else asst_voice
+            turn_style = turn.style_instruct or (script.user_emotion_instruct if turn.speaker == "user" else None)
             if turn.event_type == "user_hesitation" and turn.hesitation_parts and len(turn.hesitation_parts) >= 2:
                 for p_idx, part in enumerate(turn.hesitation_parts):
                     key = f"turn_{turn.turn_id}_part_{p_idx}"
                     synth_tasks[key] = self._synth_clip(
-                        part, voice, script.language, rng, turn.style_instruct
+                        part, voice, script.language, rng, turn_style
                     )
             else:
                 key = f"turn_{turn.turn_id}"
                 synth_tasks[key] = self._synth_clip(
-                    turn.text, voice, script.language, rng, turn.style_instruct
+                    turn.text, voice, script.language, rng, turn_style
                 )
 
             for bc_idx, bc in enumerate(turn.backchannels):
@@ -540,6 +541,7 @@ class FullDuplexRenderer:
             pattern=script.pattern,
             language=script.language,
             scenario=script.scenario,
+            user_emotion=script.user_emotion,
             user_voice_id=user_voice.voice_id,
             assistant_voice_id=asst_voice.voice_id,
             stereo_audio=AudioMeta(

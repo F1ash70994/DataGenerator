@@ -327,6 +327,32 @@ class TestFullDuplexPipeline(unittest.TestCase):
         self.assertEqual(spoken_with_comma, "今天天气总体来说还不错，不过")
         self.assertTrue(full_text.startswith(spoken_with_comma))
 
+    def test_diversity_pools_size_and_emotion_propagation(self) -> None:
+        from datagen.tasks.full_duplex.planner import (
+            EN_EMOTIONS,
+            EN_SCENARIOS,
+            ZH_EMOTIONS,
+            ZH_SCENARIOS,
+            sample_plan,
+        )
+
+        self.assertGreaterEqual(len(ZH_SCENARIOS), 20)
+        self.assertGreaterEqual(len(EN_SCENARIOS), 20)
+        self.assertGreaterEqual(len(ZH_EMOTIONS), 10)
+        self.assertGreaterEqual(len(EN_EMOTIONS), 10)
+
+        cfg = FullDuplexConfig()
+        seen_scenarios = set()
+        seen_emotions = set()
+        for i in range(60):
+            p = sample_plan(i, f"div_{i:03d}", cfg)
+            seen_scenarios.add(p.scenario)
+            seen_emotions.add(p.user_emotion)
+            self.assertTrue(p.user_emotion_instruct)
+            self.assertTrue(p.context_hint)
+        self.assertGreaterEqual(len(seen_scenarios), 15)
+        self.assertGreaterEqual(len(seen_emotions), 8)
+
 
 if __name__ == "__main__":
     unittest.main()
