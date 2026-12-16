@@ -7,18 +7,20 @@ languages:
   zh: 0.7
   en: 0.3
 
-# 10 种全双工数据样式配比（覆盖“有效打断”与“抗误打断/防抢话”负样本）
+# 12 种全双工数据样式配比（6 大类：低延迟轮转 / 有效打断 / 防抢话抗误打断 / 专注用户语音 / 主动倾听礼让 / 复合长对话）
 pattern_weights:
-  low_latency_turn: 0.15
-  user_hesitation_hold: 0.15
-  barge_in_correction: 0.12
-  barge_in_pivot: 0.10
+  low_latency_turn: 0.11
+  user_hesitation_hold: 0.13
+  barge_in_correction: 0.11
+  barge_in_pivot: 0.09
   barge_in_stop: 0.05
-  user_backchannel: 0.12
-  noise_interference: 0.08
+  user_backchannel: 0.10
+  noise_interference: 0.06
+  bystander_during_assistant: 0.07
+  bystander_during_user: 0.07
   assistant_backchannel: 0.05
   double_start: 0.03
-  multi_turn_mixed: 0.15
+  multi_turn_mixed: 0.13
 
 # 音色库路径（为空时使用内置默认中英文音色配置）
 voices_jsonl: configs/voices.example.jsonl
@@ -34,6 +36,7 @@ acoustic:
   double_start_offset_ms: [20, 180]
   double_start_yield_ms: [250, 550]
   backchannel_gain_db: [-6.0, -3.0]
+  background_speech_gain_db: [-11.0, -5.0]
   ambient_noise_dbfs: [-44.0, -35.0]
   noise_dir: null
   aec_echo_prob: 0.2

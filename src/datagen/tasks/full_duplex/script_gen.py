@@ -6,9 +6,9 @@ import random
 import re
 from typing import Any
 
-from datagen.core.schema import BackchannelSpec, DialogueScript, TurnSpec
+from datagen.core.schema import BackchannelSpec, BackgroundSpeechSpec, DialogueScript, TurnSpec
 from datagen.providers.base import TextLLMProvider, WeightedRouter
-from datagen.tasks.full_duplex.planner import BACKCHANNEL_POOL, DialoguePlan, build_script_messages
+from datagen.tasks.full_duplex.planner import BACKCHANNEL_POOL, BYSTANDER_POOL, DialoguePlan, build_script_messages
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +21,8 @@ _VALID_EVENT_TYPES = {
     "barge_in_stop",
     "user_backchannel",
     "noise_interference",
+    "bystander_during_user",
+    "bystander_during_assistant",
     "assistant_backchannel",
     "double_start",
 }
@@ -81,6 +83,16 @@ def _normalize_event_type(raw_ev: Any, speaker: str, plan: DialoguePlan) -> str:
         return "assistant_backchannel" if speaker == "user" else "user_backchannel"
     if s in ("noise", "transient_noise", "transient_noise_interference", "background_noise"):
         return "noise_interference"
+    if s in (
+        "background_speech",
+        "background_speech_interference",
+        "bystander",
+        "bystander_speech",
+        "background_voice",
+        "cocktail_party",
+        "multi_speaker_interference",
+    ):
+        return "bystander_during_user" if speaker == "user" else "bystander_during_assistant"
     if s in ("double_start_yield", "simultaneous_start", "collision"):
         return "double_start"
     return "normal"
@@ -149,6 +161,48 @@ def _sanitize_raw_turn(item: dict[str, Any], idx: int, plan: DialoguePlan) -> di
                 }
             )
 
+    raw_bgs = item.get("background_speeches")
+    if isinstance(raw_bgs, dict):
+        raw_bgs = [raw_bgs]
+    elif not isinstance(raw_bgs, list):
+        raw_bgs = []
+
+    background_speeches: list[dict[str, Any]] = []
+    bg_default_ratios = [0.25, 0.58, 0.4, 0.72]
+    for bg_i, bg in enumerate(raw_bgs):
+        if isinstance(bg, str) and bg.strip():
+            background_speeches.append(
+                {
+                    "text": bg.strip(),
+                    "trigger_ratio": bg_default_ratios[bg_i % len(bg_default_ratios)],
+                    "speaker_idx": (bg_i % 2) + 1,
+                }
+            )
+        elif isinstance(bg, dict):
+            bg_text = str(bg.get("text") or "").strip()
+            if not bg_text:
+                continue
+            try:
+                spk_idx = int(bg.get("speaker_idx", (bg_i % 2) + 1))
+            except (TypeError, ValueError):
+                spk_idx = (bg_i % 2) + 1
+            spk_idx = max(1, min(4, spk_idx))
+            raw_r = bg.get("trigger_ratio")
+            try:
+                r = float(raw_r) if raw_r is not None else bg_default_ratios[bg_i % len(bg_default_ratios)]
+            except (TypeError, ValueError):
+                r = bg_default_ratios[bg_i % len(bg_default_ratios)]
+            if 1.0 < r <= 100.0:
+                r /= 100.0
+            r = round(max(0.05, min(0.85, r)), 2)
+            background_speeches.append(
+                {
+                    "text": bg_text,
+                    "trigger_ratio": r,
+                    "speaker_idx": spk_idx,
+                }
+            )
+
     raw_pause = item.get("hesitation_pause_ms")
     hesitation_pause_ms: int | None = None
     if raw_pause is not None:
@@ -179,6 +233,7 @@ def _sanitize_raw_turn(item: dict[str, Any], idx: int, plan: DialoguePlan) -> di
         "hesitation_parts": hesitation_parts,
         "hesitation_pause_ms": hesitation_pause_ms,
         "backchannels": backchannels,
+        "background_speeches": background_speeches,
         "inject_noise": bool(item.get("inject_noise")),
         "noise_trigger_ratio": noise_trigger_ratio,
         "style_instruct": style_instruct,
@@ -240,6 +295,16 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
             if turn.noise_trigger_ratio is None:
                 turn.noise_trigger_ratio = round(rng.uniform(0.3, 0.7), 2)
 
+        if turn.event_type in ("bystander_during_user", "bystander_during_assistant") and not turn.background_speeches:
+            pool = BYSTANDER_POOL[plan.language]
+            n_bg = rng.choice([1, 2])
+            chosen = rng.sample(pool, k=min(n_bg, len(pool)))
+            ratios = [0.25, 0.58]
+            turn.background_speeches = [
+                BackgroundSpeechSpec(text=txt, trigger_ratio=ratios[k], speaker_idx=k + 1)
+                for k, txt in enumerate(chosen)
+            ]
+
         turns.append(turn)
 
     if len(turns) < 2:
@@ -282,6 +347,44 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
                     turns[idx + 1].event_type = "double_start"
                     break
 
+    # Keep bystander_during_user and bystander_during_assistant cleanly separated and guaranteed present
+    if plan.pattern == "bystander_during_user":
+        pool = BYSTANDER_POOL[plan.language]
+        for t in turns:
+            if t.speaker == "assistant":
+                t.background_speeches = []
+                if t.event_type in ("bystander_during_user", "bystander_during_assistant"):
+                    t.event_type = "normal"
+        if not any(t.speaker == "user" and t.background_speeches for t in turns):
+            for t in turns:
+                if t.speaker == "user":
+                    t.event_type = "bystander_during_user"
+                    n_bg = rng.choice([1, 2])
+                    chosen = rng.sample(pool, k=min(n_bg, len(pool)))
+                    t.background_speeches = [
+                        BackgroundSpeechSpec(text=txt, trigger_ratio=[0.22, 0.55][k], speaker_idx=k + 1)
+                        for k, txt in enumerate(chosen)
+                    ]
+                    break
+    elif plan.pattern == "bystander_during_assistant":
+        pool = BYSTANDER_POOL[plan.language]
+        for t in turns:
+            if t.speaker == "user":
+                t.background_speeches = []
+                if t.event_type in ("bystander_during_user", "bystander_during_assistant"):
+                    t.event_type = "normal"
+        if not any(t.speaker == "assistant" and t.background_speeches for t in turns):
+            for t in turns:
+                if t.speaker == "assistant":
+                    t.event_type = "bystander_during_assistant"
+                    n_bg = rng.choice([1, 2])
+                    chosen = rng.sample(pool, k=min(n_bg, len(pool)))
+                    t.background_speeches = [
+                        BackgroundSpeechSpec(text=txt, trigger_ratio=[0.28, 0.6][k], speaker_idx=k + 1)
+                        for k, txt in enumerate(chosen)
+                    ]
+                    break
+
     # Strict semantic check: never silently accept a plain dialogue when a full-duplex pattern was planned
     _verify_pattern_present(turns, plan)
     return turns
@@ -301,6 +404,8 @@ def _verify_pattern_present(turns: list[TurnSpec], plan: DialoguePlan) -> None:
         t.speaker == "user" and any(bc.speaker == "assistant" for bc in t.backchannels) for t in turns
     )
     has_noise = any(t.speaker == "assistant" and t.inject_noise for t in turns)
+    has_bg_user = any(t.speaker == "user" and bool(t.background_speeches) for t in turns)
+    has_bg_asst = any(t.speaker == "assistant" and bool(t.background_speeches) for t in turns)
     has_double = _has_double_start_pair(turns)
 
     if p == "user_hesitation_hold" and not has_hesitation:
@@ -313,10 +418,16 @@ def _verify_pattern_present(turns: list[TurnSpec], plan: DialoguePlan) -> None:
         raise ValueError("Pattern assistant_backchannel missing assistant backchannel on user turn.")
     if p == "noise_interference" and not has_noise:
         raise ValueError("Pattern noise_interference missing inject_noise on assistant turn.")
+    if p == "bystander_during_user" and not has_bg_user:
+        raise ValueError("Pattern bystander_during_user requires background_speeches during a user turn.")
+    if p == "bystander_during_assistant" and not has_bg_asst:
+        raise ValueError("Pattern bystander_during_assistant requires background_speeches during an assistant turn.")
     if p == "double_start" and not has_double:
         raise ValueError("Pattern double_start missing adjacent assistant+user double_start turns.")
     if p == "multi_turn_mixed":
-        distinct_events = sum([has_hesitation, has_barge_in, has_user_bc or has_asst_bc, has_noise, has_double])
+        distinct_events = sum(
+            [has_hesitation, has_barge_in, has_user_bc or has_asst_bc, has_noise, has_bg_user or has_bg_asst, has_double]
+        )
         if distinct_events < 2:
             raise ValueError(
                 f"Pattern multi_turn_mixed requires >=2 distinct full-duplex events, got {distinct_events}."

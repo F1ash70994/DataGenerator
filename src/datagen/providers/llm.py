@@ -265,6 +265,70 @@ class MockTextLLM(TextLLMProvider):
                 },
             ]
 
+        if pattern == "bystander_during_user":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "bystander_during_user",
+                    "text": "帮我查一下明天北京飞深圳早上的直飞航班。",
+                    "background_speeches": [
+                        {"text": "中午咱们去楼下吃面还是点外卖呀？", "trigger_ratio": 0.2, "speaker_idx": 1},
+                        {"text": "去吃面吧，顺便买两杯咖啡回来。", "trigger_ratio": 0.58, "speaker_idx": 2},
+                    ],
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "明天早上北京飞深圳的直飞航班有八点十五分和九点四十分两班，经济舱目前都有余票。",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "九点四十分那班挺合适的，帮我记到备忘录里。",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "好的，已经把明天九点四十分北京飞深圳的航班记进备忘录了。",
+                },
+            ]
+
+        if pattern == "bystander_during_assistant":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "帮我说明一下明天上午项目评审的流程安排。",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "bystander_during_assistant",
+                    "text": "明天上午九点半先由产品组介绍新版功能方案，十点十五分技术组同步压测数据，最后半小时确认上线排期。",
+                    "background_speeches": [
+                        {"text": "刚才快递放前台了，你记得下楼拿一下。", "trigger_ratio": 0.25, "speaker_idx": 1},
+                        {"text": "好嘞，我开完会就下去取。", "trigger_ratio": 0.62, "speaker_idx": 2},
+                    ],
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "收到，我提前把压测报告发群里。",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "好的，明天会议前十五分钟我再提醒您。",
+                },
+            ]
+
         if pattern == "assistant_backchannel":
             return [
                 {
@@ -553,6 +617,70 @@ class MockTextLLM(TextLLMProvider):
                     "text": "At nine thirty we review release blockers, then spend fifteen minutes on benchmark latency, and wrap up with sprint assignments.",
                     "inject_noise": True,
                     "noise_trigger_ratio": 0.5,
+                },
+            ]
+
+        if pattern == "bystander_during_user":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "bystander_during_user",
+                    "text": "Can you check direct morning flights from Boston to Chicago tomorrow?",
+                    "background_speeches": [
+                        {"text": "Hey, are we grabbing sandwiches downstairs for lunch?", "trigger_ratio": 0.2, "speaker_idx": 1},
+                        {"text": "Sure, give me five minutes to finish this email.", "trigger_ratio": 0.58, "speaker_idx": 2},
+                    ],
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Tomorrow morning there are nonstop flights from Boston to Chicago at eight ten and nine thirty five.",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "Nine thirty five works best, please add a reminder to book it tonight.",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Got it, I set a reminder for tonight to book the nine thirty five flight to Chicago.",
+                },
+            ]
+
+        if pattern == "bystander_during_assistant":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "Walk me through tomorrow morning's product review schedule.",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "bystander_during_assistant",
+                    "text": "At nine thirty product walks through the updated design, at ten fifteen engineering shares benchmark latency, and the last half hour locks the release date.",
+                    "background_speeches": [
+                        {"text": "Does anyone have a spare adapter for the conference room?", "trigger_ratio": 0.25, "speaker_idx": 1},
+                        {"text": "Yeah, there is one on the shelf by the whiteboard.", "trigger_ratio": 0.62, "speaker_idx": 2},
+                    ],
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "Thanks, I will upload the benchmark slides ahead of time.",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Sounds good, I will send you a reminder fifteen minutes before it starts.",
                 },
             ]
 

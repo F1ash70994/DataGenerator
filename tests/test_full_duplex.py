@@ -194,6 +194,28 @@ class TestFullDuplexPipeline(unittest.TestCase):
                             # Assistant must NOT be marked interrupted
                             self.assertFalse(any(e.interrupted for e in sample.events))
 
+                        if pattern == "bystander_during_user":
+                            bg_u = [e for e in sample.events if e.event_type == "background_speech_during_user"]
+                            bg_a = [e for e in sample.events if e.event_type == "background_speech_during_assistant"]
+                            self.assertGreaterEqual(len(bg_u), 1, f"{sample_id} missing bystander during user turn")
+                            self.assertEqual(len(bg_a), 0, f"{sample_id} should not have bystander during assistant turn")
+                            for bg in bg_u:
+                                self.assertEqual(bg.track, "bystander")
+                                self.assertNotEqual(bg.voice_id, sample.user_voice_id)
+                                self.assertNotEqual(bg.voice_id, sample.assistant_voice_id)
+                            self.assertFalse(any(e.interrupted for e in sample.events))
+
+                        if pattern == "bystander_during_assistant":
+                            bg_u = [e for e in sample.events if e.event_type == "background_speech_during_user"]
+                            bg_a = [e for e in sample.events if e.event_type == "background_speech_during_assistant"]
+                            self.assertEqual(len(bg_u), 0, f"{sample_id} should not have bystander during user turn")
+                            self.assertGreaterEqual(len(bg_a), 1, f"{sample_id} missing bystander during assistant turn")
+                            for bg in bg_a:
+                                self.assertEqual(bg.track, "bystander")
+                                self.assertNotEqual(bg.voice_id, sample.user_voice_id)
+                                self.assertNotEqual(bg.voice_id, sample.assistant_voice_id)
+                            self.assertFalse(any(e.interrupted for e in sample.events))
+
                         if pattern == "double_start":
                             yields = [e for e in sample.events if e.event_type == "double_start_yield"]
                             self.assertEqual(len(yields), 1)
@@ -236,8 +258,8 @@ class TestFullDuplexPipeline(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_balanced_per_pattern_generates_exact_30_samples(self) -> None:
-        """Verify per_pattern=3 produces exact 3 samples for each of the 10 patterns (2 zh + 1 en)."""
+    def test_balanced_per_pattern_generates_exact_36_samples(self) -> None:
+        """Verify per_pattern=3 produces exact 3 samples for each of the 12 patterns (2 zh + 1 en)."""
         from collections import Counter
 
         async def _run() -> None:
@@ -247,17 +269,18 @@ class TestFullDuplexPipeline(unittest.TestCase):
                 ctx = self._make_ctx(tmpdir)
                 task = FullDuplexTask(cfg)
 
+                expected_total = len(PATTERN_EVENTS) * 3
                 stats = await task.run_end_to_end(num_samples=1, ctx=ctx, resume=True, per_pattern=3)
-                self.assertEqual(stats.succeeded, 30)
+                self.assertEqual(stats.succeeded, expected_total)
 
                 rows = [
                     json.loads(line)
                     for line in (ctx.output_dir / "dataset.jsonl").read_text(encoding="utf-8").splitlines()
                     if line.strip()
                 ]
-                self.assertEqual(len(rows), 30)
+                self.assertEqual(len(rows), expected_total)
                 by_pattern = Counter(r["pattern"] for r in rows)
-                self.assertEqual(len(by_pattern), 10)
+                self.assertEqual(len(by_pattern), len(PATTERN_EVENTS))
                 for p, cnt in by_pattern.items():
                     self.assertEqual(cnt, 3, f"{p} expected 3, got {cnt}")
                 by_pat_lang = Counter((r["pattern"], r["language"]) for r in rows)

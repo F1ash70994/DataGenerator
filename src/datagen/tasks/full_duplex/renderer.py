@@ -80,6 +80,26 @@ class VoiceBank:
         user = rng.choice(distinct_users or user_pool)
         return user, asst
 
+    def pick_bystanders(
+        self,
+        language: str,
+        exclude_ids: set[str],
+        count: int,
+        rng: random.Random,
+    ) -> list[VoiceProfile]:
+        """Pick distinct bystander voices (different from both user & assistant) for background speech."""
+        if count <= 0:
+            return []
+        lang_pool = [v for v in self.voices if v.language in (language, "bilingual")] or self.voices
+        preferred = [v for v in lang_pool if v.voice_id not in exclude_ids]
+        pool = preferred if preferred else lang_pool
+        shuffled = list(pool)
+        rng.shuffle(shuffled)
+        if len(shuffled) >= count:
+            return shuffled[:count]
+        # Cycle only if voice bank has fewer distinct entries than requested count
+        return [shuffled[i % len(shuffled)] for i in range(count)]
+
 
 class FullDuplexRenderer:
     """Stages 2 & 3: Concurrent TTS synthesis -> Alignment -> Dual-Channel Timeline Rendering."""
@@ -127,8 +147,18 @@ class FullDuplexRenderer:
         sr = ac.sample_rate
 
         user_voice, asst_voice = self.voice_bank.pick_pair(script.language, rng)
+        max_bg_spk = max(
+            (bg.speaker_idx for t in script.turns for bg in t.background_speeches),
+            default=0,
+        )
+        bystander_voices = self.voice_bank.pick_bystanders(
+            language=script.language,
+            exclude_ids={user_voice.voice_id, asst_voice.voice_id},
+            count=max_bg_spk,
+            rng=rng,
+        )
 
-        # ---- Stage 2: Synthesize all turns & backchannels concurrently ----
+        # ---- Stage 2: Synthesize all turns, backchannels & bystander speeches concurrently ----
         synth_tasks: dict[str, Any] = {}
         for turn in script.turns:
             voice = user_voice if turn.speaker == "user" else asst_voice
@@ -149,6 +179,13 @@ class FullDuplexRenderer:
                 bc_key = f"turn_{turn.turn_id}_bc_{bc_idx}"
                 synth_tasks[bc_key] = self._synth_clip(
                     bc.text, bc_voice, script.language, rng
+                )
+
+            for bg_idx, bg in enumerate(turn.background_speeches):
+                bg_voice = bystander_voices[(bg.speaker_idx - 1) % len(bystander_voices)]
+                bg_key = f"turn_{turn.turn_id}_bg_{bg_idx}"
+                synth_tasks[bg_key] = self._synth_clip(
+                    bg.text, bg_voice, script.language, rng
                 )
 
         keys = list(synth_tasks.keys())
@@ -390,6 +427,33 @@ class FullDuplexRenderer:
                         actual_spoken_text=bc.text,
                         tts_provider=bc_prov,
                         voice_id=bc_voice.voice_id,
+                    )
+                )
+
+            # Overlay bystander background speech(es) onto the User microphone channel (Ch0).
+            # Assistant ignores bystanders during user turns and does NOT stop during assistant turns.
+            for bg_idx, bg in enumerate(turn.background_speeches):
+                bg_buf, bg_prov = clips[f"turn_{turn.turn_id}_bg_{bg_idx}"]
+                bg_voice = bystander_voices[(bg.speaker_idx - 1) % len(bystander_voices)]
+                bg_start = t0 + int(turn_dur * bg.trigger_ratio)
+                bg_gain = rng.uniform(*ac.background_speech_gain_db)
+                g0, g1 = timeline.add_clip("user", bg_buf.samples, start_ms=bg_start, gain_db=bg_gain)
+                bg_ev_type = (
+                    "background_speech_during_user"
+                    if turn.speaker == "user"
+                    else "background_speech_during_assistant"
+                )
+                events.append(
+                    RenderedEvent(
+                        turn_id=turn.turn_id,
+                        track="bystander",
+                        event_type=bg_ev_type,
+                        start_ms=g0,
+                        end_ms=g1,
+                        full_text=bg.text,
+                        actual_spoken_text=bg.text,
+                        tts_provider=bg_prov,
+                        voice_id=bg_voice.voice_id,
                     )
                 )
 

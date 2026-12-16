@@ -98,6 +98,8 @@ class AcousticParams(BaseModel):
     double_start_yield_ms: tuple[int, int] = (250, 550)
     # Backchannel loudness offset relative to main speaker (dB)
     backchannel_gain_db: tuple[float, float] = (-6.0, -3.0)
+    # Background bystander speech loudness offset relative to main speaker on User mic (dB)
+    background_speech_gain_db: tuple[float, float] = (-11.0, -5.0)
     # Continuous non-zero ambient noise floor on User channel (dBFS)
     ambient_noise_dbfs: tuple[float, float] = (-44.0, -35.0)
     # Optional background noise directory (WAV files); falls back to shaped pink/room noise
@@ -128,16 +130,18 @@ class FullDuplexConfig(BaseModel):
     )
     pattern_weights: dict[str, float] = Field(
         default_factory=lambda: {
-            "low_latency_turn": 0.15,
-            "user_hesitation_hold": 0.15,
-            "barge_in_correction": 0.12,
-            "barge_in_pivot": 0.10,
+            "low_latency_turn": 0.11,
+            "user_hesitation_hold": 0.13,
+            "barge_in_correction": 0.11,
+            "barge_in_pivot": 0.09,
             "barge_in_stop": 0.05,
-            "user_backchannel": 0.12,
-            "noise_interference": 0.08,
+            "user_backchannel": 0.10,
+            "noise_interference": 0.06,
+            "bystander_during_assistant": 0.07,
+            "bystander_during_user": 0.07,
             "assistant_backchannel": 0.05,
             "double_start": 0.03,
-            "multi_turn_mixed": 0.15,
+            "multi_turn_mixed": 0.13,
         }
     )
     voices_jsonl: Optional[str] = None

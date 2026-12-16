@@ -45,6 +45,8 @@ EventType = Literal[
     "barge_in_stop",
     "user_backchannel",
     "noise_interference",
+    "bystander_during_user",
+    "bystander_during_assistant",
     "assistant_backchannel",
     "double_start",
 ]
@@ -57,6 +59,8 @@ PatternType = Literal[
     "barge_in_stop",
     "user_backchannel",
     "noise_interference",
+    "bystander_during_user",
+    "bystander_during_assistant",
     "assistant_backchannel",
     "double_start",
     "multi_turn_mixed",
@@ -69,6 +73,14 @@ class BackchannelSpec(BaseModel):
     speaker: Literal["user", "assistant"]
     text: str
     trigger_ratio: float = Field(default=0.5, ge=0.15, le=0.85)
+
+
+class BackgroundSpeechSpec(BaseModel):
+    """A bystander / background speaker talking on the user microphone track during a turn."""
+
+    text: str
+    trigger_ratio: float = Field(default=0.35, ge=0.05, le=0.85)
+    speaker_idx: int = Field(default=1, ge=1, le=4)
 
 
 class TurnSpec(BaseModel):
@@ -87,6 +99,7 @@ class TurnSpec(BaseModel):
     hesitation_pause_ms: Optional[int] = None
     # For non-interrupting overlaps during this turn:
     backchannels: list[BackchannelSpec] = Field(default_factory=list)
+    background_speeches: list[BackgroundSpeechSpec] = Field(default_factory=list)
     inject_noise: bool = False
     noise_trigger_ratio: Optional[float] = None
     # Optional TTS style/emotion instruction (used by Qwen3-TTS instruct mode, etc.)
@@ -112,7 +125,7 @@ class RenderedEvent(BaseModel):
     """Exact millisecond-level timeline annotation for one rendered audio event."""
 
     turn_id: Optional[int] = None
-    track: Literal["user", "assistant", "noise"]
+    track: Literal["user", "assistant", "noise", "bystander"]
     event_type: str
     start_ms: int
     end_ms: int

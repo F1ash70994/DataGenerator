@@ -112,6 +112,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .ev-block.user { background: var(--user); }
   .ev-block.assistant { background: var(--asst); }
   .ev-block.noise { background: var(--noise); }
+  .ev-block.bystander { background: #2dd4bf; }
   .ev-block.interrupted { border-right: 3px solid var(--danger); opacity: 0.92; }
   .ev-block.hold { background: repeating-linear-gradient(45deg, rgba(148,163,184,0.25), rgba(148,163,184,0.25) 6px, transparent 6px, transparent 12px); color: var(--text); border: 1px dashed #64748b; }
   .playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #fb7185; pointer-events: none; z-index: 10; display: none; }
@@ -231,7 +232,7 @@ const PATTERN_CATEGORIES = [
       {
         key: "low_latency_turn",
         label: "正常低延迟轮转",
-        ratio: "15%",
+        ratio: "11%",
         desc: "用户与助手自然交替，极低轮转间隔（150~400ms），作为基线对话。",
       },
     ],
@@ -243,13 +244,13 @@ const PATTERN_CATEGORIES = [
       {
         key: "barge_in_correction",
         label: "纠错打断",
-        ratio: "12%",
+        ratio: "11%",
         desc: "助手说到一半，用户中途插话纠正/改口，助手经真实反应延迟（150~350ms）后平滑淡出截断，立刻按新信息回应。",
       },
       {
         key: "barge_in_pivot",
         label: "追问/切题打断",
-        ratio: "10%",
+        ratio: "9%",
         desc: "助手长段介绍中途，用户插话追问细节或直接切换话题，助手截断并顺着新问题回答。",
       },
       {
@@ -267,20 +268,38 @@ const PATTERN_CATEGORIES = [
       {
         key: "user_hesitation_hold",
         label: "用户句中犹豫 (Hold)",
-        ratio: "15%",
+        ratio: "13%",
         desc: "用户说到一半停顿思考 650~1450ms 再继续说完，助手在停顿期间保持静音不抢话。",
       },
       {
         key: "user_backchannel",
         label: "用户倾听附和",
-        ratio: "12%",
+        ratio: "10%",
         desc: "助手完整回复中途，用户轨道叠加“嗯 / 明白 / uh-huh”等短反馈，助手不被打断、继续说完。",
       },
       {
         key: "noise_interference",
-        label: "噪声干扰抗误打断",
-        ratio: "8%",
+        label: "非人声噪声抗误打断",
+        ratio: "6%",
         desc: "助手说话中途，用户麦克风轨道叠加 250~650ms 瞬态环境噪声，助手不受干扰继续说完。",
+      },
+      {
+        key: "bystander_during_assistant",
+        label: "背景人声抗误打断",
+        ratio: "7%",
+        desc: "助手说话中途，用户麦克风混入 1~2 名旁人无关交谈，助手不误停止、完整说完。",
+      },
+    ],
+  },
+  {
+    id: "target_speaker",
+    label: "专注用户语音 (Target Speaker)",
+    patterns: [
+      {
+        key: "bystander_during_user",
+        label: "用户说话时背景人声干扰",
+        ratio: "7%",
+        desc: "用户提问时，用户麦克风混入 1~2 名旁人无关交谈，助手精准聚焦目标用户并仅回答用户问题。",
       },
     ],
   },
@@ -309,7 +328,7 @@ const PATTERN_CATEGORIES = [
       {
         key: "multi_turn_mixed",
         label: "多轮混合全双工",
-        ratio: "15%",
+        ratio: "13%",
         desc: "单段 6 轮对话内同时串联多种现象（如先 user_hesitation → 再 user_backchannel → 再 barge_in_pivot）。",
       },
     ],
@@ -708,8 +727,9 @@ function selectSample(sampleId) {
   const lanes = [
     { key: "user", label: "Ch0 · User" },
     { key: "assistant", label: "Ch1 · Asst" },
+    { key: "bystander", label: "Bystander" },
     { key: "noise", label: "Noise" },
-  ].filter(l => l.key !== "noise" || events.some(e => e.track === "noise"));
+  ].filter(l => (l.key !== "noise" && l.key !== "bystander") || events.some(e => e.track === l.key));
 
   const lanesHtml = lanes.map(lane => {
     const blocks = events.filter(e => e.track === lane.key).map(ev => {
