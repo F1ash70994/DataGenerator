@@ -70,6 +70,10 @@ HTML_PAGE = """<!DOCTYPE html>
   .layout { display: grid; grid-template-columns: 320px 1fr; flex: 1; min-height: 0; width: 100%; }
   .sidebar { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; background: var(--panel-2); }
   .filters { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .filter-row { display: flex; gap: 6px; align-items: center; }
+  .filter-summary { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); }
+  .pattern-desc { font-size: 11px; line-height: 1.45; color: #cbd5e1; background: rgba(30,41,59,0.8); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; display: none; }
+  .pattern-desc strong { color: #7dd3fc; }
   .filters select, .filters input, .voice-toolbar select, .voice-toolbar input, .header-select { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; }
   .filters select, .filters input, .voice-toolbar select, .voice-toolbar input { width: 100%; }
   .sample-list { overflow-y: auto; flex: 1; padding: 6px; }
@@ -163,15 +167,25 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="layout">
     <aside class="sidebar">
       <div class="filters">
-        <select id="patternFilter" onchange="renderList()">
-          <option value="">全部 Pattern (10类)</option>
+        <select id="categoryFilter" onchange="onCategoryChange()">
+          <option value="">全部大类 (5大类 · 10类)</option>
         </select>
-        <select id="langFilter" onchange="renderList()">
-          <option value="">全部语言 (ZH + EN)</option>
-          <option value="zh">中文 (zh)</option>
-          <option value="en">英文 (en)</option>
+        <select id="patternFilter" onchange="onPatternChange()">
+          <option value="">全部类型 (10类)</option>
         </select>
-        <input id="searchBox" placeholder="搜索 sample_id / 文本..." oninput="renderList()" />
+        <div class="filter-row">
+          <select id="langFilter" onchange="renderList(true)">
+            <option value="">全部语言 (ZH + EN)</option>
+            <option value="zh">中文 (zh)</option>
+            <option value="en">英文 (en)</option>
+          </select>
+          <button class="btn" onclick="resetDatasetFilters()" title="重置全部筛选条件" style="white-space:nowrap">重置</button>
+        </div>
+        <input id="searchBox" placeholder="搜索 sample_id / 文本..." oninput="renderList(false)" />
+        <div class="pattern-desc" id="patternDescBox"></div>
+        <div class="filter-summary">
+          <span id="filteredCountText">显示 0 / 0 条</span>
+        </div>
       </div>
       <div class="sample-list" id="sampleList"></div>
     </aside>
@@ -208,6 +222,211 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
+const PATTERN_CATEGORIES = [
+  {
+    id: "turn_taking",
+    label: "正常低延迟轮转",
+    patterns: [
+      {
+        key: "low_latency_turn",
+        label: "正常低延迟轮转",
+        ratio: "15%",
+        desc: "用户与助手自然交替，极低轮转间隔（150~400ms），作为基线对话。",
+      },
+    ],
+  },
+  {
+    id: "barge_in",
+    label: "有效打断 (Barge-in)",
+    patterns: [
+      {
+        key: "barge_in_correction",
+        label: "纠错打断",
+        ratio: "12%",
+        desc: "助手说到一半，用户中途插话纠正/改口，助手经真实反应延迟（150~350ms）后平滑淡出截断，立刻按新信息回应。",
+      },
+      {
+        key: "barge_in_pivot",
+        label: "追问/切题打断",
+        ratio: "10%",
+        desc: "助手长段介绍中途，用户插话追问细节或直接切换话题，助手截断并顺着新问题回答。",
+      },
+      {
+        key: "barge_in_stop",
+        label: "叫停打断",
+        ratio: "5%",
+        desc: "助手播报/解释中途，用户直接喊停（如“停一下不用念了”），助手立刻截断并极简确认停止。",
+      },
+    ],
+  },
+  {
+    id: "anti_false_interrupt",
+    label: "防抢话 / 抗误打断",
+    patterns: [
+      {
+        key: "user_hesitation_hold",
+        label: "用户句中犹豫 (Hold)",
+        ratio: "15%",
+        desc: "用户说到一半停顿思考 650~1450ms 再继续说完，助手在停顿期间保持静音不抢话。",
+      },
+      {
+        key: "user_backchannel",
+        label: "用户倾听附和",
+        ratio: "12%",
+        desc: "助手完整回复中途，用户轨道叠加“嗯 / 明白 / uh-huh”等短反馈，助手不被打断、继续说完。",
+      },
+      {
+        key: "noise_interference",
+        label: "噪声干扰抗误打断",
+        ratio: "8%",
+        desc: "助手说话中途，用户麦克风轨道叠加 250~650ms 瞬态环境噪声，助手不受干扰继续说完。",
+      },
+    ],
+  },
+  {
+    id: "active_listening",
+    label: "主动倾听与礼让",
+    patterns: [
+      {
+        key: "assistant_backchannel",
+        label: "助手主动附和",
+        ratio: "5%",
+        desc: "用户较长叙述中途，助手主动插入“嗯嗯 / mm-hmm”等低音量倾听反馈，等用户说完再正式回复。",
+      },
+      {
+        key: "double_start",
+        label: "同时开口礼让",
+        ratio: "3%",
+        desc: "助手与用户几乎同时开口（错开 20~180ms），助手在 250~550ms 内主动淡出礼让，听完用户再答复。",
+      },
+    ],
+  },
+  {
+    id: "mixed_long",
+    label: "复合长对话",
+    patterns: [
+      {
+        key: "multi_turn_mixed",
+        label: "多轮混合全双工",
+        ratio: "15%",
+        desc: "单段 6 轮对话内同时串联多种现象（如先 user_hesitation → 再 user_backchannel → 再 barge_in_pivot）。",
+      },
+    ],
+  },
+];
+
+const PATTERN_META = {};
+for (const cat of PATTERN_CATEGORIES) {
+  for (const p of cat.patterns) {
+    PATTERN_META[p.key] = { ...p, categoryId: cat.id, categoryLabel: cat.label };
+  }
+}
+
+function getPatternInfo(key) {
+  return PATTERN_META[key] || { key, label: key, ratio: "-", desc: "", categoryId: "other", categoryLabel: "其他" };
+}
+
+function rebuildPatternFilters() {
+  const counts = {};
+  for (const s of ALL_SAMPLES) {
+    counts[s.pattern] = (counts[s.pattern] || 0) + 1;
+  }
+
+  const cSel = document.getElementById("categoryFilter");
+  const prevCat = cSel.value;
+  const catOptions = [`<option value="">全部大类 (5大类 · 10类 · 共 ${ALL_SAMPLES.length} 条)</option>`];
+  for (const cat of PATTERN_CATEGORIES) {
+    const catCount = cat.patterns.reduce((acc, p) => acc + (counts[p.key] || 0), 0);
+    catOptions.push(`<option value="${cat.id}">${cat.label} (${catCount})</option>`);
+  }
+  const extraKeys = Object.keys(counts).filter(k => !PATTERN_META[k]).sort();
+  if (extraKeys.length > 0) {
+    const extraCount = extraKeys.reduce((acc, k) => acc + counts[k], 0);
+    catOptions.push(`<option value="other">其他 (${extraCount})</option>`);
+  }
+  cSel.innerHTML = catOptions.join("");
+  cSel.value = [...cSel.options].some(o => o.value === prevCat) ? prevCat : "";
+
+  populatePatternOptions();
+}
+
+function populatePatternOptions() {
+  const counts = {};
+  for (const s of ALL_SAMPLES) {
+    counts[s.pattern] = (counts[s.pattern] || 0) + 1;
+  }
+  const cf = document.getElementById("categoryFilter").value;
+  const pSel = document.getElementById("patternFilter");
+  const prevPat = pSel.value;
+
+  const groups = cf
+    ? PATTERN_CATEGORIES.filter(c => c.id === cf)
+    : PATTERN_CATEGORIES;
+
+  const visibleTotal = cf
+    ? groups.reduce((acc, c) => acc + c.patterns.reduce((a, p) => a + (counts[p.key] || 0), 0), 0)
+    : ALL_SAMPLES.length;
+
+  let html = `<option value="">${cf ? "该大类全部类型" : "全部类型 (10类)"} (${visibleTotal})</option>`;
+  for (const cat of groups) {
+    const opts = cat.patterns.map(p => {
+      const cnt = counts[p.key] || 0;
+      return `<option value="${p.key}">${p.label} · ${p.key} [${p.ratio}] (${cnt})</option>`;
+    }).join("");
+    html += `<optgroup label="${cat.label}">${opts}</optgroup>`;
+  }
+
+  const extraKeys = Object.keys(counts).filter(k => !PATTERN_META[k]).sort();
+  if (extraKeys.length > 0 && (!cf || cf === "other")) {
+    const opts = extraKeys.map(k => `<option value="${k}">${k} (${counts[k]})</option>`).join("");
+    html += `<optgroup label="其他">${opts}</optgroup>`;
+  }
+
+  pSel.innerHTML = html;
+  pSel.value = [...pSel.options].some(o => o.value === prevPat) ? prevPat : "";
+  updatePatternDescBox();
+}
+
+function updatePatternDescBox() {
+  const pf = document.getElementById("patternFilter").value;
+  const cf = document.getElementById("categoryFilter").value;
+  const box = document.getElementById("patternDescBox");
+  if (pf && PATTERN_META[pf]) {
+    const info = PATTERN_META[pf];
+    box.style.display = "block";
+    box.innerHTML = `<strong>${escapeHtml(info.categoryLabel)} · ${escapeHtml(info.label)}</strong>（默认占比 ${info.ratio}）<br/>${escapeHtml(info.desc)}`;
+  } else if (cf) {
+    const cat = PATTERN_CATEGORIES.find(c => c.id === cf);
+    if (cat) {
+      box.style.display = "block";
+      box.innerHTML = `<strong>${escapeHtml(cat.label)}</strong>：包含 ${cat.patterns.map(p => escapeHtml(p.label)).join(" / ")}`;
+    } else {
+      box.style.display = "none";
+    }
+  } else {
+    box.style.display = "none";
+  }
+}
+
+function onCategoryChange() {
+  populatePatternOptions();
+  renderList(true);
+}
+
+function onPatternChange() {
+  updatePatternDescBox();
+  renderList(true);
+}
+
+function resetDatasetFilters() {
+  document.getElementById("categoryFilter").value = "";
+  document.getElementById("patternFilter").value = "";
+  document.getElementById("langFilter").value = "";
+  document.getElementById("searchBox").value = "";
+  populatePatternOptions();
+  renderList(true);
+}
+
 let ALL_SAMPLES = [];
 let ALL_VOICES = [];
 let DATASET_META = {};
@@ -281,14 +500,8 @@ async function loadSamples(forceRefresh = false) {
   ALL_SAMPLES = data.samples || [];
   document.getElementById("datasetCount").textContent = ALL_SAMPLES.length;
 
-  const pSel = document.getElementById("patternFilter");
-  const prevVal = pSel.value;
-  const patterns = [...new Set(ALL_SAMPLES.map(s => s.pattern))].sort();
-  pSel.innerHTML = `<option value="">全部 Pattern (${ALL_SAMPLES.length})</option>` +
-    patterns.map(p => `<option value="${p}">${p} (${ALL_SAMPLES.filter(s => s.pattern === p).length})</option>`).join("");
-  pSel.value = prevVal;
-
-  renderList();
+  rebuildPatternFilters();
+  renderList(false);
   if (ALL_SAMPLES.length === 0) {
     document.getElementById("detailArea").innerHTML =
       `<div class="card">当前未加载全双工数据集（可用 <code>--dir outputs/trial10</code> 启动）。如只需试听参考音色，请切换到右上角「音色库试听」页签。</div>`;
@@ -361,12 +574,14 @@ function renderVoices() {
   }).join("");
 }
 
-function renderList() {
+function renderList(autoSelect = false) {
+  const cf = document.getElementById("categoryFilter").value;
   const pf = document.getElementById("patternFilter").value;
   const lf = document.getElementById("langFilter").value;
   const q = document.getElementById("searchBox").value.trim().toLowerCase();
 
   const items = ALL_SAMPLES.filter(s => {
+    if (cf && getPatternInfo(s.pattern).categoryId !== cf) return false;
     if (pf && s.pattern !== pf) return false;
     if (lf && s.language !== lf) return false;
     if (q) {
@@ -376,9 +591,22 @@ function renderList() {
     return true;
   });
 
+  document.getElementById("filteredCountText").textContent = `显示 ${items.length} / ${ALL_SAMPLES.length} 条`;
+
   const el = document.getElementById("sampleList");
+  if (items.length === 0) {
+    el.innerHTML = `<div class="sub" style="padding:14px 10px;text-align:center;">当前筛选条件下暂无匹配样本</div>`;
+    return;
+  }
+
+  if (autoSelect && (!CURRENT || !items.some(s => s.sample_id === CURRENT.sample_id))) {
+    selectSample(items[0].sample_id);
+    return;
+  }
+
   el.innerHTML = items.map(s => {
     const active = CURRENT && CURRENT.sample_id === s.sample_id ? "active" : "";
+    const pInfo = getPatternInfo(s.pattern);
     const qcBadge = s.qc
       ? (s.qc.passed ? `<span class="badge ok">QC PASS</span>` : `<span class="badge warn">QC FAIL</span>`)
       : `<span class="badge">No QC</span>`;
@@ -390,7 +618,7 @@ function renderList() {
         </div>
         <div class="meta">
           <span class="badge">${s.language}</span>
-          <span class="badge">${s.pattern}</span>
+          <span class="badge user" title="${escapeHtml(pInfo.key)}">${escapeHtml(pInfo.label)}</span>
           ${qcBadge}
         </div>
       </div>`;
@@ -514,15 +742,17 @@ function selectSample(sampleId) {
       </tr>`;
   }).join("");
 
+  const pInfo = getPatternInfo(s.pattern);
   const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}&fmt=${AUDIO_MODE}` : "";
   const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}&fmt=${AUDIO_MODE}` : "";
 
   document.getElementById("detailArea").innerHTML = `
     <div class="card">
       <h2>
-        <span>${s.sample_id} · ${s.pattern}</span>
+        <span>${s.sample_id} · ${escapeHtml(pInfo.label)} <span class="badge">${escapeHtml(s.pattern)}</span> <span class="badge assistant">${escapeHtml(pInfo.categoryLabel)}</span></span>
         <span class="sub">${escapeHtml(s.scenario)}</span>
       </h2>
+      ${pInfo.desc ? `<div class="sub" style="margin-bottom:10px;">特征说明：${escapeHtml(pInfo.desc)}</div>` : ""}
       <div class="meta-grid">
         <div class="kv"><div class="k">语言 / 总时长</div><div class="v">${s.language} / ${(s.duration_ms/1000).toFixed(2)}s</div></div>
         <div class="kv"><div class="k">User 音色</div><div class="v">${escapeHtml(s.user_voice_id)}</div></div>
