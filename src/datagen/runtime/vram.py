@@ -324,8 +324,8 @@ def write_runtime_config(
                 "endpoints": [f"http://127.0.0.1:{w.port}" for w in tts_plan.workers],
                 "api_key": "EMPTY",
                 "model": Path(tts_model).name,
-                "max_concurrency_per_endpoint": 1,
-                "timeout_s": 120,
+                "max_concurrency_per_endpoint": 6,
+                "timeout_s": 180,
                 "weight": 1.0,
                 "default_sample_rate": 24000,
             }

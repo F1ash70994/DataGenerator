@@ -129,6 +129,7 @@ class Qwen3TTSProvider(TTSProvider):
         self._client = httpx.AsyncClient(
             headers=headers,
             timeout=httpx.Timeout(cfg.timeout_s),
+            limits=httpx.Limits(max_connections=256, max_keepalive_connections=64),
         )
 
     def set_endpoints(self, endpoints: list[str]) -> None:

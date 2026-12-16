@@ -80,6 +80,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--aligner-python", default=None, help="Optional python binary for aligner (defaults to envs/aligner/bin/python)")
     p.add_argument("--reserve-gb", type=float, default=DEFAULT_RESERVE_GB, help="Extra GiB to keep free (15~20)")
     p.add_argument("--tts-worker-gb", type=float, default=TTS_WORKER_VRAM_GB)
+    p.add_argument("--tts-batch-size", type=int, default=6, help="Micro-batch size & concurrency per TTS worker (1=no batching)")
     p.add_argument("--max-tts-per-gpu", type=int, default=6)
     p.add_argument("--max-total-tts", type=int, default=12)
     p.add_argument("--poll-interval", type=float, default=15.0, help="VRAM monitor interval in seconds")
@@ -153,6 +154,7 @@ async def run_async(args: argparse.Namespace) -> None:
                 aligner_gpu=args.aligner_gpu,
                 aligner_port=args.aligner_port,
                 aligner_python=args.aligner_python,
+                tts_batch_size=args.tts_batch_size,
             )
             llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_tts)
 
@@ -188,8 +190,8 @@ async def run_async(args: argparse.Namespace) -> None:
                     api_format="custom",
                     endpoints=tts_urls,
                     model=Path(args.tts_model).name,
-                    max_concurrency_per_endpoint=1,
-                    timeout_s=120.0,
+                    max_concurrency_per_endpoint=max(1, args.tts_batch_size),
+                    timeout_s=180.0,
                 )
                 qwen_tts_provider = Qwen3TTSProvider(tts_cfg, cache_dir=args.tts_cache_dir)
                 tts_router = WeightedRouter([(qwen_tts_provider, 1.0)])
@@ -212,8 +214,8 @@ async def run_async(args: argparse.Namespace) -> None:
         )
         task = FullDuplexTask(task_cfg)
         resume = not args.no_resume
-        # Feed enough concurrent tasks so elastic scale-up immediately saturates new TTS workers
-        pipeline_concurrency = max(task_cfg.concurrency, args.max_total_tts * 2)
+        # Feed enough concurrent tasks so elastic scale-up + micro-batching stay saturated
+        pipeline_concurrency = max(task_cfg.concurrency, args.max_total_tts * max(2, args.tts_batch_size // 2))
 
         if args.stage == "run":
             stats = await task.run_end_to_end(

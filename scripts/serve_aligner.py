@@ -46,23 +46,51 @@ def _normalize_language(lang: str) -> str:
     return lang
 
 
-def _build_app(model_path: str, device: str) -> FastAPI:
+def _load_aligner_model(model_path: str, device: str) -> tuple[Any, str]:
     from qwen_asr import Qwen3ForcedAligner
 
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    candidates: list[str | None] = []
+    try:
+        import flash_attn  # noqa: F401
+
+        candidates.append("flash_attention_2")
+    except Exception:
+        pass
+    candidates.extend(["sdpa", None])
+
+    last_err: Exception | None = None
+    for attn_impl in candidates:
+        kwargs: dict[str, Any] = {
+            "dtype": torch.bfloat16,
+            "device_map": device,
+        }
+        if attn_impl is not None:
+            kwargs["attn_implementation"] = attn_impl
+        try:
+            model = Qwen3ForcedAligner.from_pretrained(model_path, **kwargs)
+            return model, (attn_impl or "default")
+        except Exception as exc:
+            last_err = exc
+            print(f"[serve_aligner] attn_implementation={attn_impl} unavailable ({exc}), trying fallback...")
+
+    raise RuntimeError(f"Failed to load Qwen3-ForcedAligner from {model_path}: {last_err}")
+
+
+def _build_app(model_path: str, device: str) -> FastAPI:
     print(f"[serve_aligner] Loading {model_path} on {device} ...")
-    model = Qwen3ForcedAligner.from_pretrained(
-        model_path,
-        dtype=torch.bfloat16,
-        device_map=device,
-    )
-    print(f"[serve_aligner] Model ready on {device}.")
+    model, attn_impl = _load_aligner_model(model_path, device)
+    print(f"[serve_aligner] Model ready on {device} (attn={attn_impl}).")
 
     infer_lock = threading.Lock()
     app = FastAPI(title="Qwen3-ForcedAligner Local Worker")
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "model_path": model_path}
+        return {"status": "ok", "model_path": model_path, "attn_implementation": attn_impl}
 
     @app.post("/align")
     def align(req: AlignRequest) -> dict[str, Any]:
@@ -84,11 +112,12 @@ def _build_app(model_path: str, device: str) -> FastAPI:
 
         with infer_lock:
             try:
-                results = model.align(
-                    audio=(wav_np, int(sr)),
-                    text=text,
-                    language=lang_name,
-                )
+                with torch.inference_mode():
+                    results = model.align(
+                        audio=(wav_np, int(sr)),
+                        text=text,
+                        language=lang_name,
+                    )
             except Exception as exc:
                 raise HTTPException(status_code=500, detail=f"Forced alignment failed: {exc}") from exc
 

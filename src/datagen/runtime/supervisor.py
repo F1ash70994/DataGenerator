@@ -75,6 +75,7 @@ class ElasticServiceSupervisor:
         aligner_gpu: int | None = None,
         aligner_port: int = 9100,
         aligner_python: str | None = None,
+        tts_batch_size: int = 6,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.llm_model = llm_model
@@ -93,6 +94,7 @@ class ElasticServiceSupervisor:
         self.aligner_model = aligner_model
         self.aligner_gpu = aligner_gpu if aligner_gpu is not None else (self.tts_gpus[0] if self.tts_gpus else self.llm_gpu)
         self.aligner_port = aligner_port
+        self.tts_batch_size = max(1, tts_batch_size)
         self.vllm_bin = self._resolve_bin(
             vllm_bin,
             [self.root_dir / "envs/vllm/bin/vllm"],
@@ -264,6 +266,8 @@ class ElasticServiceSupervisor:
             "127.0.0.1",
             "--port",
             str(port),
+            "--max-batch-size",
+            str(self.tts_batch_size),
         ]
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
