@@ -457,6 +457,11 @@ async def generate_dialogue_script(
                 for t in turns:
                     if t.speaker == "user" and not t.style_instruct:
                         t.style_instruct = plan.user_emotion_instruct
+            if plan.bystander_emotion_instruct:
+                for t in turns:
+                    for bg in t.background_speeches:
+                        if not bg.style_instruct:
+                            bg.style_instruct = plan.bystander_emotion_instruct
             return DialogueScript(
                 sample_id=plan.sample_id,
                 pattern=plan.pattern,
@@ -470,6 +475,9 @@ async def generate_dialogue_script(
                 llm_model=llm.name,
                 user_emotion=plan.user_emotion,
                 user_emotion_instruct=plan.user_emotion_instruct,
+                bystander_scenario=plan.bystander_scenario if plan.pattern in ("bystander_during_user", "bystander_during_assistant") else None,
+                bystander_emotion=plan.bystander_emotion if plan.pattern in ("bystander_during_user", "bystander_during_assistant") else None,
+                bystander_emotion_instruct=plan.bystander_emotion_instruct if plan.pattern in ("bystander_during_user", "bystander_during_assistant") else None,
             )
         except Exception as exc:
             last_err = exc

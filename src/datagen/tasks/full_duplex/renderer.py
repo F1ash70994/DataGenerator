@@ -185,8 +185,9 @@ class FullDuplexRenderer:
             for bg_idx, bg in enumerate(turn.background_speeches):
                 bg_voice = bystander_voices[(bg.speaker_idx - 1) % len(bystander_voices)]
                 bg_key = f"turn_{turn.turn_id}_bg_{bg_idx}"
+                bg_style = bg.style_instruct or script.bystander_emotion_instruct
                 synth_tasks[bg_key] = self._synth_clip(
-                    bg.text, bg_voice, script.language, rng
+                    bg.text, bg_voice, script.language, rng, bg_style
                 )
 
         keys = list(synth_tasks.keys())

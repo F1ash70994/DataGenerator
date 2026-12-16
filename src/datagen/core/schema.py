@@ -81,6 +81,7 @@ class BackgroundSpeechSpec(BaseModel):
     text: str
     trigger_ratio: float = Field(default=0.35, ge=0.05, le=0.85)
     speaker_idx: int = Field(default=1, ge=1, le=4)
+    style_instruct: Optional[str] = None
 
 
 class TurnSpec(BaseModel):
@@ -121,6 +122,9 @@ class DialogueScript(BaseModel):
     llm_model: Optional[str] = None
     user_emotion: Optional[str] = None
     user_emotion_instruct: Optional[str] = None
+    bystander_scenario: Optional[str] = None
+    bystander_emotion: Optional[str] = None
+    bystander_emotion_instruct: Optional[str] = None
 
 
 class RenderedEvent(BaseModel):

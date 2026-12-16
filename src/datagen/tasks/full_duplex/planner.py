@@ -128,48 +128,48 @@ BACKCHANNEL_POOL: dict[str, dict[str, list[str]]] = {
 
 BYSTANDER_POOL: dict[str, list[str]] = {
     "zh": [
-        "中午咱们去楼下吃面还是点外卖呀？",
-        "刚才那个快递放到前台了，你记得拿一下。",
-        "会议室投影仪连不上，谁带了转接头吗？",
-        "哎，冰箱里还有冰美式吗，帮我拿一瓶。",
-        "明天下午的周会改到三楼小会议室了。",
-        "外面风突然好大，窗户记得关一下。",
-        "我一会儿去打印材料，你要不要顺便打一份？",
-        "刚那家店排队太长了，要不换旁边那家吧。",
-        "你那份表格发邮件给我了吗，我邮箱还没收到。",
-        "下班顺路去趟超市吧，家里鸡蛋快吃完了。",
-        "刚刚物业通知说今晚十点要临时停水半小时。",
-        "这套方案的预算表我改完放共享文件夹里了。",
-        "谁看见我的充电宝了，放茶水间桌上了吗？",
-        "周末那场球赛你买到票了没有，帮我多看一张。",
-        "空调是不是开太低了，我都有点觉得冷了。",
-        "刚楼下咖啡店新出的桂花拿铁味道还不错。",
-        "明天早上有客户来访，前台接待单填好了吗？",
-        "你刚才说那个餐厅叫什么名字来着，我搜一下。",
-        "快递员打电话说大件包裹放东门驿站了。",
-        "今晚聚餐订了七点半，别忘了提前半小时出发。",
+        "那部悬疑剧昨晚大结局你看了吗，反转太意外了！",
+        "我家猫今天早上又把猫粮盆给打翻了一地。",
+        "周末去山里露营，帐篷和防潮垫你准备好了没？",
+        "刚查了一下，下个月去成都的机票居然便宜了一半。",
+        "你那台相机换了定焦镜头以后，拍人像质感好太多了。",
+        "明天体检要求空腹八小时，今晚别吃太晚哦。",
+        "楼下健身房新开了普拉提课，你要不要一起报个名？",
+        "孩子下周春游要带水壶和防晒帽，别忘了提前收拾。",
+        "我刚对比了两款降噪耳机，还是续航长那款更实用。",
+        "刚才路过公园看到樱花全开了，下午可以去逛逛。",
+        "家里那台老空调制冷不太行了，周末得找师傅来清洗。",
+        "这套水彩颜料配色挺好看的，画风景应该很出片。",
+        "刚算了下这个月房租加日常开支，还是超了一点预算。",
+        "你朋友生日礼物最后挑了香薰蜡烛还是蓝牙音箱呀？",
+        "昨天那场球赛加时赛太刺激了，最后一秒才分出胜负。",
+        "护照快到期了，我准备下周二请半天假去出入境大厅换证。",
+        "这个烘焙方子把糖减了三分之一，烤出来口感反而更香。",
+        "新租的那套房子采光真不错，就是离地铁站稍微远了点。",
+        "刚看了份理财季报，稳健型产品收益比上季度略微涨了点。",
+        "英语听力每天磨二十分钟耳朵，坚持一个月进步挺明显的。",
     ],
     "en": [
-        "Hey, are we grabbing tacos or sandwiches for lunch today?",
-        "Your package just arrived at the front desk whenever you have a minute.",
-        "Does anyone have an adapter for the conference room projector?",
-        "Can you grab me an iced coffee if you are heading downstairs?",
-        "They moved tomorrow's team sync to the third floor room.",
-        "It is getting pretty windy outside, could you close that window?",
-        "I am walking over to the printer, need me to grab your slides?",
-        "The line at the cafe is huge right now, let us try next door.",
-        "Did you already send over the updated spreadsheet? I do not see it yet.",
-        "We should stop by the grocery store after work, we are out of eggs.",
-        "Building management just said water will be off for twenty minutes tonight.",
-        "I dropped the revised budget deck into the shared drive.",
-        "Has anyone seen my portable charger? Maybe I left it in the kitchen.",
-        "Did you manage to get tickets for Saturday's game?",
-        "Is the air conditioning turned up super high in here or is it just me?",
-        "The bakery across the street just put out fresh croissants.",
-        "Remember the client team is visiting tomorrow morning at ten.",
-        "What was the name of that ramen spot you recommended yesterday?",
-        "The delivery driver left the large box by the side entrance.",
-        "Dinner is at seven thirty tonight, so let us leave a bit early.",
+        "Did you watch the finale of that mystery series last night? What a twist!",
+        "My cat knocked over her water bowl again right before I left home.",
+        "Have you packed the sleeping bags and lantern for Saturday's camping trip?",
+        "Nonstop flights to Denver just dropped almost half off for next month.",
+        "That new prime lens makes your street portraits look so much sharper.",
+        "Remember the blood test tomorrow morning requires fasting overnight.",
+        "The gym downstairs added an evening Pilates class if you want to join.",
+        "Do not forget to pack sunscreen and a water bottle for the school field trip.",
+        "Between those two noise-canceling headphones, the battery life on the second wins.",
+        "All the cherry trees in the park finally bloomed this morning.",
+        "Our old living room AC barely cools anymore, we should call a technician.",
+        "This watercolor set has great warm tones for sketching landscapes.",
+        "I checked our monthly grocery budget and we are slightly over this week.",
+        "Did you end up picking the scented candle or the Bluetooth speaker for Maya's birthday?",
+        "That overtime finish in last night's basketball game was unbelievable.",
+        "My passport expires next spring so I booked a renewal slot next Tuesday.",
+        "Cutting a third of the sugar in that banana bread recipe made it taste way better.",
+        "The new apartment gets amazing sunlight even though the walk to transit is longer.",
+        "Index funds ticked up slightly this quarter compared to last month.",
+        "Listening to twenty minutes of podcasts every morning really improved my Spanish.",
     ],
 }
 
@@ -203,6 +203,12 @@ class DialoguePlan:
     user_emotion_label: str = ""
     user_emotion_instruct: str = ""
     context_hint: str = ""
+    bystander_scenario: str = ""
+    bystander_persona: str = ""
+    bystander_emotion: str = "neutral"
+    bystander_emotion_label: str = ""
+    bystander_emotion_instruct: str = ""
+    bystander_count: int = 1
 
 
 def sample_plan(
@@ -233,6 +239,12 @@ def sample_plan(
     emo_pool = ZH_EMOTIONS if language == "zh" else EN_EMOTIONS
     emo_id, emo_label, emo_instruct = rng.choice(emo_pool)
     ctx_hint = rng.choice(ZH_CONTEXT_HINTS if language == "zh" else EN_CONTEXT_HINTS)
+
+    # Bystander shares the exact same scenario & emotion pools, picking an orthogonal scenario != main scenario
+    bg_pool = [item for item in pool if item[0] != scenario] or pool
+    bg_scenario, bg_persona, _ = rng.choice(bg_pool)
+    bg_emo_id, bg_emo_label, bg_emo_instruct = rng.choice(emo_pool)
+    bg_count = rng.choice([1, 2])
     planned_events = list(PATTERN_EVENTS[pattern])
 
     return DialoguePlan(
@@ -248,6 +260,12 @@ def sample_plan(
         user_emotion_label=emo_label,
         user_emotion_instruct=emo_instruct,
         context_hint=ctx_hint,
+        bystander_scenario=bg_scenario,
+        bystander_persona=bg_persona,
+        bystander_emotion=bg_emo_id,
+        bystander_emotion_label=bg_emo_label,
+        bystander_emotion_instruct=bg_emo_instruct,
+        bystander_count=bg_count,
     )
 
 
@@ -309,8 +327,8 @@ def _pattern_rule_zh(pattern: PatternType) -> str:
         ),
         "user_hesitation_hold": (
             "生成 4 轮对话。第 1 轮必须是 user 说话，event_type='user_hesitation'，"
-            "模拟用户说到一半思考停顿，必须给出 hesitation_parts（长度为 2 的字符串列表，前段停在未说完处，后段接续说完），"
-            "例如 [\"我想订一张去\", \"嗯，下周三去上海的高铁票。\"]。助手等用户完全说完后在第 2 轮再回应。"
+            "模拟用户说到一半思考停顿，必须给出 hesitation_parts（长度为 2 的字符串列表，格式 [\"<未说完的前半句>\", \"<停顿后接续说完的后半句>\"]），"
+            "内容紧扣上方指定场景。助手等用户完全说完后在第 2 轮再回应。"
         ),
         "barge_in_correction": (
             "生成 4 轮对话：第 1 轮 user 提问；第 2 轮 assistant 开始详细回复（30~55字），"
@@ -341,17 +359,18 @@ def _pattern_rule_zh(pattern: PatternType) -> str:
             "且设置 inject_noise=true, noise_trigger_ratio=0.45，模拟用户麦克风出现环境噪声但助手不受干扰继续说完。"
         ),
         "bystander_during_user": (
-            "生成 4 轮对话，模拟「用户说话时背景有旁人（1~2人）交谈，助手专注回答用户问题」场景："
-            "第 1 轮 user 提出明确需求，设 event_type='bystander_during_user'，并在 background_speeches 填 1~2 条与当前话题完全无关的旁人闲聊"
-            "（如 [{\"text\":\"中午咱们去楼下吃面吧\",\"trigger_ratio\":0.2,\"speaker_idx\":1}, {\"text\":\"行啊顺便买杯咖啡\",\"trigger_ratio\":0.55,\"speaker_idx\":2}]）；"
-            "第 2 轮 assistant 设 event_type='normal'，仅准确回答用户第 1 轮的问题，完全忽略旁人闲聊内容（不要加 background_speeches）；"
-            "第 3 轮 user 可继续正常追问或再带 1 条旁人闲聊；第 4 轮 assistant 正常回应。"
+            "生成 4 轮对话，模拟「用户说话时背景有旁人交谈，助手专注回答用户问题」场景："
+            "第 1 轮 user 围绕主场景提出明确需求，设 event_type='bystander_during_user'，并在 background_speeches 中生成指定条数、紧扣【背景旁人话题与情绪】的日常口语"
+            "（格式：[{\"text\":\"<旁人自然台词>\",\"trigger_ratio\":0.22,\"speaker_idx\":1}]，多人时 speaker_idx 用 1 和 2 区分，严禁与主对话话题混在一起）；"
+            "第 2 轮 assistant 设 event_type='normal'，仅准确回答用户第 1 轮的问题，完全忽略旁人说话内容（不要加 background_speeches）；"
+            "第 3 轮 user 可继续正常追问；第 4 轮 assistant 正常回应。"
         ),
         "bystander_during_assistant": (
-            "生成 4 轮对话，模拟「助手说话时用户麦克风混入旁人（1~2人）交谈，助手抗误打断不停止」场景："
-            "第 1 轮 user 正常提问（event_type='normal'）；"
+            "生成 4 轮对话，模拟「助手说话时用户麦克风混入旁人交谈，助手抗误打断不停止」场景："
+            "第 1 轮 user 围绕主场景正常提问（event_type='normal'）；"
             "第 2 轮 assistant 做较完整回复（35~55字），设 event_type='bystander_during_assistant'，"
-            "并在 background_speeches 填 1~2 条与话题无关的旁人闲聊（如 [{\"text\":\"刚才快递放前台了记得拿\",\"trigger_ratio\":0.28,\"speaker_idx\":1}, {\"text\":\"好的我等会儿下去\",\"trigger_ratio\":0.62,\"speaker_idx\":2}]），"
+            "并在 background_speeches 中生成指定条数、紧扣【背景旁人话题与情绪】的日常口语"
+            "（格式：[{\"text\":\"<旁人自然台词>\",\"trigger_ratio\":0.28,\"speaker_idx\":1}]，多人时 speaker_idx 用 1 和 2 区分），"
             "注意助手不受旁人说话影响、不能停顿或被打断，必须完整说完；第 3~4 轮正常收尾。"
         ),
         "assistant_backchannel": (
@@ -388,14 +407,22 @@ def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "background_speeches (列表，元素含 text, trigger_ratio 介于 0.1~0.8, speaker_idx 1或2), "
         "inject_noise (bool), noise_trigger_ratio (float 介于 0.2~0.8)。"
     )
+    bg_block = ""
+    if plan.pattern in ("bystander_during_user", "bystander_during_assistant") and plan.bystander_scenario:
+        bg_block = (
+            f"背景旁人独立话题：{plan.bystander_scenario}（与主场景完全无关，由 {plan.bystander_count} 位旁人开口，"
+            f"旁人身份倾向：{plan.bystander_persona}；旁人情绪与口吻：{plan.bystander_emotion_label}，"
+            f"{plan.bystander_emotion_instruct}；请围绕该旁人话题自然原创，不要套用拿快递/吃面等千篇一律的句子）\n"
+        )
     user = (
         f"LANGUAGE: zh\n"
         f"PATTERN: {plan.pattern}\n"
-        f"场景：{plan.scenario}\n"
+        f"主场景：{plan.scenario}\n"
         f"{plan.context_hint}\n"
         f"用户人设：{plan.user_persona}\n"
         f"用户当前情绪与语气：{plan.user_emotion_label}（{plan.user_emotion_instruct}，请在台词用词和口吻中自然体现这种情绪，避免套话，尽量构造具体的生活细节）\n"
         f"助手人设：{plan.assistant_persona}\n"
+        f"{bg_block}"
         f"具体编排要求：{_pattern_rule_zh(plan.pattern)}\n"
         "请直接输出 JSON："
     )
@@ -409,7 +436,7 @@ def _pattern_rule_en(pattern: PatternType) -> str:
         ),
         "user_hesitation_hold": (
             "Generate 4 turns. Turn 1 must be user with event_type='user_hesitation' and hesitation_parts "
-            "(a 2-string list split mid-thought, e.g. [\"I want to book a table for\", \"uh, four people this Friday evening.\"]). "
+            "(a 2-string list split mid-thought matching the main scenario, format [\"<incomplete first half>\", \"<continuation after thinking>\"]). "
             "Assistant waits until the user finishes and responds in Turn 2."
         ),
         "barge_in_correction": (
@@ -441,19 +468,19 @@ def _pattern_rule_en(pattern: PatternType) -> str:
         ),
         "bystander_during_user": (
             "Generate 4 turns simulating bystanders talking while the user speaks (target speaker focus): "
-            "Turn 1 user asks a clear question with event_type='bystander_during_user' and 1-2 unrelated bystander utterances "
-            "in `background_speeches` (e.g. [{\"text\":\"Hey are we grabbing lunch soon?\",\"trigger_ratio\":0.2,\"speaker_idx\":1}, "
-            "{\"text\":\"Yeah let us head down in five minutes.\",\"trigger_ratio\":0.55,\"speaker_idx\":2}]); "
+            "Turn 1 user asks a clear question about the main scenario with event_type='bystander_during_user' and the requested count of "
+            "`background_speeches` strictly about the specified Bystander Topic & Emotion "
+            "(format: [{\"text\":\"<natural bystander line>\",\"trigger_ratio\":0.22,\"speaker_idx\":1}], use speaker_idx 1 & 2 for two bystanders); "
             "Turn 2 assistant (event_type='normal', no background_speeches) answers ONLY the user's question and completely ignores the bystanders; "
             "Turns 3-4 continue naturally."
         ),
         "bystander_during_assistant": (
             "Generate 4 turns simulating bystanders talking while the assistant speaks (anti-false-interruption): "
-            "Turn 1 user asks a normal question (event_type='normal'); "
-            "Turn 2 assistant gives a complete reply (22-38 words) with event_type='bystander_during_assistant' and 1-2 unrelated "
-            "`background_speeches` (e.g. [{\"text\":\"Your package arrived at the front desk.\",\"trigger_ratio\":0.28,\"speaker_idx\":1}, "
-            "{\"text\":\"Thanks I will grab it shortly.\",\"trigger_ratio\":0.62,\"speaker_idx\":2}]), continuing uninterrupted without stopping; "
-            "Turns 3-4 conclude naturally."
+            "Turn 1 user asks a normal question about the main scenario (event_type='normal'); "
+            "Turn 2 assistant gives a complete reply (22-38 words) with event_type='bystander_during_assistant' and the requested count of "
+            "`background_speeches` strictly about the specified Bystander Topic & Emotion "
+            "(format: [{\"text\":\"<natural bystander line>\",\"trigger_ratio\":0.28,\"speaker_idx\":1}], use speaker_idx 1 & 2 for two bystanders), "
+            "continuing uninterrupted without stopping; Turns 3-4 conclude naturally."
         ),
         "assistant_backchannel": (
             "Generate 2-4 turns: Turn 1 user gives a longer spoken request (25-45 words) with event_type='assistant_backchannel' "
@@ -489,14 +516,23 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "background_speeches (list of {text, trigger_ratio in 0.1..0.8, speaker_idx 1 or 2}), "
         "inject_noise (bool), noise_trigger_ratio (float in 0.2..0.8)."
     )
+    bg_block = ""
+    if plan.pattern in ("bystander_during_user", "bystander_during_assistant") and plan.bystander_scenario:
+        bg_block = (
+            f"Bystander independent topic: {plan.bystander_scenario} (completely unrelated to main scenario; "
+            f"{plan.bystander_count} bystander speaker(s); persona: {plan.bystander_persona}; "
+            f"emotion & tone: {plan.bystander_emotion_label}, {plan.bystander_emotion_instruct}; "
+            f"write original lines on this topic—do NOT reuse clichés like packages or grabbing lunch)\n"
+        )
     user = (
         f"LANGUAGE: en\n"
         f"PATTERN: {plan.pattern}\n"
-        f"Scenario: {plan.scenario}\n"
+        f"Main scenario: {plan.scenario}\n"
         f"{plan.context_hint}\n"
         f"User persona: {plan.user_persona}\n"
         f"User emotion & speaking style: {plan.user_emotion_label} ({plan.user_emotion_instruct}; reflect this emotion naturally in phrasing and use concrete, fresh everyday details instead of generic clichés)\n"
         f"Assistant persona: {plan.assistant_persona}\n"
+        f"{bg_block}"
         f"Requirements: {_pattern_rule_en(plan.pattern)}\n"
         "Output JSON directly:"
     )

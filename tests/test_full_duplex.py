@@ -333,6 +333,7 @@ class TestFullDuplexPipeline(unittest.TestCase):
             EN_SCENARIOS,
             ZH_EMOTIONS,
             ZH_SCENARIOS,
+            build_script_messages,
             sample_plan,
         )
 
@@ -344,14 +345,30 @@ class TestFullDuplexPipeline(unittest.TestCase):
         cfg = FullDuplexConfig()
         seen_scenarios = set()
         seen_emotions = set()
+        seen_bg_scenarios = set()
+        seen_bg_emotions = set()
         for i in range(60):
             p = sample_plan(i, f"div_{i:03d}", cfg)
             seen_scenarios.add(p.scenario)
             seen_emotions.add(p.user_emotion)
+            seen_bg_scenarios.add(p.bystander_scenario)
+            seen_bg_emotions.add(p.bystander_emotion)
+            self.assertNotEqual(p.bystander_scenario, p.scenario)
             self.assertTrue(p.user_emotion_instruct)
+            self.assertTrue(p.bystander_emotion_instruct)
             self.assertTrue(p.context_hint)
         self.assertGreaterEqual(len(seen_scenarios), 15)
         self.assertGreaterEqual(len(seen_emotions), 8)
+        self.assertGreaterEqual(len(seen_bg_scenarios), 15)
+        self.assertGreaterEqual(len(seen_bg_emotions), 8)
+
+        # Ensure bystander prompts inject the shared scenario/emotion pools without hardcoded delivery clichés
+        p_bg = sample_plan(0, "bg_check", cfg, forced_pattern="bystander_during_assistant", forced_language="zh")
+        msgs = build_script_messages(p_bg)
+        user_msg = msgs[1]["content"]
+        self.assertIn(p_bg.bystander_scenario, user_msg)
+        self.assertIn(p_bg.bystander_emotion_label, user_msg)
+        self.assertNotIn("刚才快递放前台了", user_msg)
 
 
 if __name__ == "__main__":
