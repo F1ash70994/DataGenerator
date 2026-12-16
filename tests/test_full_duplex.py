@@ -229,6 +229,37 @@ class TestFullDuplexPipeline(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_balanced_per_pattern_generates_exact_30_samples(self) -> None:
+        """Verify per_pattern=3 produces exact 3 samples for each of the 10 patterns (2 zh + 1 en)."""
+        from collections import Counter
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                tmpdir = Path(td)
+                cfg = FullDuplexConfig(concurrency=6)
+                ctx = self._make_ctx(tmpdir)
+                task = FullDuplexTask(cfg)
+
+                stats = await task.run_end_to_end(num_samples=1, ctx=ctx, resume=True, per_pattern=3)
+                self.assertEqual(stats.succeeded, 30)
+
+                rows = [
+                    json.loads(line)
+                    for line in (ctx.output_dir / "dataset.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(len(rows), 30)
+                by_pattern = Counter(r["pattern"] for r in rows)
+                self.assertEqual(len(by_pattern), 10)
+                for p, cnt in by_pattern.items():
+                    self.assertEqual(cnt, 3, f"{p} expected 3, got {cnt}")
+                by_pat_lang = Counter((r["pattern"], r["language"]) for r in rows)
+                for p in PATTERN_EVENTS:
+                    self.assertEqual(by_pat_lang[(p, "zh")], 2)
+                    self.assertEqual(by_pat_lang[(p, "en")], 1)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

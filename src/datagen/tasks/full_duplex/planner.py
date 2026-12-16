@@ -62,16 +62,28 @@ class DialoguePlan:
     planned_events: list[EventType]
 
 
-def sample_plan(idx: int, sample_id: str, cfg: FullDuplexConfig) -> DialoguePlan:
+def sample_plan(
+    idx: int,
+    sample_id: str,
+    cfg: FullDuplexConfig,
+    forced_pattern: PatternType | None = None,
+    forced_language: Literal["zh", "en"] | None = None,
+) -> DialoguePlan:
     rng = random.Random(cfg.seed + idx * 10007)
 
-    langs = list(cfg.languages.keys())
-    lang_weights = [cfg.languages[k] for k in langs]
-    language: Literal["zh", "en"] = rng.choices(langs, weights=lang_weights, k=1)[0]
+    if forced_language is not None:
+        language = forced_language
+    else:
+        langs = list(cfg.languages.keys())
+        lang_weights = [cfg.languages[k] for k in langs]
+        language = rng.choices(langs, weights=lang_weights, k=1)[0]
 
-    patterns = list(cfg.pattern_weights.keys())
-    p_weights = [cfg.pattern_weights[k] for k in patterns]
-    pattern: PatternType = rng.choices(patterns, weights=p_weights, k=1)[0]  # type: ignore[assignment]
+    if forced_pattern is not None:
+        pattern = forced_pattern
+    else:
+        patterns = list(cfg.pattern_weights.keys())
+        p_weights = [cfg.pattern_weights[k] for k in patterns]
+        pattern = rng.choices(patterns, weights=p_weights, k=1)[0]  # type: ignore[assignment]
 
     pool = ZH_SCENARIOS if language == "zh" else EN_SCENARIOS
     scenario, user_persona, assistant_persona = rng.choice(pool)
@@ -87,6 +99,49 @@ def sample_plan(idx: int, sample_id: str, cfg: FullDuplexConfig) -> DialoguePlan
         assistant_persona=assistant_persona,
         planned_events=planned_events,
     )
+
+
+def build_balanced_plans(
+    per_pattern: int,
+    cfg: FullDuplexConfig,
+    id_prefix: str = "fd",
+) -> list[DialoguePlan]:
+    """Build exact `per_pattern` plans for every active full-duplex pattern with balanced languages."""
+    if per_pattern <= 0:
+        raise ValueError("per_pattern must be a positive integer.")
+
+    active_patterns = [
+        p for p, w in cfg.pattern_weights.items() if w > 0 and p in PATTERN_EVENTS
+    ] or list(PATTERN_EVENTS.keys())
+
+    zh_w = float(cfg.languages.get("zh", 0.0))
+    en_w = float(cfg.languages.get("en", 0.0))
+    total_w = zh_w + en_w
+    if zh_w > 0 and en_w > 0:
+        n_zh = max(1, min(per_pattern - 1, round(per_pattern * zh_w / total_w))) if per_pattern >= 2 else (1 if zh_w >= en_w else 0)
+        lang_cycle: list[Literal["zh", "en"]] = ["zh"] * n_zh + ["en"] * (per_pattern - n_zh)
+    elif en_w > 0 and zh_w <= 0:
+        lang_cycle = ["en"] * per_pattern
+    else:
+        lang_cycle = ["zh"] * per_pattern
+
+    plans: list[DialoguePlan] = []
+    idx = 0
+    for pattern in active_patterns:
+        for k in range(per_pattern):
+            lang = lang_cycle[k]
+            sample_id = f"{id_prefix}_{pattern}_{k + 1:02d}"
+            plans.append(
+                sample_plan(
+                    idx=idx,
+                    sample_id=sample_id,
+                    cfg=cfg,
+                    forced_pattern=pattern,  # type: ignore[arg-type]
+                    forced_language=lang,
+                )
+            )
+            idx += 1
+    return plans
 
 
 def build_script_messages(plan: DialoguePlan) -> list[dict[str, str]]:

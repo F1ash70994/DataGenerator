@@ -10,7 +10,7 @@ from datagen.core.config import FullDuplexConfig
 from datagen.core.runner import AsyncBatchRunner, RunStats
 from datagen.core.schema import DialogueScript, DuplexSample
 from datagen.core.task import BaseTask, TaskContext
-from datagen.tasks.full_duplex.planner import sample_plan
+from datagen.tasks.full_duplex.planner import DialoguePlan, build_balanced_plans, sample_plan
 from datagen.tasks.full_duplex.qc import evaluate_sample
 from datagen.tasks.full_duplex.renderer import FullDuplexRenderer, VoiceBank
 from datagen.tasks.full_duplex.script_gen import generate_dialogue_script
@@ -38,10 +38,11 @@ class FullDuplexTask(BaseTask):
         idx: int,
         sample_id: str,
         ctx: TaskContext,
+        plan: Optional[DialoguePlan] = None,
     ) -> dict[str, Any] | None:
         """End-to-end single-sample execution (Stage 1 -> Stage 2/3 -> Stage 4)."""
-        plan = sample_plan(idx=idx, sample_id=sample_id, cfg=self.cfg)
-        script = await generate_dialogue_script(plan=plan, llm_router=ctx.llm_router)
+        chosen_plan = plan or sample_plan(idx=idx, sample_id=sample_id, cfg=self.cfg)
+        script = await generate_dialogue_script(plan=chosen_plan, llm_router=ctx.llm_router)
 
         renderer = self._make_renderer(ctx)
         audio_dir = ctx.output_dir / "audio"
@@ -51,13 +52,24 @@ class FullDuplexTask(BaseTask):
             sample=sample,
             qc_cfg=self.cfg.qc,
             audio_llm=ctx.audio_llm,
-            rng=random.Random(plan.seed + 999),
+            rng=random.Random(chosen_plan.seed + 999),
             base_dir=ctx.output_dir,
         )
         sample.qc = qc
         if not qc.passed:
             return None
         return sample.model_dump(mode="json")
+
+    def _build_plan_items(
+        self,
+        num_samples: int,
+        id_prefix: str,
+        per_pattern: Optional[int],
+    ) -> list[tuple[str, tuple[int, Optional[DialoguePlan]]]]:
+        if per_pattern is not None and per_pattern > 0:
+            plans = build_balanced_plans(per_pattern=per_pattern, cfg=self.cfg, id_prefix=id_prefix)
+            return [(p.sample_id, (i, p)) for i, p in enumerate(plans)]
+        return [(f"{id_prefix}_{idx:06d}", (idx, None)) for idx in range(num_samples)]
 
     async def run_end_to_end(
         self,
@@ -67,12 +79,14 @@ class FullDuplexTask(BaseTask):
         id_prefix: str = "fd",
         stop_event: Optional[asyncio.Event] = None,
         concurrency: Optional[int] = None,
+        per_pattern: Optional[int] = None,
     ) -> RunStats:
         runner = AsyncBatchRunner(concurrency=concurrency or self.cfg.concurrency)
-        items = [(f"{id_prefix}_{idx:06d}", idx) for idx in range(num_samples)]
+        items = self._build_plan_items(num_samples=num_samples, id_prefix=id_prefix, per_pattern=per_pattern)
 
-        async def _worker(sample_id: str, idx: int) -> dict[str, Any] | None:
-            return await self.generate_one(idx=idx, sample_id=sample_id, ctx=ctx)
+        async def _worker(sample_id: str, payload: tuple[int, Optional[DialoguePlan]]) -> dict[str, Any] | None:
+            idx, plan = payload
+            return await self.generate_one(idx=idx, sample_id=sample_id, ctx=ctx, plan=plan)
 
         return await runner.run(
             items=items,
@@ -90,14 +104,16 @@ class FullDuplexTask(BaseTask):
         id_prefix: str = "fd",
         stop_event: Optional[asyncio.Event] = None,
         concurrency: Optional[int] = None,
+        per_pattern: Optional[int] = None,
     ) -> RunStats:
         """Stage 1 only: generate scripts.jsonl so scripts can be inspected before GPU TTS."""
         runner = AsyncBatchRunner(concurrency=concurrency or self.cfg.concurrency)
-        items = [(f"{id_prefix}_{idx:06d}", idx) for idx in range(num_samples)]
+        items = self._build_plan_items(num_samples=num_samples, id_prefix=id_prefix, per_pattern=per_pattern)
 
-        async def _worker(sample_id: str, idx: int) -> dict[str, Any]:
-            plan = sample_plan(idx=idx, sample_id=sample_id, cfg=self.cfg)
-            script = await generate_dialogue_script(plan=plan, llm_router=ctx.llm_router)
+        async def _worker(sample_id: str, payload: tuple[int, Optional[DialoguePlan]]) -> dict[str, Any]:
+            idx, plan = payload
+            chosen_plan = plan or sample_plan(idx=idx, sample_id=sample_id, cfg=self.cfg)
+            script = await generate_dialogue_script(plan=chosen_plan, llm_router=ctx.llm_router)
             return script.model_dump(mode="json")
 
         return await runner.run(

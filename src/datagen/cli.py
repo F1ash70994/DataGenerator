@@ -33,11 +33,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run full end-to-end pipeline (Stage 1 -> 2/3 -> 4)")
     _add_common_args(p_run)
     p_run.add_argument("-n", "--num-samples", type=int, default=10, help="Number of samples to generate")
+    p_run.add_argument("--per-pattern", type=int, default=None, help="Exact N samples per full-duplex pattern (overrides -n)")
     p_run.add_argument("--id-prefix", default="fd", help="Sample ID prefix")
 
     p_s1 = sub.add_parser("scripts", help="Stage 1 only: generate dialogue scripts.jsonl")
     _add_common_args(p_s1)
     p_s1.add_argument("-n", "--num-samples", type=int, default=10, help="Number of scripts to generate")
+    p_s1.add_argument("--per-pattern", type=int, default=None, help="Exact N scripts per full-duplex pattern (overrides -n)")
     p_s1.add_argument("--id-prefix", default="fd", help="Sample ID prefix")
 
     p_s23 = sub.add_parser("render", help="Stages 2 & 3: TTS synthesis, alignment & dual-channel WAV rendering")
@@ -137,6 +139,7 @@ async def _dispatch(args: argparse.Namespace) -> None:
                 ctx=ctx,
                 resume=resume,
                 id_prefix=args.id_prefix,
+                per_pattern=args.per_pattern,
             )
         elif args.command == "scripts":
             stats = await task.run_stage1_scripts(
@@ -144,6 +147,7 @@ async def _dispatch(args: argparse.Namespace) -> None:
                 ctx=ctx,
                 resume=resume,
                 id_prefix=args.id_prefix,
+                per_pattern=args.per_pattern,
             )
         elif args.command == "render":
             stats = await task.run_stage2_3_render(

@@ -48,6 +48,12 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Elastic GPU-aware Full-Duplex data production runner.")
     p.add_argument("-c", "--config", default="configs/full_duplex.yaml", help="Path to full_duplex.yaml")
     p.add_argument("-n", "--num-samples", type=int, default=100, help="Target total samples")
+    p.add_argument(
+        "--per-pattern",
+        type=int,
+        default=None,
+        help="Generate exact N samples for EACH of the 10 full-duplex patterns (overrides -n, e.g. --per-pattern 3 -> 30 samples)",
+    )
     p.add_argument("-o", "--output-dir", required=True, help="Output directory")
     p.add_argument("--id-prefix", default="fd", help="Sample ID prefix")
     p.add_argument("--stage", default="run", choices=["run", "scripts", "render", "qc"])
@@ -189,6 +195,7 @@ async def run_async(args: argparse.Namespace) -> None:
                 id_prefix=args.id_prefix,
                 stop_event=stop_event,
                 concurrency=pipeline_concurrency,
+                per_pattern=args.per_pattern,
             )
         elif args.stage == "scripts":
             stats = await task.run_stage1_scripts(
@@ -198,6 +205,7 @@ async def run_async(args: argparse.Namespace) -> None:
                 id_prefix=args.id_prefix,
                 stop_event=stop_event,
                 concurrency=pipeline_concurrency,
+                per_pattern=args.per_pattern,
             )
         elif args.stage == "render":
             stats = await task.run_stage2_3_render(
