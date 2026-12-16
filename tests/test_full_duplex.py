@@ -43,6 +43,7 @@ class TestFullDuplexPipeline(unittest.TestCase):
                 "turn_id": 1,
                 "speaker": "User",
                 "event_type": "user_hesitation_hold",
+                "text": "我想订一张去",  # LLM mistakenly put only part 1 into text
                 "hesitation_parts": ["我想订一张去", "嗯，去杭州的高铁票"],
                 "backchannels": None,
                 "inject_noise": None,
@@ -57,7 +58,7 @@ class TestFullDuplexPipeline(unittest.TestCase):
         ]
         turns = _normalize_turns(raw_turns, plan_hes)
         self.assertEqual(turns[0].event_type, "user_hesitation")
-        self.assertTrue(turns[0].text)
+        self.assertEqual(turns[0].text, "我想订一张去……嗯，去杭州的高铁票")
         self.assertEqual(turns[0].hesitation_parts, ["我想订一张去", "嗯，去杭州的高铁票"])
 
         # 2) Barge-in auto-promoted when assistant has spoken_prefix + unspoken_suffix, and plain dialogue rejected
@@ -176,6 +177,12 @@ class TestFullDuplexPipeline(unittest.TestCase):
                             self.assertEqual(len(pauses), 1)
                             p0, p1 = pauses[0].start_ms, pauses[0].end_ms
                             self.assertGreaterEqual(p1 - p0, cfg.acoustic.hesitation_pause_ms[0])
+                            hes_parts = [e for e in sample.events if e.event_type == "user_hesitation"]
+                            self.assertEqual(len(hes_parts), 2)
+                            self.assertLessEqual(hes_parts[0].end_ms, p0)
+                            self.assertGreaterEqual(hes_parts[1].start_ms, p1)
+                            self.assertTrue(hes_parts[0].actual_spoken_text)
+                            self.assertTrue(hes_parts[1].actual_spoken_text)
                             # Assistant must remain silent during user's hesitation pause
                             asst_events = [e for e in sample.events if e.track == "assistant"]
                             for ae in asst_events:

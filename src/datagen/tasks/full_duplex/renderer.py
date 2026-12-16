@@ -313,15 +313,24 @@ class FullDuplexRenderer:
             # Case C: User Intra-Turn Hesitation (Assistant holds silence across pause)
             if turn.event_type == "user_hesitation" and turn.hesitation_parts and len(turn.hesitation_parts) >= 2:
                 pause_ms = turn.hesitation_pause_ms or rng.randint(*ac.hesitation_pause_ms)
-                turn_start = cursor_ms
                 part_cursor = cursor_ms
-                used_prov: str | None = None
 
                 for p_idx, part_text in enumerate(turn.hesitation_parts):
                     p_buf, used_prov = clips[f"turn_{turn.turn_id}_part_{p_idx}"]
                     p0, p1 = timeline.add_clip("user", p_buf.samples, start_ms=part_cursor)
-                    if p_idx == 0:
-                        turn_start = p0
+                    events.append(
+                        RenderedEvent(
+                            turn_id=turn.turn_id,
+                            track="user",
+                            event_type="user_hesitation",
+                            start_ms=p0,
+                            end_ms=p1,
+                            full_text=part_text,
+                            actual_spoken_text=part_text,
+                            tts_provider=used_prov,
+                            voice_id=voice.voice_id,
+                        )
+                    )
                     part_cursor = p1
                     if p_idx < len(turn.hesitation_parts) - 1:
                         events.append(
@@ -338,19 +347,6 @@ class FullDuplexRenderer:
                         )
                         part_cursor += pause_ms
 
-                events.append(
-                    RenderedEvent(
-                        turn_id=turn.turn_id,
-                        track="user",
-                        event_type="user_hesitation",
-                        start_ms=turn_start,
-                        end_ms=part_cursor,
-                        full_text=turn.text,
-                        actual_spoken_text=turn.text,
-                        tts_provider=used_prov,
-                        voice_id=voice.voice_id,
-                    )
-                )
                 cursor_ms = part_cursor + rng.randint(*ac.normal_turn_gap_ms)
                 i += 1
                 continue

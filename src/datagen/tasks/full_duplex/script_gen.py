@@ -110,7 +110,8 @@ def _sanitize_raw_turn(item: dict[str, Any], idx: int, plan: DialoguePlan) -> di
     text = str(raw_text).strip() if raw_text is not None else ""
     if spoken_prefix and unspoken_suffix:
         text = f"{spoken_prefix}{unspoken_suffix}"
-    elif not text and hesitation_parts:
+    elif hesitation_parts:
+        # Always reconcile text with all hesitation_parts (LLMs often put only part 1 in `text`)
         sep = "……" if plan.language == "zh" else "... "
         text = sep.join(hesitation_parts)
     if not text:
