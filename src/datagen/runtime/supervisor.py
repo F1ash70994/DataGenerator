@@ -399,6 +399,10 @@ class ElasticServiceSupervisor:
             return
 
         low_vram_strikes: dict[int, int] = {}
+        last_vram_log_t = 0.0
+        last_logged_counts: dict[int, int] | None = None
+        last_logged_free: dict[int, float] = {}
+        vram_heartbeat_s = 300.0
         while not stop_event.is_set():
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=self.poll_interval_s)
@@ -430,11 +434,21 @@ class ElasticServiceSupervisor:
                     max_total_workers=self.max_total_tts,
                 )
 
-                vram_summary = " | ".join(
-                    f"GPU{gid}: free={statuses[gid].free_gb:.1f}GiB/{statuses[gid].total_gb:.0f}GiB (tts={counts.get(gid, 0)})"
-                    for gid in self.tts_gpus
+                now = time.monotonic()
+                vram_changed = (
+                    last_logged_counts != counts
+                    or any(abs(statuses[gid].free_gb - last_logged_free.get(gid, -999.0)) >= 5.0 for gid in self.tts_gpus)
                 )
-                logger.info("[VRAM Monitor] %s", vram_summary)
+                scaling_event = bool(delta.remove_gpu_counts or delta.add_gpus)
+                if scaling_event or vram_changed or (now - last_vram_log_t) >= vram_heartbeat_s:
+                    vram_summary = " | ".join(
+                        f"GPU{gid}: free={statuses[gid].free_gb:.1f}GiB/{statuses[gid].total_gb:.0f}GiB (tts={counts.get(gid, 0)})"
+                        for gid in self.tts_gpus
+                    )
+                    logger.info("[VRAM Monitor] %s", vram_summary)
+                    last_vram_log_t = now
+                    last_logged_counts = dict(counts)
+                    last_logged_free = {gid: statuses[gid].free_gb for gid in self.tts_gpus}
 
                 # 1. Scale DOWN if free VRAM encroached on reserve (require 2 consecutive checks unless critical)
                 if delta.remove_gpu_counts:

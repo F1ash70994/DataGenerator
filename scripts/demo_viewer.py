@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Lightweight, high-speed web inspector for Full-Duplex datasets AND reference Voice Banks.
+"""High-speed, hour-scale web inspector for Full-Duplex datasets AND reference Voice Banks.
 
-Performance optimizations for remote servers / SSH port forwarding:
-  - Automatic on-the-fly MP3 compression (ffmpeg libmp3lame with `-joint_stereo 0` for strict
-    L/R separation, or soundfile native MP3 fallback) shrinking transfer size by ~8x-10x,
-    with a one-click UI toggle back to lossless WAV.
-  - Thread-safe in-memory LRU audio cache + background pre-warming for Voice Bank clips.
-  - Full RFC 7233 HTTP Range (206) + ETag + Cache-Control support for instant seeking & browser caching.
-  - Cached JSONL / voice bank metadata (avoids repeated NFS directory/WAV scans) + GZip for JSON APIs.
+Designed for large datasets (thousands to 100k+ samples / tens to hundreds of hours) over SSH:
+  - Byte-offset JSONL index: keeps only lightweight summaries + byte offsets in RAM; single-sample
+    details are read in O(1) via seek (tolerates incomplete trailing lines during live generation).
+  - Server-side 5-category / 10-pattern / language / QC / keyword filtering + pagination (50/page)
+    + one-click "随机抽 20 条" sampling (with background MP3 pre-warming of all 20 clips).
+  - Real-time total duration & distribution stats (total hours, ZH/EN hours, per-pattern counts & hours).
+  - Automatic on-the-fly MP3 compression (ffmpeg libmp3lame `-joint_stereo 0` or soundfile MP3)
+    + RAM LRU audio cache + full RFC 7233 HTTP Range (206) + ETag + browser cache.
 
 Run on the server:
-  # 1) 试听参考音色库
-  ./envs/datagen/bin/python scripts/demo_viewer.py --voices configs/voices.local.jsonl --port 17860
+  # 1) 查看小时级全双工数据集（若有 configs/voices.local.jsonl 会自动附带音色库页签）
+  ./envs/datagen/bin/python scripts/demo_viewer.py --dir outputs/run01 --port 17860
 
-  # 2) 试听全双工数据集（若有 configs/voices.local.jsonl 会自动附带音色库页签）
-  ./envs/datagen/bin/python scripts/demo_viewer.py --dir outputs/trial10 --port 17860
+  # 2) 仅试听参考音色库
+  ./envs/datagen/bin/python scripts/demo_viewer.py --voices configs/voices.local.jsonl --port 17860
 
 Then forward the port from your local Mac:
   ssh -L 17860:127.0.0.1:17860 <user>@<SERVER_IP>
@@ -26,6 +27,8 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
+import random
 import re
 import shutil
 import subprocess
@@ -36,12 +39,27 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
+
+PATTERN_TO_CATEGORY: dict[str, str] = {
+    "low_latency_turn": "turn_taking",
+    "barge_in_correction": "barge_in",
+    "barge_in_pivot": "barge_in",
+    "barge_in_stop": "barge_in",
+    "user_hesitation_hold": "anti_false_interrupt",
+    "user_backchannel": "anti_false_interrupt",
+    "noise_interference": "anti_false_interrupt",
+    "bystander_during_assistant": "bystander_focus",
+    "bystander_during_user": "bystander_focus",
+    "assistant_backchannel": "active_listening",
+    "double_start": "active_listening",
+    "multi_turn_mixed": "mixed_long",
+}
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -57,7 +75,7 @@ HTML_PAGE = """<!DOCTYPE html>
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
-  header { padding: 12px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 16px; background: var(--panel-2); flex-wrap: wrap; }
+  header { padding: 10px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 14px; background: var(--panel-2); flex-wrap: wrap; }
   header h1 { margin: 0; font-size: 16px; font-weight: 600; }
   .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .tabs { display: flex; gap: 6px; background: var(--bg); padding: 4px; border-radius: 8px; border: 1px solid var(--border); }
@@ -68,21 +86,29 @@ HTML_PAGE = """<!DOCTYPE html>
   .sub { color: var(--muted); font-size: 12px; }
   .view-panel { display: none; flex: 1; min-height: 0; }
   .view-panel.active { display: flex; }
-  .layout { display: grid; grid-template-columns: 320px 1fr; flex: 1; min-height: 0; width: 100%; }
+  .layout { display: grid; grid-template-columns: 350px 1fr; flex: 1; min-height: 0; width: 100%; }
   .sidebar { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; background: var(--panel-2); }
-  .filters { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .stats-banner { padding: 10px 12px; border-bottom: 1px solid var(--border); background: rgba(30,41,59,0.55); display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+  .stats-main { font-weight: 700; color: #f8fafc; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .stats-sub { font-size: 11px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; }
+  .filters { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 7px; }
   .filter-row { display: flex; gap: 6px; align-items: center; }
-  .filter-summary { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); }
+  .filter-summary { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); gap: 6px; }
   .pattern-desc { font-size: 11px; line-height: 1.45; color: #cbd5e1; background: rgba(30,41,59,0.8); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; display: none; }
   .pattern-desc strong { color: #7dd3fc; }
+  .mode-banner { display: none; font-size: 11px; padding: 6px 8px; border-radius: 6px; background: rgba(167,139,250,0.16); border: 1px solid rgba(167,139,250,0.45); color: #ddd6fe; justify-content: space-between; align-items: center; gap: 6px; }
+  .mode-banner.show { display: flex; }
   .filters select, .filters input, .voice-toolbar select, .voice-toolbar input, .header-select { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; }
   .filters select, .filters input, .voice-toolbar select, .voice-toolbar input { width: 100%; }
   .sample-list { overflow-y: auto; flex: 1; padding: 6px; }
-  .sample-item { padding: 10px; border-radius: 8px; cursor: pointer; margin-bottom: 6px; border: 1px solid transparent; background: rgba(30,41,59,0.55); }
+  .sample-item { padding: 9px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 5px; border: 1px solid transparent; background: rgba(30,41,59,0.55); }
   .sample-item:hover { border-color: var(--border); }
-  .sample-item.active { border-color: var(--user); background: rgba(56,189,248,0.12); }
-  .sample-item .top { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; }
-  .sample-item .meta { margin-top: 4px; font-size: 11px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; }
+  .sample-item.active { border-color: var(--user); background: rgba(56,189,248,0.14); }
+  .sample-item .top { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; gap: 8px; }
+  .sample-item .meta { margin-top: 4px; font-size: 11px; color: var(--muted); display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .pager { padding: 8px 10px; border-top: 1px solid var(--border); background: var(--panel-2); display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 12px; }
+  .pager-info { color: var(--muted); font-size: 11px; display: flex; align-items: center; gap: 4px; }
+  .pager input { width: 52px; padding: 3px 6px; border-radius: 5px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 11px; text-align: center; }
   .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 11px; background: #334155; color: #e2e8f0; }
   .badge.ok { background: rgba(16,185,129,0.2); color: #34d399; }
   .badge.warn { background: rgba(244,63,94,0.2); color: #fb7185; }
@@ -101,8 +127,12 @@ HTML_PAGE = """<!DOCTYPE html>
   audio { width: 100%; height: 36px; }
   .channel-btns { display: flex; gap: 6px; margin-top: 8px; }
   .btn { padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; cursor: pointer; }
-  .btn:hover { border-color: #64748b; }
+  .btn:hover:not(:disabled) { border-color: #64748b; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn.active { border-color: var(--user); background: rgba(56,189,248,0.2); color: #7dd3fc; }
+  .btn.primary { border-color: rgba(167,139,250,0.6); background: rgba(167,139,250,0.2); color: #e9d5ff; font-weight: 600; }
+  .btn.primary:hover:not(:disabled) { background: rgba(167,139,250,0.3); }
+  .btn.sm { padding: 4px 8px; font-size: 11px; }
   .timeline-wrap { position: relative; background: var(--panel-2); border-radius: 8px; padding: 12px; border: 1px solid var(--border); }
   .lane { display: grid; grid-template-columns: 88px 1fr; align-items: center; gap: 10px; margin-bottom: 10px; }
   .lane:last-child { margin-bottom: 0; }
@@ -111,8 +141,8 @@ HTML_PAGE = """<!DOCTYPE html>
   .ev-block { position: absolute; top: 4px; height: 26px; border-radius: 4px; font-size: 11px; line-height: 26px; padding: 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; color: #0f172a; font-weight: 600; }
   .ev-block.user { background: var(--user); }
   .ev-block.assistant { background: var(--asst); }
-  .ev-block.noise { background: var(--noise); }
   .ev-block.bystander { background: #2dd4bf; }
+  .ev-block.noise { background: var(--noise); }
   .ev-block.interrupted { border-right: 3px solid var(--danger); opacity: 0.92; }
   .ev-block.hold { background: repeating-linear-gradient(45deg, rgba(148,163,184,0.25), rgba(148,163,184,0.25) 6px, transparent 6px, transparent 12px); color: var(--text); border: 1px dashed #64748b; }
   .playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #fb7185; pointer-events: none; z-index: 10; display: none; }
@@ -168,28 +198,60 @@ HTML_PAGE = """<!DOCTYPE html>
 <div class="view-panel active" id="viewDataset">
   <div class="layout">
     <aside class="sidebar">
+      <div class="stats-banner" id="datasetStatsBanner">
+        <div class="stats-main">
+          <span id="statsHeadline">总时长: --</span>
+          <span class="sub" id="statsQcText"></span>
+        </div>
+        <div class="stats-sub" id="statsLangLine">等待加载统计...</div>
+      </div>
+
       <div class="filters">
         <select id="categoryFilter" onchange="onCategoryChange()">
-          <option value="">全部大类 (5大类 · 10类)</option>
+          <option value="">全部大类</option>
         </select>
         <select id="patternFilter" onchange="onPatternChange()">
-          <option value="">全部类型 (10类)</option>
+          <option value="">全部类型</option>
         </select>
         <div class="filter-row">
-          <select id="langFilter" onchange="renderList(true)">
+          <select id="langFilter" onchange="onFilterChanged()">
             <option value="">全部语言 (ZH + EN)</option>
             <option value="zh">中文 (zh)</option>
             <option value="en">英文 (en)</option>
           </select>
-          <button class="btn" onclick="resetDatasetFilters()" title="重置全部筛选条件" style="white-space:nowrap">重置</button>
+          <select id="qcFilter" onchange="onFilterChanged()" style="max-width:110px">
+            <option value="">全部 QC</option>
+            <option value="pass">QC PASS</option>
+            <option value="fail">QC FAIL</option>
+          </select>
         </div>
-        <input id="searchBox" placeholder="搜索 sample_id / 文本..." oninput="renderList(false)" />
+        <input id="searchBox" placeholder="搜索 sample_id / 场景 / 文本..." oninput="onSearchInput()" />
+        <div class="filter-row">
+          <button class="btn primary" style="flex:1" onclick="drawRandom20()" title="在当前筛选条件下随机抽取 20 条样本盲听抽检">随机抽 20 条</button>
+          <button class="btn" id="exitRandomBtn" style="display:none" onclick="exitRandomMode()">返回分页</button>
+          <button class="btn" onclick="resetDatasetFilters()" title="重置全部筛选条件">重置</button>
+        </div>
+        <div class="mode-banner" id="randomBanner">
+          <span id="randomBannerText">随机抽检模式：20 条</span>
+          <button class="btn sm primary" onclick="drawRandom20()">换一批</button>
+        </div>
         <div class="pattern-desc" id="patternDescBox"></div>
         <div class="filter-summary">
           <span id="filteredCountText">显示 0 / 0 条</span>
+          <span title="键盘快捷键：↑/↓ 切换样本，Space 播放/暂停">↑↓ 切条 · Space 播停</span>
         </div>
       </div>
+
       <div class="sample-list" id="sampleList"></div>
+
+      <div class="pager" id="pagerBar">
+        <button class="btn sm" id="prevPageBtn" onclick="gotoPage(LIST_STATE.page - 1)">上一页</button>
+        <div class="pager-info">
+          第 <input id="pageJumpInput" type="number" min="1" value="1" onchange="gotoPage(parseInt(this.value, 10) || 1)" />
+          / <span id="totalPagesText">1</span> 页
+        </div>
+        <button class="btn sm" id="nextPageBtn" onclick="gotoPage(LIST_STATE.page + 1)">下一页</button>
+      </div>
     </aside>
 
     <main class="main" id="detailArea">
@@ -232,7 +294,7 @@ const PATTERN_CATEGORIES = [
       {
         key: "low_latency_turn",
         label: "正常低延迟轮转",
-        ratio: "11%",
+        ratio: "15%",
         desc: "用户与助手自然交替，极低轮转间隔（150~400ms），作为基线对话。",
       },
     ],
@@ -244,13 +306,13 @@ const PATTERN_CATEGORIES = [
       {
         key: "barge_in_correction",
         label: "纠错打断",
-        ratio: "11%",
+        ratio: "12%",
         desc: "助手说到一半，用户中途插话纠正/改口，助手经真实反应延迟（150~350ms）后平滑淡出截断，立刻按新信息回应。",
       },
       {
         key: "barge_in_pivot",
         label: "追问/切题打断",
-        ratio: "9%",
+        ratio: "10%",
         desc: "助手长段介绍中途，用户插话追问细节或直接切换话题，助手截断并顺着新问题回答。",
       },
       {
@@ -268,38 +330,38 @@ const PATTERN_CATEGORIES = [
       {
         key: "user_hesitation_hold",
         label: "用户句中犹豫 (Hold)",
-        ratio: "13%",
+        ratio: "15%",
         desc: "用户说到一半停顿思考 650~1450ms 再继续说完，助手在停顿期间保持静音不抢话。",
       },
       {
         key: "user_backchannel",
         label: "用户倾听附和",
-        ratio: "10%",
+        ratio: "12%",
         desc: "助手完整回复中途，用户轨道叠加“嗯 / 明白 / uh-huh”等短反馈，助手不被打断、继续说完。",
       },
       {
         key: "noise_interference",
-        label: "非人声噪声抗误打断",
-        ratio: "6%",
+        label: "噪声干扰抗误打断",
+        ratio: "8%",
         desc: "助手说话中途，用户麦克风轨道叠加 250~650ms 瞬态环境噪声，助手不受干扰继续说完。",
-      },
-      {
-        key: "bystander_during_assistant",
-        label: "背景人声抗误打断",
-        ratio: "7%",
-        desc: "助手说话中途，用户麦克风混入 1~2 名旁人无关交谈，助手不误停止、完整说完。",
       },
     ],
   },
   {
-    id: "target_speaker",
-    label: "专注用户语音 (Target Speaker)",
+    id: "bystander_focus",
+    label: "专注用户语音 (旁人干扰)",
     patterns: [
       {
-        key: "bystander_during_user",
-        label: "用户说话时背景人声干扰",
+        key: "bystander_during_assistant",
+        label: "助手说话时旁人干扰",
         ratio: "7%",
-        desc: "用户提问时，用户麦克风混入 1~2 名旁人无关交谈，助手精准聚焦目标用户并仅回答用户问题。",
+        desc: "助手回复中途，用户麦轨道出现无关旁人闲聊语音，助手抗误打断继续完整说完。",
+      },
+      {
+        key: "bystander_during_user",
+        label: "用户说话时旁人干扰",
+        ratio: "7%",
+        desc: "用户提问同时，用户麦轨道叠加旁人无关说话，助手仅回应目标用户意图并忽略旁人。",
       },
     ],
   },
@@ -328,7 +390,7 @@ const PATTERN_CATEGORIES = [
       {
         key: "multi_turn_mixed",
         label: "多轮混合全双工",
-        ratio: "13%",
+        ratio: "15%",
         desc: "单段 6 轮对话内同时串联多种现象（如先 user_hesitation → 再 user_backchannel → 再 barge_in_pivot）。",
       },
     ],
@@ -346,23 +408,112 @@ function getPatternInfo(key) {
   return PATTERN_META[key] || { key, label: key, ratio: "-", desc: "", categoryId: "other", categoryLabel: "其他" };
 }
 
-function rebuildPatternFilters() {
-  const counts = {};
-  for (const s of ALL_SAMPLES) {
-    counts[s.pattern] = (counts[s.pattern] || 0) + 1;
+function fmtDuration(ms) {
+  const sec = (ms || 0) / 1000.0;
+  if (sec >= 3600) return `${(sec / 3600).toFixed(2)}h`;
+  if (sec >= 60) return `${(sec / 60).toFixed(1)}m`;
+  return `${sec.toFixed(1)}s`;
+}
+
+let DATASET_STATS = null;
+let DATASET_META = {};
+let LIST_ITEMS = [];
+let LIST_STATE = {
+  mode: "page", // "page" | "random"
+  page: 1,
+  pageSize: 50,
+  totalPages: 1,
+  totalFiltered: 0,
+  filteredDurationMs: 0,
+  randomSize: 20,
+};
+let CURRENT_ID = null;
+let CURRENT_DETAIL = null;
+let ALL_VOICES = [];
+let VOICES_META = {};
+let AUDIO_MODE = "fast";
+let ENCODER_LABEL = "wav";
+let CURRENT_TAB = "dataset";
+let INITIALIZED_TAB = false;
+let SEARCH_TIMER = null;
+let AUDIO_CTX = null;
+let STEREO_NODE = null;
+let STEREO_GAINS = null;
+let STEREO_MODE = "both";
+
+function switchTab(tab) {
+  CURRENT_TAB = tab;
+  document.getElementById("tabDataset").classList.toggle("active", tab === "dataset");
+  document.getElementById("tabVoices").classList.toggle("active", tab === "voices");
+  document.getElementById("viewDataset").classList.toggle("active", tab === "dataset");
+  document.getElementById("viewVoices").classList.toggle("active", tab === "voices");
+  updateSummaryBar();
+}
+
+function onAudioFormatChange() {
+  AUDIO_MODE = document.getElementById("audioFormatSelect").value;
+  renderVoices();
+  if (CURRENT_DETAIL) {
+    renderSampleDetail(CURRENT_DETAIL);
   }
+}
+
+function pauseOtherAudios(activeEl) {
+  document.querySelectorAll("audio").forEach(a => {
+    if (a !== activeEl && !a.paused) {
+      a.pause();
+    }
+  });
+}
+
+function updateSummaryBar() {
+  const parts = [];
+  if (DATASET_META.data_dir && DATASET_STATS) {
+    parts.push(`数据集: ${DATASET_META.data_dir} (${DATASET_STATS.total_count} 条 · ${fmtDuration(DATASET_STATS.total_duration_ms)})`);
+  }
+  if (VOICES_META.voices_source) {
+    parts.push(`音色库: ${VOICES_META.voices_source} (${ALL_VOICES.length} 个音色)`);
+  }
+  parts.push(`音频引擎: ${ENCODER_LABEL}`);
+  document.getElementById("summaryBar").textContent = parts.join("  |  ");
+}
+
+function renderStatsBanner() {
+  const st = DATASET_STATS;
+  if (!st || !st.total_count) {
+    document.getElementById("statsHeadline").textContent = "总时长: 0s (0 条)";
+    document.getElementById("statsQcText").textContent = "";
+    document.getElementById("statsLangLine").textContent = "未加载数据集";
+    return;
+  }
+  const zh = st.by_language.zh || { count: 0, duration_ms: 0 };
+  const en = st.by_language.en || { count: 0, duration_ms: 0 };
+  document.getElementById("statsHeadline").textContent =
+    `总计 ${fmtDuration(st.total_duration_ms)} · ${st.total_count.toLocaleString()} 条`;
+  const qcParts = [];
+  if (st.qc_passed_count) qcParts.push(`PASS ${st.qc_passed_count}`);
+  if (st.qc_failed_count) qcParts.push(`FAIL ${st.qc_failed_count}`);
+  document.getElementById("statsQcText").textContent = qcParts.join(" / ");
+  document.getElementById("statsLangLine").textContent =
+    `ZH: ${zh.count.toLocaleString()} 条 (${fmtDuration(zh.duration_ms)})  ·  EN: ${en.count.toLocaleString()} 条 (${fmtDuration(en.duration_ms)})`;
+}
+
+function rebuildPatternFilters() {
+  const st = DATASET_STATS || { total_count: 0, total_duration_ms: 0, by_pattern: {}, by_category: {} };
+  const byPat = st.by_pattern || {};
+  const byCat = st.by_category || {};
 
   const cSel = document.getElementById("categoryFilter");
   const prevCat = cSel.value;
-  const catOptions = [`<option value="">全部大类 (5大类 · 10类 · 共 ${ALL_SAMPLES.length} 条)</option>`];
+  const catOptions = [
+    `<option value="">全部大类 (${st.total_count}条 · ${fmtDuration(st.total_duration_ms)})</option>`
+  ];
   for (const cat of PATTERN_CATEGORIES) {
-    const catCount = cat.patterns.reduce((acc, p) => acc + (counts[p.key] || 0), 0);
-    catOptions.push(`<option value="${cat.id}">${cat.label} (${catCount})</option>`);
+    const info = byCat[cat.id] || { count: 0, duration_ms: 0 };
+    catOptions.push(`<option value="${cat.id}">${cat.label} (${info.count}条 · ${fmtDuration(info.duration_ms)})</option>`);
   }
-  const extraKeys = Object.keys(counts).filter(k => !PATTERN_META[k]).sort();
-  if (extraKeys.length > 0) {
-    const extraCount = extraKeys.reduce((acc, k) => acc + counts[k], 0);
-    catOptions.push(`<option value="other">其他 (${extraCount})</option>`);
+  if (byCat.other && byCat.other.count > 0) {
+    catOptions.push(`<option value="other">其他 (${byCat.other.count}条 · ${fmtDuration(byCat.other.duration_ms)})</option>`);
   }
   cSel.innerHTML = catOptions.join("");
   cSel.value = [...cSel.options].some(o => o.value === prevCat) ? prevCat : "";
@@ -371,34 +522,32 @@ function rebuildPatternFilters() {
 }
 
 function populatePatternOptions() {
-  const counts = {};
-  for (const s of ALL_SAMPLES) {
-    counts[s.pattern] = (counts[s.pattern] || 0) + 1;
-  }
+  const st = DATASET_STATS || { total_count: 0, total_duration_ms: 0, by_pattern: {}, by_category: {} };
+  const byPat = st.by_pattern || {};
   const cf = document.getElementById("categoryFilter").value;
   const pSel = document.getElementById("patternFilter");
   const prevPat = pSel.value;
 
-  const groups = cf
-    ? PATTERN_CATEGORIES.filter(c => c.id === cf)
-    : PATTERN_CATEGORIES;
+  const groups = cf ? PATTERN_CATEGORIES.filter(c => c.id === cf) : PATTERN_CATEGORIES;
+  const visibleCount = cf
+    ? ((st.by_category && st.by_category[cf] && st.by_category[cf].count) || 0)
+    : st.total_count;
 
-  const visibleTotal = cf
-    ? groups.reduce((acc, c) => acc + c.patterns.reduce((a, p) => a + (counts[p.key] || 0), 0), 0)
-    : ALL_SAMPLES.length;
-
-  let html = `<option value="">${cf ? "该大类全部类型" : "全部类型 (10类)"} (${visibleTotal})</option>`;
+  let html = `<option value="">${cf ? "该大类全部类型" : "全部类型"} (${visibleCount}条)</option>`;
   for (const cat of groups) {
     const opts = cat.patterns.map(p => {
-      const cnt = counts[p.key] || 0;
-      return `<option value="${p.key}">${p.label} · ${p.key} [${p.ratio}] (${cnt})</option>`;
+      const info = byPat[p.key] || { count: 0, duration_ms: 0 };
+      return `<option value="${p.key}">${p.label} · ${p.key} [${p.ratio}] (${info.count}条 · ${fmtDuration(info.duration_ms)})</option>`;
     }).join("");
     html += `<optgroup label="${cat.label}">${opts}</optgroup>`;
   }
 
-  const extraKeys = Object.keys(counts).filter(k => !PATTERN_META[k]).sort();
+  const extraKeys = Object.keys(byPat).filter(k => !PATTERN_META[k]).sort();
   if (extraKeys.length > 0 && (!cf || cf === "other")) {
-    const opts = extraKeys.map(k => `<option value="${k}">${k} (${counts[k]})</option>`).join("");
+    const opts = extraKeys.map(k => {
+      const info = byPat[k];
+      return `<option value="${k}">${k} (${info.count}条 · ${fmtDuration(info.duration_ms)})</option>`;
+    }).join("");
     html += `<optgroup label="其他">${opts}</optgroup>`;
   }
 
@@ -428,81 +577,12 @@ function updatePatternDescBox() {
   }
 }
 
-function onCategoryChange() {
-  populatePatternOptions();
-  renderList(true);
-}
-
-function onPatternChange() {
-  updatePatternDescBox();
-  renderList(true);
-}
-
-function resetDatasetFilters() {
-  document.getElementById("categoryFilter").value = "";
-  document.getElementById("patternFilter").value = "";
-  document.getElementById("langFilter").value = "";
-  document.getElementById("searchBox").value = "";
-  populatePatternOptions();
-  renderList(true);
-}
-
-let ALL_SAMPLES = [];
-let ALL_VOICES = [];
-let DATASET_META = {};
-let VOICES_META = {};
-let AUDIO_MODE = "fast";
-let ENCODER_LABEL = "wav";
-let CURRENT = null;
-let CURRENT_TAB = "dataset";
-let INITIALIZED_TAB = false;
-let AUDIO_CTX = null;
-let STEREO_NODE = null;
-let STEREO_GAINS = null;
-let STEREO_MODE = "both";
-
-function switchTab(tab) {
-  CURRENT_TAB = tab;
-  document.getElementById("tabDataset").classList.toggle("active", tab === "dataset");
-  document.getElementById("tabVoices").classList.toggle("active", tab === "voices");
-  document.getElementById("viewDataset").classList.toggle("active", tab === "dataset");
-  document.getElementById("viewVoices").classList.toggle("active", tab === "voices");
-  updateSummaryBar();
-}
-
-function onAudioFormatChange() {
-  AUDIO_MODE = document.getElementById("audioFormatSelect").value;
-  renderVoices();
-  if (CURRENT) {
-    selectSample(CURRENT.sample_id);
-  }
-}
-
-function pauseOtherAudios(activeEl) {
-  document.querySelectorAll("audio").forEach(a => {
-    if (a !== activeEl && !a.paused) {
-      a.pause();
-    }
-  });
-}
-
-function updateSummaryBar() {
-  const parts = [];
-  if (DATASET_META.data_dir) {
-    parts.push(`数据集: ${DATASET_META.data_dir} (${ALL_SAMPLES.length} 条)`);
-  }
-  if (VOICES_META.voices_source) {
-    parts.push(`音色库: ${VOICES_META.voices_source} (${ALL_VOICES.length} 个音色)`);
-  }
-  parts.push(`音频引擎: ${ENCODER_LABEL}`);
-  document.getElementById("summaryBar").textContent = parts.join("  |  ");
-}
-
 async function reloadAll(forceRefresh = false) {
-  await Promise.all([loadSamples(forceRefresh), loadVoices(forceRefresh)]);
+  await Promise.all([loadDatasetOverview(forceRefresh), loadVoices(forceRefresh)]);
   if (!INITIALIZED_TAB) {
     INITIALIZED_TAB = true;
-    if (ALL_SAMPLES.length === 0 && ALL_VOICES.length > 0) {
+    const totalSamples = (DATASET_STATS && DATASET_STATS.total_count) || 0;
+    if (totalSamples === 0 && ALL_VOICES.length > 0) {
       switchTab("voices");
     } else {
       switchTab("dataset");
@@ -512,22 +592,361 @@ async function reloadAll(forceRefresh = false) {
   }
 }
 
-async function loadSamples(forceRefresh = false) {
-  const url = forceRefresh ? `/api/samples?refresh=1&t=${Date.now()}` : `/api/samples?t=${Date.now()}`;
-  const res = await fetch(url, { cache: "no-store" });
+async function loadDatasetOverview(forceRefresh = false) {
+  const res = await fetch(forceRefresh ? "/api/stats?refresh=1" : "/api/stats");
   const data = await res.json();
   DATASET_META = data;
+  DATASET_STATS = data.stats || { total_count: 0, total_duration_ms: 0, by_language: {}, by_pattern: {}, by_category: {} };
   if (data.encoder) ENCODER_LABEL = data.encoder;
-  ALL_SAMPLES = data.samples || [];
-  document.getElementById("datasetCount").textContent = ALL_SAMPLES.length;
-
+  document.getElementById("datasetCount").textContent = DATASET_STATS.total_count;
+  renderStatsBanner();
   rebuildPatternFilters();
-  renderList(false);
-  if (ALL_SAMPLES.length === 0) {
+
+  if (DATASET_STATS.total_count === 0) {
+    LIST_ITEMS = [];
+    renderSampleList();
     document.getElementById("detailArea").innerHTML =
-      `<div class="card">当前未加载全双工数据集（可用 <code>--dir outputs/trial10</code> 启动）。如只需试听参考音色，请切换到右上角「音色库试听」页签。</div>`;
-  } else if (!CURRENT) {
-    selectSample(ALL_SAMPLES[0].sample_id);
+      `<div class="card">当前未加载全双工数据集（可用 <code>--dir outputs/run01</code> 启动）。如只需试听参考音色，请切换到右上角「音色库试听」页签。</div>`;
+    return;
+  }
+  await fetchSampleList({ autoSelectFirst: !CURRENT_ID, refresh: forceRefresh });
+}
+
+async function fetchSampleList({ autoSelectFirst = false, refresh = false } = {}) {
+  const params = new URLSearchParams();
+  const cf = document.getElementById("categoryFilter").value;
+  const pf = document.getElementById("patternFilter").value;
+  const lf = document.getElementById("langFilter").value;
+  const qcf = document.getElementById("qcFilter").value;
+  const q = document.getElementById("searchBox").value.trim();
+
+  if (cf) params.set("category", cf);
+  if (pf) params.set("pattern", pf);
+  if (lf) params.set("lang", lf);
+  if (qcf) params.set("qc", qcf);
+  if (q) params.set("q", q);
+  if (refresh) params.set("refresh", "1");
+
+  params.set("mode", LIST_STATE.mode);
+  if (LIST_STATE.mode === "random") {
+    params.set("sample_size", String(LIST_STATE.randomSize));
+    params.set("_r", String(Date.now()));
+  } else {
+    params.set("page", String(LIST_STATE.page));
+    params.set("page_size", String(LIST_STATE.pageSize));
+  }
+
+  const res = await fetch(`/api/samples?${params.toString()}`);
+  const data = await res.json();
+  if (data.cache_token) DATASET_META.cache_token = data.cache_token;
+  LIST_ITEMS = data.items || [];
+  LIST_STATE.totalFiltered = data.total_filtered || 0;
+  LIST_STATE.filteredDurationMs = data.filtered_duration_ms || 0;
+  LIST_STATE.page = data.page || 1;
+  LIST_STATE.totalPages = data.total_pages || 1;
+
+  renderSampleList();
+  updatePagerUI();
+
+  if (LIST_ITEMS.length === 0) {
+    return;
+  }
+  const currentStillVisible = CURRENT_ID && LIST_ITEMS.some(item => item.sample_id === CURRENT_ID);
+  if (autoSelectFirst || !currentStillVisible) {
+    await selectSample(LIST_ITEMS[0].sample_id);
+  }
+}
+
+function updatePagerUI() {
+  const isRandom = LIST_STATE.mode === "random";
+  const banner = document.getElementById("randomBanner");
+  const exitBtn = document.getElementById("exitRandomBtn");
+  const pager = document.getElementById("pagerBar");
+
+  banner.classList.toggle("show", isRandom);
+  exitBtn.style.display = isRandom ? "inline-block" : "none";
+  pager.style.display = isRandom ? "none" : "flex";
+
+  if (isRandom) {
+    document.getElementById("randomBannerText").textContent =
+      `随机抽检：${LIST_ITEMS.length} / ${LIST_STATE.totalFiltered.toLocaleString()} 条（已后台预热音频）`;
+    document.getElementById("filteredCountText").textContent =
+      `当前随机 ${LIST_ITEMS.length} 条 · 匹配池 ${LIST_STATE.totalFiltered.toLocaleString()} 条 (${fmtDuration(LIST_STATE.filteredDurationMs)})`;
+  } else {
+    document.getElementById("filteredCountText").textContent =
+      `匹配 ${LIST_STATE.totalFiltered.toLocaleString()} 条 (${fmtDuration(LIST_STATE.filteredDurationMs)})`;
+    document.getElementById("pageJumpInput").value = LIST_STATE.page;
+    document.getElementById("pageJumpInput").max = LIST_STATE.totalPages;
+    document.getElementById("totalPagesText").textContent = LIST_STATE.totalPages;
+    document.getElementById("prevPageBtn").disabled = LIST_STATE.page <= 1;
+    document.getElementById("nextPageBtn").disabled = LIST_STATE.page >= LIST_STATE.totalPages;
+  }
+}
+
+function renderSampleList() {
+  const el = document.getElementById("sampleList");
+  if (LIST_ITEMS.length === 0) {
+    el.innerHTML = `<div class="sub" style="padding:16px 10px;text-align:center;">当前筛选条件下暂无匹配样本</div>`;
+    return;
+  }
+  el.innerHTML = LIST_ITEMS.map((s, idx) => {
+    const active = CURRENT_ID === s.sample_id ? "active" : "";
+    const pInfo = getPatternInfo(s.pattern);
+    const qcBadge = s.has_qc
+      ? (s.qc_passed ? `<span class="badge ok">QC PASS</span>` : `<span class="badge warn">QC FAIL</span>`)
+      : `<span class="badge">No QC</span>`;
+    const numPrefix = LIST_STATE.mode === "random" ? `<span style="color:var(--muted);font-weight:400">#${idx + 1}</span> ` : "";
+    return `
+      <div class="sample-item ${active}" data-sid="${escapeHtml(s.sample_id)}" onclick="selectSample('${escapeHtml(s.sample_id)}')">
+        <div class="top">
+          <span>${numPrefix}${escapeHtml(s.sample_id)}</span>
+          <span>${(s.duration_ms / 1000).toFixed(1)}s</span>
+        </div>
+        <div class="meta">
+          <span class="badge">${escapeHtml(s.language)}</span>
+          <span class="badge user" title="${escapeHtml(pInfo.key)}">${escapeHtml(pInfo.label)}</span>
+          ${qcBadge}
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function highlightActiveItem(sampleId) {
+  document.querySelectorAll("#sampleList .sample-item").forEach(node => {
+    const isMatch = node.dataset.sid === sampleId;
+    node.classList.toggle("active", isMatch);
+    if (isMatch) {
+      node.scrollIntoView({ block: "nearest" });
+    }
+  });
+}
+
+function onCategoryChange() {
+  populatePatternOptions();
+  LIST_STATE.page = 1;
+  fetchSampleList({ autoSelectFirst: true });
+}
+
+function onPatternChange() {
+  updatePatternDescBox();
+  LIST_STATE.page = 1;
+  fetchSampleList({ autoSelectFirst: true });
+}
+
+function onFilterChanged() {
+  LIST_STATE.page = 1;
+  fetchSampleList({ autoSelectFirst: true });
+}
+
+function onSearchInput() {
+  clearTimeout(SEARCH_TIMER);
+  SEARCH_TIMER = setTimeout(() => {
+    LIST_STATE.page = 1;
+    fetchSampleList({ autoSelectFirst: false });
+  }, 240);
+}
+
+function drawRandom20() {
+  LIST_STATE.mode = "random";
+  LIST_STATE.randomSize = 20;
+  fetchSampleList({ autoSelectFirst: true });
+}
+
+function exitRandomMode() {
+  LIST_STATE.mode = "page";
+  LIST_STATE.page = 1;
+  fetchSampleList({ autoSelectFirst: true });
+}
+
+function gotoPage(p) {
+  const target = Math.max(1, Math.min(LIST_STATE.totalPages, p));
+  if (target === LIST_STATE.page && LIST_STATE.mode === "page") return;
+  LIST_STATE.mode = "page";
+  LIST_STATE.page = target;
+  fetchSampleList({ autoSelectFirst: true });
+}
+
+function resetDatasetFilters() {
+  document.getElementById("categoryFilter").value = "";
+  document.getElementById("patternFilter").value = "";
+  document.getElementById("langFilter").value = "";
+  document.getElementById("qcFilter").value = "";
+  document.getElementById("searchBox").value = "";
+  LIST_STATE.mode = "page";
+  LIST_STATE.page = 1;
+  populatePatternOptions();
+  fetchSampleList({ autoSelectFirst: true });
+}
+
+function stepSample(delta) {
+  if (!LIST_ITEMS.length) return;
+  const idx = LIST_ITEMS.findIndex(s => s.sample_id === CURRENT_ID);
+  const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(LIST_ITEMS.length - 1, idx + delta));
+  if (nextIdx !== idx || idx < 0) {
+    selectSample(LIST_ITEMS[nextIdx].sample_id);
+  }
+}
+
+document.addEventListener("keydown", (e) => {
+  if (CURRENT_TAB !== "dataset") return;
+  const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+  if (tag === "input" || tag === "textarea" || tag === "select") return;
+  if (e.key === "ArrowDown" || e.key === "j") {
+    e.preventDefault();
+    stepSample(1);
+  } else if (e.key === "ArrowUp" || e.key === "k") {
+    e.preventDefault();
+    stepSample(-1);
+  } else if (e.key === " ") {
+    const mono = document.getElementById("monoPlayer");
+    const stereo = document.getElementById("stereoPlayer");
+    const target = (stereo && !stereo.paused) ? stereo : (mono || stereo);
+    if (target) {
+      e.preventDefault();
+      if (target.paused) target.play().catch(() => {});
+      else target.pause();
+    }
+  }
+});
+
+async function selectSample(sampleId) {
+  CURRENT_ID = sampleId;
+  highlightActiveItem(sampleId);
+  const res = await fetch(`/api/sample/${encodeURIComponent(sampleId)}`);
+  if (!res.ok) {
+    document.getElementById("detailArea").innerHTML = `<div class="card">加载样本 ${escapeHtml(sampleId)} 失败。</div>`;
+    return;
+  }
+  const data = await res.json();
+  if (CURRENT_ID !== sampleId) return; // User clicked another item while loading
+  CURRENT_DETAIL = data;
+  renderSampleDetail(data);
+}
+
+function renderSampleDetail(payload) {
+  const s = payload.sample;
+  const dur = Math.max(1, s.duration_ms || 1);
+  const events = s.events || [];
+  const lanes = [
+    { key: "user", label: "Ch0 · User" },
+    { key: "assistant", label: "Ch1 · Asst" },
+    { key: "bystander", label: "Bystander" },
+    { key: "noise", label: "Noise" },
+  ].filter(l => (l.key !== "noise" && l.key !== "bystander") || events.some(e => e.track === l.key));
+
+  const lanesHtml = lanes.map(lane => {
+    const blocks = events.filter(e => e.track === lane.key).map(ev => {
+      const left = (ev.start_ms / dur * 100).toFixed(3);
+      const width = Math.max(0.6, ((ev.end_ms - ev.start_ms) / dur * 100)).toFixed(3);
+      const isHold = ev.event_type === "hesitation_pause_hold";
+      const cls = `ev-block ${lane.key} ${ev.interrupted ? "interrupted" : ""} ${isHold ? "hold" : ""}`;
+      const label = isHold ? `HOLD ${ev.end_ms - ev.start_ms}ms` : (ev.actual_spoken_text || ev.event_type);
+      const title = `[${ev.start_ms}..${ev.end_ms}ms] (${ev.event_type}) ${ev.actual_spoken_text || ""}`;
+      return `<div class="${cls}" style="left:${left}%;width:${width}%" title="${escapeHtml(title)}" onclick="jumpToMs(${ev.start_ms})">${escapeHtml(label)}</div>`;
+    }).join("");
+    return `<div class="lane"><div class="lane-label">${lane.label}</div><div class="lane-track">${blocks}</div></div>`;
+  }).join("");
+
+  const rowsHtml = events.map(ev => {
+    let textCell = escapeHtml(ev.actual_spoken_text || ev.event_type);
+    if (ev.interrupted && ev.full_text && ev.actual_spoken_text && ev.full_text.startsWith(ev.actual_spoken_text)) {
+      const tail = ev.full_text.slice(ev.actual_spoken_text.length);
+      textCell = `${escapeHtml(ev.actual_spoken_text)}<span class="cut-tail">${escapeHtml(tail)}</span>`;
+    }
+    const extra = ev.interrupted
+      ? `anchor=${ev.interrupt_anchor_ms}ms, delay=${ev.reaction_delay_ms}ms, fade=${ev.fade_out_ms}ms`
+      : (ev.voice_id || "");
+    return `
+      <tr>
+        <td>${ev.turn_id ?? "-"}</td>
+        <td><span class="badge">${ev.track}</span></td>
+        <td>${escapeHtml(ev.event_type)}</td>
+        <td><a href="javascript:void(0)" style="color:#7dd3fc" onclick="jumpToMs(${ev.start_ms})">${ev.start_ms} - ${ev.end_ms} ms</a></td>
+        <td>${textCell}</td>
+        <td style="color:var(--muted)">${escapeHtml(extra)}</td>
+      </tr>`;
+  }).join("");
+
+  const pInfo = getPatternInfo(s.pattern);
+  const boot = payload.cache_token || DATASET_META.cache_token || "0";
+  const monoVer = `${boot}_${payload.mono_mtime_ns || 0}`;
+  const stereoVer = `${boot}_${payload.stereo_mtime_ns || 0}`;
+  const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}&fmt=${AUDIO_MODE}&v=${encodeURIComponent(monoVer)}` : "";
+  const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}&fmt=${AUDIO_MODE}&v=${encodeURIComponent(stereoVer)}` : "";
+
+  const curIdx = LIST_ITEMS.findIndex(x => x.sample_id === s.sample_id);
+  const posLabel = curIdx >= 0 ? `${curIdx + 1} / ${LIST_ITEMS.length}` : "";
+
+  document.getElementById("detailArea").innerHTML = `
+    <div class="card">
+      <h2>
+        <span>${escapeHtml(s.sample_id)} · ${escapeHtml(pInfo.label)} <span class="badge">${escapeHtml(s.pattern)}</span> <span class="badge assistant">${escapeHtml(pInfo.categoryLabel)}</span></span>
+        <span style="display:flex;align-items:center;gap:6px;">
+          <span class="sub">${posLabel}</span>
+          <button class="btn sm" onclick="stepSample(-1)" ${curIdx <= 0 ? "disabled" : ""}>上一条 ↑</button>
+          <button class="btn sm" onclick="stepSample(1)" ${curIdx < 0 || curIdx >= LIST_ITEMS.length - 1 ? "disabled" : ""}>下一条 ↓</button>
+        </span>
+      </h2>
+      ${s.scenario ? `<div class="sub" style="margin-bottom:6px;">场景：${escapeHtml(s.scenario)}</div>` : ""}
+      ${pInfo.desc ? `<div class="sub" style="margin-bottom:10px;">特征说明：${escapeHtml(pInfo.desc)}</div>` : ""}
+      <div class="meta-grid">
+        <div class="kv"><div class="k">语言 / 总时长</div><div class="v">${escapeHtml(s.language)} / ${(s.duration_ms/1000).toFixed(2)}s</div></div>
+        <div class="kv"><div class="k">User 音色</div><div class="v">${escapeHtml(s.user_voice_id)}</div></div>
+        <div class="kv"><div class="k">Assistant 音色</div><div class="v">${escapeHtml(s.assistant_voice_id)}</div></div>
+        <div class="kv"><div class="k">底噪 / AEC 回声残余</div><div class="v">${s.ambient_noise_dbfs ?? "-"} dBFS / ${s.has_aec_echo ? "有" : "无"}</div></div>
+        <div class="kv"><div class="k">QC 状态</div><div class="v">${s.qc ? (s.qc.passed ? "PASS" : "FAIL: " + (s.qc.reasons||[]).join(",")) : "未跑 QC"}</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>音频试听（按需加载 · 点击时间轴任意块可跳转播放）</h2>
+      <div class="players">
+        <div class="player-box">
+          <label>混音单声道 (_mono.wav) — 推荐整体听感</label>
+          ${monoUrl ? `<audio id="monoPlayer" controls preload="metadata" src="${monoUrl}" onplay="pauseOtherAudios(this)"></audio>` : `<div class="sub">未生成 mono_audio</div>`}
+        </div>
+        <div class="player-box">
+          <label>双声道 (_stereo.wav: 左=User, 右=Assistant · 点击播放再加载)</label>
+          ${stereoUrl ? `
+            <audio id="stereoPlayer" controls preload="none" src="${stereoUrl}" onplay="pauseOtherAudios(this)"></audio>
+            <div class="channel-btns">
+              <button class="btn ch-btn active" data-mode="both" onclick="setStereoChannel('both')">双轨立体声</button>
+              <button class="btn ch-btn" data-mode="user" onclick="setStereoChannel('user')">只听 User (Ch0)</button>
+              <button class="btn ch-btn" data-mode="assistant" onclick="setStereoChannel('assistant')">只听 Assistant (Ch1)</button>
+            </div>
+          ` : `<div class="sub">未生成 stereo_audio</div>`}
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>双轨毫秒级时间轴 <span class="sub">红边=被打断截断 · 虚线=用户犹豫停顿(助手保持静音)</span></h2>
+      <div class="timeline-wrap" id="laneTracksArea">
+        <div class="playhead" id="timelinePlayhead"></div>
+        ${lanesHtml}
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>逐事件标注明细 <span class="sub">删除线部分 = 被打断后未说出的 unspoken_suffix</span></h2>
+      <table>
+        <thead><tr><th>Turn</th><th>Track</th><th>Event</th><th>时间区间</th><th>实际语音内容 (actual_spoken_text)</th><th>细节</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>原始 JSONL 记录 <button class="btn" onclick="const p=document.getElementById('rawJson'); p.style.display=p.style.display==='none'?'block':'none'">展开/收起</button></h2>
+      <pre id="rawJson" style="display:none">${escapeHtml(JSON.stringify(s, null, 2))}</pre>
+    </div>
+  `;
+
+  const monoEl = document.getElementById("monoPlayer");
+  const stereoEl = document.getElementById("stereoPlayer");
+  bindPlayhead(monoEl, dur);
+  bindPlayhead(stereoEl, dur);
+  if (stereoEl) {
+    stereoEl.addEventListener("play", () => setupStereoRouting(stereoEl), { once: true });
   }
 }
 
@@ -591,57 +1010,6 @@ function renderVoices() {
         ${v.ref_text ? `<div class="voice-field"><div class="k">参考文本 (ref_text)</div><div>${escapeHtml(v.ref_text)}</div></div>` : ""}
         ${v.instruct ? `<div class="voice-field"><div class="k">音色描述 (instruct)</div><div>${escapeHtml(v.instruct)}</div></div>` : ""}
         ${v.ref_audio_path ? `<div class="voice-path">${escapeHtml(v.ref_audio_path)}</div>` : ""}
-      </div>`;
-  }).join("");
-}
-
-function renderList(autoSelect = false) {
-  const cf = document.getElementById("categoryFilter").value;
-  const pf = document.getElementById("patternFilter").value;
-  const lf = document.getElementById("langFilter").value;
-  const q = document.getElementById("searchBox").value.trim().toLowerCase();
-
-  const items = ALL_SAMPLES.filter(s => {
-    if (cf && getPatternInfo(s.pattern).categoryId !== cf) return false;
-    if (pf && s.pattern !== pf) return false;
-    if (lf && s.language !== lf) return false;
-    if (q) {
-      const hay = JSON.stringify(s).toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-
-  document.getElementById("filteredCountText").textContent = `显示 ${items.length} / ${ALL_SAMPLES.length} 条`;
-
-  const el = document.getElementById("sampleList");
-  if (items.length === 0) {
-    el.innerHTML = `<div class="sub" style="padding:14px 10px;text-align:center;">当前筛选条件下暂无匹配样本</div>`;
-    return;
-  }
-
-  if (autoSelect && (!CURRENT || !items.some(s => s.sample_id === CURRENT.sample_id))) {
-    selectSample(items[0].sample_id);
-    return;
-  }
-
-  el.innerHTML = items.map(s => {
-    const active = CURRENT && CURRENT.sample_id === s.sample_id ? "active" : "";
-    const pInfo = getPatternInfo(s.pattern);
-    const qcBadge = s.qc
-      ? (s.qc.passed ? `<span class="badge ok">QC PASS</span>` : `<span class="badge warn">QC FAIL</span>`)
-      : `<span class="badge">No QC</span>`;
-    return `
-      <div class="sample-item ${active}" onclick="selectSample('${s.sample_id}')">
-        <div class="top">
-          <span>${s.sample_id}</span>
-          <span>${(s.duration_ms / 1000).toFixed(1)}s</span>
-        </div>
-        <div class="meta">
-          <span class="badge">${s.language}</span>
-          <span class="badge user" title="${escapeHtml(pInfo.key)}">${escapeHtml(pInfo.label)}</span>
-          ${qcBadge}
-        </div>
       </div>`;
   }).join("");
 }
@@ -716,128 +1084,6 @@ function escapeHtml(str) {
   return String(str || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 }
 
-function selectSample(sampleId) {
-  CURRENT = ALL_SAMPLES.find(s => s.sample_id === sampleId);
-  if (!CURRENT) return;
-  renderList();
-
-  const s = CURRENT;
-  const dur = Math.max(1, s.duration_ms || 1);
-  const events = s.events || [];
-  const lanes = [
-    { key: "user", label: "Ch0 · User" },
-    { key: "assistant", label: "Ch1 · Asst" },
-    { key: "bystander", label: "Bystander" },
-    { key: "noise", label: "Noise" },
-  ].filter(l => (l.key !== "noise" && l.key !== "bystander") || events.some(e => e.track === l.key));
-
-  const lanesHtml = lanes.map(lane => {
-    const blocks = events.filter(e => e.track === lane.key).map(ev => {
-      const left = (ev.start_ms / dur * 100).toFixed(3);
-      const width = Math.max(0.6, ((ev.end_ms - ev.start_ms) / dur * 100)).toFixed(3);
-      const isHold = ev.event_type === "hesitation_pause_hold";
-      const cls = `ev-block ${lane.key} ${ev.interrupted ? "interrupted" : ""} ${isHold ? "hold" : ""}`;
-      const label = isHold ? `HOLD ${ev.end_ms - ev.start_ms}ms` : (ev.actual_spoken_text || ev.event_type);
-      const title = `[${ev.start_ms}..${ev.end_ms}ms] (${ev.event_type}) ${ev.actual_spoken_text || ""}`;
-      return `<div class="${cls}" style="left:${left}%;width:${width}%" title="${escapeHtml(title)}" onclick="jumpToMs(${ev.start_ms})">${escapeHtml(label)}</div>`;
-    }).join("");
-    return `<div class="lane"><div class="lane-label">${lane.label}</div><div class="lane-track">${blocks}</div></div>`;
-  }).join("");
-
-  const rowsHtml = events.map(ev => {
-    let textCell = escapeHtml(ev.actual_spoken_text || ev.event_type);
-    if (ev.interrupted && ev.full_text && ev.actual_spoken_text && ev.full_text.startsWith(ev.actual_spoken_text)) {
-      const tail = ev.full_text.slice(ev.actual_spoken_text.length);
-      textCell = `${escapeHtml(ev.actual_spoken_text)}<span class="cut-tail">${escapeHtml(tail)}</span>`;
-    }
-    const extra = ev.interrupted
-      ? `anchor=${ev.interrupt_anchor_ms}ms, delay=${ev.reaction_delay_ms}ms, fade=${ev.fade_out_ms}ms`
-      : (ev.voice_id || "");
-    return `
-      <tr>
-        <td>${ev.turn_id ?? "-"}</td>
-        <td><span class="badge">${ev.track}</span></td>
-        <td>${escapeHtml(ev.event_type)}</td>
-        <td><a href="javascript:void(0)" style="color:#7dd3fc" onclick="jumpToMs(${ev.start_ms})">${ev.start_ms} - ${ev.end_ms} ms</a></td>
-        <td>${textCell}</td>
-        <td style="color:var(--muted)">${escapeHtml(extra)}</td>
-      </tr>`;
-  }).join("");
-
-  const pInfo = getPatternInfo(s.pattern);
-  const vTok = encodeURIComponent(DATASET_META.cache_token || "");
-  const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}&fmt=${AUDIO_MODE}&v=${vTok}` : "";
-  const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}&fmt=${AUDIO_MODE}&v=${vTok}` : "";
-
-  document.getElementById("detailArea").innerHTML = `
-    <div class="card">
-      <h2>
-        <span>${s.sample_id} · ${escapeHtml(pInfo.label)} <span class="badge">${escapeHtml(s.pattern)}</span> <span class="badge assistant">${escapeHtml(pInfo.categoryLabel)}</span></span>
-        <span class="sub">${escapeHtml(s.scenario)}</span>
-      </h2>
-      ${pInfo.desc ? `<div class="sub" style="margin-bottom:10px;">特征说明：${escapeHtml(pInfo.desc)}</div>` : ""}
-      <div class="meta-grid">
-        <div class="kv"><div class="k">语言 / 总时长</div><div class="v">${s.language} / ${(s.duration_ms/1000).toFixed(2)}s</div></div>
-        ${s.user_emotion ? `<div class="kv"><div class="k">用户情绪</div><div class="v">${escapeHtml(s.user_emotion)}</div></div>` : ""}
-        <div class="kv"><div class="k">User 音色</div><div class="v">${escapeHtml(s.user_voice_id)}</div></div>
-        <div class="kv"><div class="k">Assistant 音色</div><div class="v">${escapeHtml(s.assistant_voice_id)}</div></div>
-        <div class="kv"><div class="k">底噪 / AEC 回声残余</div><div class="v">${s.ambient_noise_dbfs ?? "-"} dBFS / ${s.has_aec_echo ? "有" : "无"}</div></div>
-        <div class="kv"><div class="k">QC 状态</div><div class="v">${s.qc ? (s.qc.passed ? "PASS" : "FAIL: " + (s.qc.reasons||[]).join(",")) : "未跑 QC"}</div></div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>音频试听（按需加载 · 点击时间轴任意块可跳转播放）</h2>
-      <div class="players">
-        <div class="player-box">
-          <label>混音单声道 (_mono.wav) — 推荐整体听感</label>
-          ${monoUrl ? `<audio id="monoPlayer" controls preload="metadata" src="${monoUrl}" onplay="pauseOtherAudios(this)"></audio>` : `<div class="sub">未生成 mono_audio</div>`}
-        </div>
-        <div class="player-box">
-          <label>双声道 (_stereo.wav: 左=User, 右=Assistant · 点击播放再加载)</label>
-          ${stereoUrl ? `
-            <audio id="stereoPlayer" controls preload="none" src="${stereoUrl}" onplay="pauseOtherAudios(this)"></audio>
-            <div class="channel-btns">
-              <button class="btn ch-btn active" data-mode="both" onclick="setStereoChannel('both')">双轨立体声</button>
-              <button class="btn ch-btn" data-mode="user" onclick="setStereoChannel('user')">只听 User (Ch0)</button>
-              <button class="btn ch-btn" data-mode="assistant" onclick="setStereoChannel('assistant')">只听 Assistant (Ch1)</button>
-            </div>
-          ` : `<div class="sub">未生成 stereo_audio</div>`}
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>双轨毫秒级时间轴 <span class="sub">红边=被打断截断 · 虚线=用户犹豫停顿(助手保持静音)</span></h2>
-      <div class="timeline-wrap" id="laneTracksArea">
-        <div class="playhead" id="timelinePlayhead"></div>
-        ${lanesHtml}
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>逐事件标注明细 <span class="sub">删除线部分 = 被打断后未说出的 unspoken_suffix</span></h2>
-      <table>
-        <thead><tr><th>Turn</th><th>Track</th><th>Event</th><th>时间区间</th><th>实际语音内容 (actual_spoken_text)</th><th>细节</th></tr></thead>
-        <tbody>${rowsHtml}</tbody>
-      </table>
-    </div>
-
-    <div class="card">
-      <h2>原始 JSONL 记录 <button class="btn" onclick="const p=document.getElementById('rawJson'); p.style.display=p.style.display==='none'?'block':'none'">展开/收起</button></h2>
-      <pre id="rawJson" style="display:none">${escapeHtml(JSON.stringify(s, null, 2))}</pre>
-    </div>
-  `;
-
-  const monoEl = document.getElementById("monoPlayer");
-  const stereoEl = document.getElementById("stereoPlayer");
-  bindPlayhead(monoEl, dur);
-  bindPlayhead(stereoEl, dur);
-  if (stereoEl) {
-    stereoEl.addEventListener("play", () => setupStereoRouting(stereoEl), { once: true });
-  }
-}
-
 reloadAll(false);
 </script>
 </body>
@@ -853,6 +1099,258 @@ class _CachedAudio:
     media_type: str
     etag: str
     filename: str
+
+
+@dataclass
+class _SampleSummary:
+    sample_id: str
+    pattern: str
+    category: str
+    language: str
+    duration_ms: int
+    has_qc: bool
+    qc_passed: bool
+    scenario: str
+    mono_rel_path: str | None
+    search_blob: str
+    byte_offset: int
+    byte_length: int
+
+    def to_list_item(self) -> dict[str, Any]:
+        return {
+            "sample_id": self.sample_id,
+            "pattern": self.pattern,
+            "category": self.category,
+            "language": self.language,
+            "duration_ms": self.duration_ms,
+            "has_qc": self.has_qc,
+            "qc_passed": self.qc_passed,
+            "scenario": self.scenario,
+        }
+
+
+class _DatasetIndex:
+    """Memory-lightweight byte-offset index for huge JSONL datasets (10k-100k+ samples)."""
+
+    def __init__(self, data_dir: Path | None, explicit_manifest: Path | None) -> None:
+        self._data_dir = data_dir
+        self._explicit_manifest = explicit_manifest
+        self._lock = threading.Lock()
+        self._sig: tuple[str, int, int] | None = None
+        self._manifest_path: Path | None = None
+        self._summaries: list[_SampleSummary] = []
+        self._by_id: dict[str, _SampleSummary] = {}
+        self._stats: dict[str, Any] = self._empty_stats()
+        self._detail_cache: OrderedDict[tuple[str, int, int, str], dict[str, Any]] = OrderedDict()
+
+    @staticmethod
+    def _empty_stats() -> dict[str, Any]:
+        return {
+            "total_count": 0,
+            "total_duration_ms": 0,
+            "total_hours": 0.0,
+            "qc_passed_count": 0,
+            "qc_failed_count": 0,
+            "by_language": {},
+            "by_pattern": {},
+            "by_category": {},
+        }
+
+    def _resolve_manifest(self) -> Path | None:
+        if self._data_dir is None:
+            return None
+        return _find_manifest(self._data_dir, str(self._explicit_manifest) if self._explicit_manifest else None)
+
+    def ensure_loaded(self, force: bool = False) -> tuple[Path | None, tuple[str, int, int] | None]:
+        mf = self._resolve_manifest()
+        if mf is None:
+            return None, None
+        st = mf.stat()
+        sig = (str(mf), st.st_mtime_ns, st.st_size)
+        with self._lock:
+            if not force and self._sig == sig:
+                return self._manifest_path, self._sig
+
+        summaries: list[_SampleSummary] = []
+        by_id: dict[str, _SampleSummary] = {}
+        total_dur = 0
+        qc_pass = 0
+        qc_fail = 0
+        by_lang: dict[str, dict[str, int]] = {}
+        by_pat: dict[str, dict[str, int]] = {}
+        by_cat: dict[str, dict[str, int]] = {}
+
+        with mf.open("rb") as f:
+            while True:
+                offset = f.tell()
+                raw_line = f.readline()
+                if not raw_line:
+                    break
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    rec = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    # Safely skip incomplete trailing line while production is still running
+                    continue
+
+                sid = str(rec.get("sample_id") or "")
+                if not sid:
+                    continue
+                pat = str(rec.get("pattern") or "")
+                cat = PATTERN_TO_CATEGORY.get(pat, "other")
+                lang = str(rec.get("language") or "")
+                dur = int(rec.get("duration_ms") or 0)
+                qc = rec.get("qc")
+                has_qc = isinstance(qc, dict)
+                qc_ok = bool(qc.get("passed")) if has_qc else False
+                scenario = str(rec.get("scenario") or "")
+                mono = rec.get("mono_audio")
+                mono_rel = str(mono.get("path")) if isinstance(mono, dict) and mono.get("path") else None
+
+                # Build compact searchable text (sample_id + scenario + voice IDs + spoken texts)
+                text_parts = [sid, pat, lang, scenario, str(rec.get("user_voice_id") or ""), str(rec.get("assistant_voice_id") or "")]
+                for ev in rec.get("events") or ():
+                    if isinstance(ev, dict):
+                        txt = ev.get("actual_spoken_text") or ev.get("full_text")
+                        if txt:
+                            text_parts.append(str(txt))
+                blob = " ".join(text_parts).lower()
+
+                item = _SampleSummary(
+                    sample_id=sid,
+                    pattern=pat,
+                    category=cat,
+                    language=lang,
+                    duration_ms=dur,
+                    has_qc=has_qc,
+                    qc_passed=qc_ok,
+                    scenario=scenario,
+                    mono_rel_path=mono_rel,
+                    search_blob=blob,
+                    byte_offset=offset,
+                    byte_length=len(raw_line),
+                )
+                summaries.append(item)
+                by_id[sid] = item
+
+                total_dur += dur
+                if has_qc:
+                    if qc_ok:
+                        qc_pass += 1
+                    else:
+                        qc_fail += 1
+
+                for bucket, key in ((by_lang, lang), (by_pat, pat), (by_cat, cat)):
+                    if key not in bucket:
+                        bucket[key] = {"count": 0, "duration_ms": 0}
+                    bucket[key]["count"] += 1
+                    bucket[key]["duration_ms"] += dur
+
+        stats = {
+            "total_count": len(summaries),
+            "total_duration_ms": total_dur,
+            "total_hours": round(total_dur / 3_600_000.0, 3),
+            "qc_passed_count": qc_pass,
+            "qc_failed_count": qc_fail,
+            "by_language": by_lang,
+            "by_pattern": by_pat,
+            "by_category": by_cat,
+        }
+
+        with self._lock:
+            self._sig = sig
+            self._manifest_path = mf
+            self._summaries = summaries
+            self._by_id = by_id
+            self._stats = stats
+            self._detail_cache.clear()
+        return mf, sig
+
+    def get_stats(self, force: bool = False) -> tuple[str | None, int, dict[str, Any]]:
+        mf, sig = self.ensure_loaded(force=force)
+        mtime_ns = sig[1] if sig else 0
+        with self._lock:
+            return (mf.name if mf else None), mtime_ns, self._stats
+
+    def query(
+        self,
+        *,
+        category: str = "",
+        pattern: str = "",
+        lang: str = "",
+        qc: str = "",
+        q: str = "",
+        mode: Literal["page", "random"] = "page",
+        page: int = 1,
+        page_size: int = 50,
+        sample_size: int = 20,
+        seed: int | None = None,
+        force: bool = False,
+    ) -> tuple[list[_SampleSummary], int, int, int, int, int]:
+        _, sig = self.ensure_loaded(force=force)
+        mtime_ns = sig[1] if sig else 0
+        with self._lock:
+            pool = self._summaries
+
+        q_low = q.strip().lower()
+        filtered: list[_SampleSummary] = []
+        filtered_dur = 0
+        for s in pool:
+            if category and s.category != category:
+                continue
+            if pattern and s.pattern != pattern:
+                continue
+            if lang and s.language != lang:
+                continue
+            if qc == "pass" and not (s.has_qc and s.qc_passed):
+                continue
+            if qc == "fail" and not (s.has_qc and not s.qc_passed):
+                continue
+            if q_low and q_low not in s.search_blob:
+                continue
+            filtered.append(s)
+            filtered_dur += s.duration_ms
+
+        total_filtered = len(filtered)
+        if mode == "random":
+            k = min(max(1, sample_size), total_filtered)
+            rng = random.Random(seed) if seed is not None else random.SystemRandom()
+            chosen = rng.sample(filtered, k) if k > 0 else []
+            return chosen, total_filtered, filtered_dur, 1, 1, mtime_ns
+
+        ps = max(1, min(200, page_size))
+        total_pages = max(1, math.ceil(total_filtered / ps))
+        cur_page = max(1, min(total_pages, page))
+        start = (cur_page - 1) * ps
+        chosen = filtered[start : start + ps]
+        return chosen, total_filtered, filtered_dur, cur_page, total_pages, mtime_ns
+
+    def get_sample_detail(self, sample_id: str) -> tuple[dict[str, Any] | None, int]:
+        mf, sig = self.ensure_loaded(force=False)
+        if mf is None or sig is None:
+            return None, 0
+        with self._lock:
+            summary = self._by_id.get(sample_id)
+            if summary is None:
+                return None, sig[1]
+            cache_key = (sig[0], sig[1], sig[2], sample_id)
+            hit = self._detail_cache.get(cache_key)
+            if hit is not None:
+                self._detail_cache.move_to_end(cache_key)
+                return hit, sig[1]
+
+        with mf.open("rb") as f:
+            f.seek(summary.byte_offset)
+            raw = f.read(summary.byte_length)
+        record = json.loads(raw.decode("utf-8"))
+
+        with self._lock:
+            self._detail_cache[cache_key] = record
+            if len(self._detail_cache) > 128:
+                self._detail_cache.popitem(last=False)
+        return record, sig[1]
 
 
 class _FastAudioStore:
@@ -957,7 +1455,6 @@ class _FastAudioStore:
     def get(self, path: Path, fmt: str = "fast") -> _CachedAudio | None:
         st = path.stat()
         mode = "fast" if fmt == "fast" and self.encoder != "wav" else "wav"
-        # Skip RAM caching for unusually huge raw WAV files (> 32 MiB)
         if mode == "wav" and st.st_size > 32 * 1024 * 1024:
             return None
 
@@ -987,7 +1484,7 @@ class _FastAudioStore:
                 self._cache.move_to_end(key)
         return entry
 
-    def prewarm(self, paths: list[Path], limit: int = 40) -> None:
+    def prewarm(self, paths: list[Path], limit: int = 25) -> None:
         for p in paths[:limit]:
             if p.is_file():
                 self._pool.submit(self._safe_prewarm_one, p)
@@ -1002,7 +1499,7 @@ class _FastAudioStore:
 def _serve_bytes_with_range(request: Request, entry: _CachedAudio) -> Response:
     base_headers = {
         "Accept-Ranges": "bytes",
-        "Cache-Control": "private, no-cache",
+        "Cache-Control": "private, max-age=3600",
         "ETag": entry.etag,
         "Content-Disposition": f'inline; filename="{entry.filename}"',
     }
@@ -1061,17 +1558,6 @@ def _find_manifest(data_dir: Path, explicit_manifest: str | None) -> Path:
     raise FileNotFoundError(
         f"No dataset.jsonl or rendered.jsonl found under {data_dir}. Run `datagen run` or `datagen render` first."
     )
-
-
-def _load_records(manifest_path: Path) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    with manifest_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            records.append(json.loads(line))
-    return records
 
 
 def _wav_duration_s(wav_path: Path) -> float | None:
@@ -1151,7 +1637,10 @@ def _load_voices(voices_source: Path | None) -> tuple[list[dict[str, Any]], dict
             line = line.strip()
             if not line:
                 continue
-            rec = json.loads(line)
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
             vid = str(rec.get("voice_id") or f"voice_{idx:02d}")
             wav_path = _resolve_voice_wav(rec.get("ref_audio_path"), voices_source)
             mtime_ns = 0
@@ -1186,8 +1675,8 @@ def create_app(
     boot_token = str(time.time_ns())
 
     audio_store = _FastAudioStore()
+    dataset_index = _DatasetIndex(resolved_dir, manifest_path)
     meta_lock = threading.Lock()
-    manifest_cache: dict[str, Any] = {"sig": None, "manifest_name": None, "records": []}
     voice_cache: dict[str, Any] = {"loaded": False, "voices": [], "audio_map": {}}
 
     def _get_voices_cached(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Path]]:
@@ -1200,28 +1689,28 @@ def create_app(
             voice_cache["voices"] = voices
             voice_cache["audio_map"] = audio_map
         if audio_map:
-            audio_store.prewarm(list(audio_map.values()))
+            audio_store.prewarm(list(audio_map.values()), limit=40)
         return voices, audio_map
 
-    def _get_samples_cached(force: bool = False) -> tuple[str | None, list[dict[str, Any]]]:
-        if resolved_dir is None:
-            return None, []
-        mf = _find_manifest(resolved_dir, str(manifest_path) if manifest_path else None)
-        st = mf.stat()
-        sig = (str(mf), st.st_mtime_ns, st.st_size)
-        with meta_lock:
-            if not force and manifest_cache["sig"] == sig:
-                return manifest_cache["manifest_name"], manifest_cache["records"]
-        records = _load_records(mf)
-        with meta_lock:
-            manifest_cache["sig"] = sig
-            manifest_cache["manifest_name"] = mf.name
-            manifest_cache["records"] = records
-        return mf.name, records
+    def _safe_mtime_ns(rel_path: str | None) -> int:
+        if resolved_dir is None or not rel_path:
+            return 0
+        try:
+            target = (resolved_dir / rel_path).resolve()
+            target.relative_to(resolved_dir)
+            if target.is_file():
+                return target.stat().st_mtime_ns
+        except Exception:
+            pass
+        return 0
 
-    # Pre-load & pre-warm Voice Bank at startup so first click is instant
     if resolved_voices is not None:
         _get_voices_cached(force=True)
+    if resolved_dir is not None:
+        try:
+            dataset_index.ensure_loaded(force=True)
+        except FileNotFoundError:
+            pass
 
     app = FastAPI(title="DataGenerator Full-Duplex & Voice Bank Inspector")
     app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -1230,17 +1719,80 @@ def create_app(
     def index() -> str:
         return HTML_PAGE
 
-    @app.get("/api/samples")
-    def list_samples(refresh: int = Query(0)) -> dict[str, Any]:
-        mf_name, records = _get_samples_cached(force=bool(refresh))
-        sig = manifest_cache.get("sig")
-        mtime_part = sig[1] if isinstance(sig, tuple) and len(sig) >= 2 else 0
+    @app.get("/api/stats")
+    def get_stats(refresh: int = Query(0)) -> dict[str, Any]:
+        mf_name, mtime_ns, stats = dataset_index.get_stats(force=bool(refresh))
         return {
             "data_dir": str(resolved_dir) if resolved_dir else None,
             "manifest": mf_name,
-            "cache_token": f"{boot_token}_{mtime_part}",
+            "cache_token": f"{boot_token}_{mtime_ns}",
             "encoder": audio_store.encoder_label,
-            "samples": records,
+            "stats": stats,
+        }
+
+    @app.get("/api/samples")
+    def list_samples(
+        category: str = Query(""),
+        pattern: str = Query(""),
+        lang: str = Query(""),
+        qc: str = Query(""),
+        q: str = Query(""),
+        mode: Literal["page", "random"] = Query("page"),
+        page: int = Query(1, ge=1),
+        page_size: int = Query(50, ge=1, le=200),
+        sample_size: int = Query(20, ge=1, le=100),
+        seed: Optional[int] = Query(None),
+        refresh: int = Query(0),
+    ) -> dict[str, Any]:
+        chosen, total_filtered, filtered_dur, cur_page, total_pages, mtime_ns = dataset_index.query(
+            category=category,
+            pattern=pattern,
+            lang=lang,
+            qc=qc,
+            q=q,
+            mode=mode,
+            page=page,
+            page_size=page_size,
+            sample_size=sample_size,
+            seed=seed,
+            force=bool(refresh),
+        )
+        # In random-20 mode, background pre-warm all 20 mono clips into RAM MP3 cache
+        if mode == "random" and resolved_dir is not None and chosen:
+            prewarm_paths = [
+                (resolved_dir / s.mono_rel_path).resolve()
+                for s in chosen
+                if s.mono_rel_path
+            ]
+            audio_store.prewarm(prewarm_paths, limit=len(prewarm_paths))
+
+        return {
+            "data_dir": str(resolved_dir) if resolved_dir else None,
+            "cache_token": f"{boot_token}_{mtime_ns}",
+            "encoder": audio_store.encoder_label,
+            "mode": mode,
+            "page": cur_page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "total_filtered": total_filtered,
+            "filtered_duration_ms": filtered_dur,
+            "items": [s.to_list_item() for s in chosen],
+        }
+
+    @app.get("/api/sample/{sample_id}")
+    def get_sample(sample_id: str) -> dict[str, Any]:
+        record, mtime_ns = dataset_index.get_sample_detail(sample_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Sample not found: {sample_id}")
+        mono = record.get("mono_audio")
+        stereo = record.get("stereo_audio")
+        mono_rel = mono.get("path") if isinstance(mono, dict) else None
+        stereo_rel = stereo.get("path") if isinstance(stereo, dict) else None
+        return {
+            "cache_token": f"{boot_token}_{mtime_ns}",
+            "mono_mtime_ns": _safe_mtime_ns(mono_rel),
+            "stereo_mtime_ns": _safe_mtime_ns(stereo_rel),
+            "sample": record,
         }
 
     @app.get("/api/audio")
