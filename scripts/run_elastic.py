@@ -63,6 +63,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-tts-per-gpu", type=int, default=6)
     p.add_argument("--max-total-tts", type=int, default=12)
     p.add_argument("--poll-interval", type=float, default=15.0, help="VRAM monitor interval in seconds")
+    p.add_argument("--startup-timeout", type=float, default=600.0, help="Max seconds to wait for vLLM/TTS startup")
     p.add_argument("--vllm-bin", default=None, help="Optional path to vllm binary (defaults to envs/vllm/bin/vllm)")
     p.add_argument("--tts-python", default=None, help="Optional path to datagen/TTS python (defaults to current python)")
     p.add_argument("--tts-cache-dir", default="cache/tts")
@@ -127,6 +128,7 @@ async def run_async(args: argparse.Namespace) -> None:
                 tts_python=args.tts_python,
                 llm_port=args.llm_port,
                 tts_base_port=args.tts_base_port,
+                startup_timeout_s=args.startup_timeout,
             )
             llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_tts)
 

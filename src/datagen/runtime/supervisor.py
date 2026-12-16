@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -69,6 +70,7 @@ class ElasticServiceSupervisor:
         log_dir: Path | None = None,
         llm_port: int = 8000,
         tts_base_port: int = 9001,
+        startup_timeout_s: float = 600.0,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.llm_model = llm_model
@@ -83,6 +85,7 @@ class ElasticServiceSupervisor:
         self.poll_interval_s = poll_interval_s
         self.llm_port = llm_port
         self.tts_base_port = tts_base_port
+        self.startup_timeout_s = startup_timeout_s
         self.vllm_bin = self._resolve_bin(
             vllm_bin,
             [self.root_dir / "envs/vllm/bin/vllm"],
@@ -249,7 +252,9 @@ class ElasticServiceSupervisor:
             llm_plan = plan_llm(statuses[self.llm_gpu], self.llm_model, self.reserve_gb)
             self._spawn_vllm(llm_plan)
             assert self._llm_proc is not None
-            ok = await self._wait_for_health(f"{self.llm_base_url}/models", self._llm_proc, timeout_s=240.0)
+            ok = await self._wait_for_health(
+                f"{self.llm_base_url}/models", self._llm_proc, timeout_s=self.startup_timeout_s
+            )
             if not ok:
                 raise RuntimeError(
                     f"vLLM failed to become ready. Check {self.log_dir / f'vllm_{self.llm_port}.log'}"
@@ -277,7 +282,10 @@ class ElasticServiceSupervisor:
             )
             spawned = [self._spawn_tts_worker(slot.gpu_id) for slot in tts_plan.workers]
             health_results = await asyncio.gather(
-                *[self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=180.0) for w in spawned]
+                *[
+                    self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=self.startup_timeout_s)
+                    for w in spawned
+                ]
             )
             ready_urls = [w.url for w, ok in zip(spawned, health_results) if ok]
             if not ready_urls:
@@ -379,7 +387,10 @@ class ElasticServiceSupervisor:
                     )
                     new_workers = [self._spawn_tts_worker(gid) for gid in delta.add_gpus]
                     health = await asyncio.gather(
-                        *[self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=180.0) for w in new_workers]
+                        *[
+                            self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=self.startup_timeout_s)
+                            for w in new_workers
+                        ]
                     )
                     healthy_new = [w for w, ok in zip(new_workers, health) if ok]
                     for w, ok in zip(new_workers, health):
@@ -403,11 +414,21 @@ class ElasticServiceSupervisor:
         if proc is None or proc.poll() is not None:
             return
         try:
-            proc.terminate()
+            pgid = os.getpgid(proc.pid)
+        except Exception:
+            pgid = None
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                proc.terminate()
             proc.wait(timeout=8)
         except Exception:
             try:
-                proc.kill()
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    proc.kill()
                 proc.wait(timeout=3)
             except Exception:
                 pass
