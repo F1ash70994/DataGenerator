@@ -163,18 +163,31 @@ class ElasticServiceSupervisor:
 
     @staticmethod
     def _is_port_free(port: int, host: str = "127.0.0.1") -> bool:
-        # 1) Active connect check catches listeners on 0.0.0.0, ::, or 127.0.0.1
+        # 1) Active connect check catches live listeners on 0.0.0.0, ::, or 127.0.0.1
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.settimeout(0.2)
             if probe.connect_ex((host, port)) == 0:
                 return False
-        # 2) Bind check without SO_REUSEADDR catches reserved/bound sockets
+        # 2) Bind check with SO_REUSEADDR (matching uvicorn/vLLM): allows immediate restart
+        #    and TTS port reuse even when recently closed connections remain in Linux TIME_WAIT,
+        #    while still failing if another live socket owns the port.
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind((host, port))
                 return True
             except OSError:
                 return False
+
+    @classmethod
+    def _wait_port_free(cls, port: int, timeout_s: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if cls._is_port_free(port):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
 
     def _allocate_free_tts_port(self) -> int:
         active_ports = {w.port for w in self._tts_workers if w.proc.poll() is None}
@@ -211,10 +224,11 @@ class ElasticServiceSupervisor:
             worker.log_fp = None
 
     def _spawn_vllm(self, plan: LLMPlan) -> None:
-        if not self._is_port_free(self.llm_port):
+        if not self._wait_port_free(self.llm_port, timeout_s=3.0):
+            suggested = 18000 if self.llm_port == 8000 else self.llm_port + 1
             raise RuntimeError(
                 f"LLM port {self.llm_port} is already in use by another process! "
-                f"Pass a free port via --llm-port (e.g. --llm-port 18000)."
+                f"Pass a free port via --llm-port (e.g. --llm-port {suggested})."
             )
         log_fp = (self.log_dir / f"vllm_{self.llm_port}.log").open("wb")
         self._log_files.append(log_fp)
@@ -259,10 +273,11 @@ class ElasticServiceSupervisor:
 
     def _spawn_aligner(self) -> None:
         assert self.aligner_model is not None
-        if not self._is_port_free(self.aligner_port):
+        if not self._wait_port_free(self.aligner_port, timeout_s=3.0):
+            suggested = self.aligner_port + 1
             raise RuntimeError(
                 f"Aligner port {self.aligner_port} is already in use by another process! "
-                f"Pass a free port via --aligner-port (e.g. --aligner-port 19100)."
+                f"Pass a free port via --aligner-port (e.g. --aligner-port {suggested})."
             )
         log_fp = (self.log_dir / f"aligner_{self.aligner_port}.log").open("wb")
         self._log_files.append(log_fp)
