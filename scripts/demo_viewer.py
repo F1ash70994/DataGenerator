@@ -162,7 +162,8 @@ HTML_PAGE = """<!DOCTYPE html>
   .ev-block.user { background: var(--user); }
   .ev-block.assistant { background: var(--asst); }
   .ev-block.bystander { background: #2dd4bf; }
-  .ev-block.noise { background: var(--noise); }
+  .ev-block.noise { background: var(--noise); z-index: 3; }
+  .ev-block.noise.noise-bg { background: rgba(245,158,11,0.32); color: #fde68a; border: 1px dashed rgba(245,158,11,0.65); z-index: 1; }
   .ev-block.interrupted { border-right: 3px solid var(--danger); opacity: 0.92; }
   .ev-block.hold { background: repeating-linear-gradient(45deg, rgba(148,163,184,0.25), rgba(148,163,184,0.25) 6px, transparent 6px, transparent 12px); color: var(--text); border: 1px dashed #64748b; }
   .playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #fb7185; pointer-events: none; z-index: 10; display: none; }
@@ -1050,7 +1051,8 @@ function renderSampleDetail(payload, { immediateAudio = true } = {}) {
       const left = (ev.start_ms / dur * 100).toFixed(3);
       const width = Math.max(0.6, ((ev.end_ms - ev.start_ms) / dur * 100)).toFixed(3);
       const isHold = ev.event_type === "hesitation_pause_hold";
-      const cls = `ev-block ${lane.key} ${ev.interrupted ? "interrupted" : ""} ${isHold ? "hold" : ""}`;
+      const isBgNoise = ev.event_type === "ambient_sound" || ev.event_type === "ambient_music";
+      const cls = `ev-block ${lane.key} ${ev.interrupted ? "interrupted" : ""} ${isHold ? "hold" : ""} ${isBgNoise ? "noise-bg" : ""}`;
       const label = isHold ? `HOLD ${ev.end_ms - ev.start_ms}ms` : (ev.actual_spoken_text || ev.event_type);
       const title = `[${ev.start_ms}..${ev.end_ms}ms] (${ev.event_type}) ${ev.actual_spoken_text || ""}`;
       return `<div class="${cls}" style="left:${left}%;width:${width}%" title="${escapeHtml(title)}" onclick="jumpToMs(${ev.start_ms})">${escapeHtml(label)}</div>`;
@@ -1103,6 +1105,7 @@ function renderSampleDetail(payload, { immediateAudio = true } = {}) {
         <div class="kv"><div class="k">User 音色</div><div class="v">${escapeHtml(s.user_voice_id)}</div></div>
         <div class="kv"><div class="k">Assistant 音色</div><div class="v">${escapeHtml(s.assistant_voice_id)}</div></div>
         <div class="kv"><div class="k">底噪 / AEC 回声残余</div><div class="v">${s.ambient_noise_dbfs ?? "-"} dBFS / ${s.has_aec_echo ? "有" : "无"}</div></div>
+        ${s.ambient_noise_scene ? `<div class="kv"><div class="k">环境背景音</div><div class="v">${escapeHtml(s.ambient_noise_scene)}</div></div>` : ""}
         <div class="kv"><div class="k">QC 状态</div><div class="v">${s.qc ? (s.qc.passed ? "PASS" : "FAIL: " + (s.qc.reasons||[]).join(",")) : "未跑 QC"}</div></div>
       </div>
     </div>

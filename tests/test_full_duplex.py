@@ -370,6 +370,92 @@ class TestFullDuplexPipeline(unittest.TestCase):
         self.assertIn(p_bg.bystander_emotion_label, user_msg)
         self.assertNotIn("刚才快递放前台了", user_msg)
 
+    def test_musan_recursive_noise_and_music_pools_exclude_speech(self) -> None:
+        import random
+        from datagen.audio.ops import (
+            generate_musan_overlay,
+            generate_room_floor,
+            generate_transient_noise_with_label,
+            get_categorized_noise_pools,
+            save_wav,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "musan"
+            sr = 16000
+            t = np.arange(sr * 3, dtype=np.float32) / float(sr)
+            save_wav(root / "noise" / "free-sound" / "cafe_01.wav", 0.2 * np.sin(2 * np.pi * 220 * t), sr)
+            save_wav(root / "noise" / "sound-bible" / "door_knock.wav", 0.2 * np.sin(2 * np.pi * 330 * t), sr)
+            save_wav(root / "music" / "fma" / "jazz_01.wav", 0.2 * np.sin(2 * np.pi * 440 * t), sr)
+            save_wav(root / "speech" / "librispeech" / "talk_01.wav", 0.2 * np.sin(2 * np.pi * 660 * t), sr)
+
+            amb_sounds, tr_sounds, musics = get_categorized_noise_pools(noise_dir=str(root))
+            self.assertEqual([p.name for p in amb_sounds], ["cafe_01.wav"])
+            self.assertEqual([p.name for p in tr_sounds], ["door_knock.wav"])
+            self.assertEqual([p.name for p in musics], ["jazz_01.wav"])
+
+            # Verify 100% zero_floor_prob produces exact digital zero
+            z_wav, z_lbl = generate_room_floor(sr * 2, sr, (-60.0, -35.0), zero_floor_prob=1.0, rng=random.Random(1))
+            self.assertEqual(z_lbl, "zero_floor")
+            self.assertTrue(np.all(z_wav == 0.0))
+
+            # Verify MUSAN ambient overlay routes to free-sound + music, excludes sound-bible & speech
+            seen_types = set()
+            for i in range(40):
+                wav, evs, scene = generate_musan_overlay(
+                    n_samples=sr * 4,
+                    sample_rate=sr,
+                    real_noise_dbfs_range=(-36.0, -28.0),
+                    music_noise_dbfs_range=(-35.0, -27.0),
+                    rng=random.Random(100 + i),
+                    noise_dir=str(root),
+                )
+                self.assertEqual(len(wav), sr * 4)
+                self.assertGreaterEqual(len(evs), 1)
+                self.assertNotIn("talk_01.wav", scene)
+                self.assertNotIn("door_knock.wav", scene)
+                seen_types.add(scene.split(":")[0])
+            self.assertGreaterEqual(len(seen_types), 4)
+
+            # Verify transient bursts prioritize sound-bible/ (sfx_burst)
+            sfx_hits = 0
+            for i in range(20):
+                _, lbl = generate_transient_noise_with_label(
+                    duration_ms=500, sample_rate=sr, target_dbfs=-24.0, rng=random.Random(i), noise_dir=str(root)
+                )
+                if lbl == "sfx_burst:door_knock.wav":
+                    sfx_hits += 1
+            self.assertGreaterEqual(sfx_hits, 10)
+
+            burst, label = generate_transient_noise_with_label(
+                duration_ms=600,
+                sample_rate=sr,
+                target_dbfs=-24.0,
+                rng=random.Random(7),
+                noise_dir=str(root),
+                prefer_music=True,
+            )
+            self.assertEqual(len(burst), int(sr * 0.6))
+            self.assertEqual(label, "music_burst:jazz_01.wav")
+
+            # Verify multi-window peak slicing picks the loud event AND re-centers it away from edges
+            from datagen.audio.ops import _find_peak_center_index, _sample_peak_slice
+
+            long_sig = np.full(sr * 10, 0.002, dtype=np.float32)
+            # Place a sharp 0.4s burst centered at 4.7s
+            long_sig[int(sr * 4.5) : int(sr * 4.9)] = 0.6 * np.sin(2 * np.pi * 500 * np.arange(int(sr * 0.4)) / sr)
+            peak_wav_path = root / "peak_test.wav"
+            save_wav(peak_wav_path, long_sig, sr)
+            picked = _sample_peak_slice(
+                [peak_wav_path], n_samples=sr * 2, sample_rate=sr, rng=random.Random(42), num_windows=12
+            )
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertGreater(float(np.max(np.abs(picked[0]))), 0.4)
+            peak_pos_ratio = _find_peak_center_index(picked[0], sr) / float(len(picked[0]))
+            self.assertGreaterEqual(peak_pos_ratio, 0.25)
+            self.assertLessEqual(peak_pos_ratio, 0.55)
+
 
 if __name__ == "__main__":
     unittest.main()

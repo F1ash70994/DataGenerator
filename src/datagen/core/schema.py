@@ -170,6 +170,7 @@ class DuplexSample(BaseModel):
     duration_ms: int
     has_aec_echo: bool = False
     ambient_noise_dbfs: Optional[float] = None
+    ambient_noise_scene: Optional[str] = None
     events: list[RenderedEvent]
     script: DialogueScript
     qc: Optional[QCResult] = None

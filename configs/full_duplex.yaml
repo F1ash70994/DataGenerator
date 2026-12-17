@@ -37,8 +37,20 @@ acoustic:
   double_start_yield_ms: [250, 550]
   backchannel_gain_db: [-6.0, -3.0]
   background_speech_gain_db: [-11.0, -5.0]
-  ambient_noise_dbfs: [-44.0, -35.0]
+  ambient_noise_dbfs: [-60.0, -35.0]
+  zero_floor_prob: 0.01
+  musan_ambient_prob: 0.40
+  musan_ambient_weights:
+    real_sound: 0.45
+    real_music: 0.25
+    layered_sound_music: 0.20
+    dynamic_ambient: 0.10
+  real_noise_dbfs: [-38.0, -27.0]
+  music_noise_dbfs: [-37.0, -26.0]
+  # 支持直接指向 MUSAN 根目录（自动递归扫描 sound/noise 与 music，自动排除 speech）
   noise_dir: null
+  sound_dirs: []
+  music_dirs: []
   aec_echo_prob: 0.2
   aec_echo_attenuation_db: [18.0, 28.0]
   aec_echo_delay_ms: [20, 60]

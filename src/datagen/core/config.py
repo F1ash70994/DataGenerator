@@ -100,10 +100,28 @@ class AcousticParams(BaseModel):
     backchannel_gain_db: tuple[float, float] = (-6.0, -3.0)
     # Background bystander speech loudness offset relative to main speaker on User mic (dB)
     background_speech_gain_db: tuple[float, float] = (-11.0, -5.0)
-    # Continuous non-zero ambient noise floor on User channel (dBFS)
-    ambient_noise_dbfs: tuple[float, float] = (-44.0, -35.0)
-    # Optional background noise directory (WAV files); falls back to shaped pink/room noise
+    # Room-tone floor on User channel (dBFS): wide range from near-zero (-60) to noticeable (-35)
+    ambient_noise_dbfs: tuple[float, float] = (-60.0, -35.0)
+    # Small probability of pure digital-zero silence floor (handles hardware-mute / WebRTC DTX / noise-gate)
+    zero_floor_prob: float = 0.01
+    # Independent probability of layering real MUSAN noise/music on top of room floor (recorded on Noise track)
+    musan_ambient_prob: float = 0.40
+    musan_ambient_weights: dict[str, float] = Field(
+        default_factory=lambda: {
+            "real_sound": 0.45,
+            "real_music": 0.25,
+            "layered_sound_music": 0.20,
+            "dynamic_ambient": 0.10,
+        }
+    )
+    # Real-world ambient sound / music loudness range on User channel (dBFS, when MUSAN/real WAVs provided)
+    real_noise_dbfs: tuple[float, float] = (-38.0, -27.0)
+    music_noise_dbfs: tuple[float, float] = (-37.0, -26.0)
+    # Optional background noise root (supports MUSAN layout: auto-scans sound/noise & music, skips speech!)
     noise_dir: Optional[str] = None
+    # Optional explicit directories for non-speech sound effects / ambient noise and background music
+    sound_dirs: list[str] = Field(default_factory=list)
+    music_dirs: list[str] = Field(default_factory=list)
     # Probability of injecting simulated AEC residual echo from Assistant -> User channel
     aec_echo_prob: float = 0.2
     aec_echo_attenuation_db: tuple[float, float] = (18.0, 28.0)

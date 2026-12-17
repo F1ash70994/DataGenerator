@@ -11,10 +11,12 @@ import numpy as np
 from datagen.audio.ops import (
     apply_aec_echo_leakage,
     cut_with_fade_out,
-    generate_ambient_noise,
-    generate_transient_noise,
+    generate_musan_overlay,
+    generate_room_floor,
+    generate_transient_noise_with_label,
     normalize_rms,
     resample,
+    rms_dbfs,
     save_wav,
     soft_limit,
     trim_silence,
@@ -197,6 +199,7 @@ class FullDuplexRenderer:
         # ---- Stage 3: Millisecond-accurate dual-channel timeline placement ----
         timeline = Timeline(sample_rate=sr)
         events: list[RenderedEvent] = []
+        used_transient_files: set[str] = set()
         cursor_ms = rng.randint(150, 350)  # natural leading room tone before first turn
 
         turns = script.turns
@@ -459,25 +462,49 @@ class FullDuplexRenderer:
                     )
                 )
 
-            # Overlay transient non-speech noise on User mic while Assistant continues uninterrupted
+            # Overlay 1~2 realistic non-speech sound or music bursts (up to ~3s) on User mic while Assistant continues
             if turn.inject_noise:
-                ratio = turn.noise_trigger_ratio if turn.noise_trigger_ratio is not None else 0.45
-                noise_dur = rng.randint(250, 650)
-                noise_dbfs = ac.speech_target_dbfs - rng.uniform(3.0, 10.0)
-                noise_wav = generate_transient_noise(
-                    noise_dur, sr, target_dbfs=noise_dbfs, rng=rng, noise_dir=ac.noise_dir
-                )
-                n_start = t0 + int(turn_dur * ratio)
-                n0, n1 = timeline.add_clip("user", noise_wav, start_ms=n_start)
-                events.append(
-                    RenderedEvent(
-                        turn_id=turn.turn_id,
-                        track="noise",
-                        event_type="transient_noise_interference",
-                        start_ms=n0,
-                        end_ms=n1,
+                base_ratio = turn.noise_trigger_ratio if turn.noise_trigger_ratio is not None else 0.45
+                use_music_burst = rng.random() < 0.25
+                max_burst_ms = min(2950, max(700, int(turn_dur * 0.85)))
+                min_burst_ms = min(max_burst_ms, 800 if use_music_burst else 350)
+                first_dur = rng.randint(min_burst_ms, max_burst_ms)
+
+                burst_specs: list[tuple[float, int]] = [(base_ratio, first_dur)]
+                # Allow a second short burst on longer assistant turns when the first burst isn't already long
+                if not use_music_burst and first_dur <= 1400 and turn_dur >= 2800 and rng.random() < 0.40:
+                    second_ratio = min(0.82, max(0.15, base_ratio + rng.choice([-0.30, 0.30])))
+                    second_dur = rng.randint(350, min(1400, max_burst_ms))
+                    burst_specs.append((second_ratio, second_dur))
+
+                for b_ratio, noise_dur in sorted(burst_specs, key=lambda x: x[0]):
+                    noise_dbfs = ac.speech_target_dbfs - rng.uniform(2.0, 10.0)
+                    noise_wav, noise_label = generate_transient_noise_with_label(
+                        noise_dur,
+                        sr,
+                        target_dbfs=noise_dbfs,
+                        rng=rng,
+                        noise_dir=ac.noise_dir,
+                        sound_dirs=ac.sound_dirs,
+                        music_dirs=ac.music_dirs,
+                        prefer_music=use_music_burst,
+                        exclude_names=used_transient_files,
                     )
-                )
+                    if ":" in noise_label:
+                        used_transient_files.add(noise_label.split(":", 1)[1])
+                    # Keep burst anchored inside the assistant turn without spilling too far past turn end
+                    n_start = t0 + int(turn_dur * b_ratio)
+                    n0, n1 = timeline.add_clip("user", noise_wav, start_ms=n_start)
+                    events.append(
+                        RenderedEvent(
+                            turn_id=turn.turn_id,
+                            track="noise",
+                            event_type="transient_noise_interference",
+                            start_ms=n0,
+                            end_ms=n1,
+                            actual_spoken_text=noise_label,
+                        )
+                    )
 
             cursor_ms = t1 + rng.randint(*ac.normal_turn_gap_ms)
             i += 1
@@ -487,12 +514,53 @@ class FullDuplexRenderer:
         user_ch = stereo[:, 0]
         asst_ch = stereo[:, 1]
 
-        # 1. Add continuous non-zero ambient noise floor to User track (eliminates digital-zero shortcut)
-        ambient_db = round(rng.uniform(*ac.ambient_noise_dbfs), 2)
-        ambient = generate_ambient_noise(
-            len(user_ch), sr, target_dbfs=ambient_db, rng=rng, noise_dir=ac.noise_dir
+        # 1. Base room-tone floor on User channel (random wide range -60..-35 dBFS, plus ~1% exact digital zero)
+        room_floor, room_label = generate_room_floor(
+            len(user_ch),
+            sr,
+            dbfs_range=ac.ambient_noise_dbfs,
+            zero_floor_prob=ac.zero_floor_prob,
+            rng=rng,
         )
-        user_ch = user_ch + ambient
+        total_bg = room_floor.copy()
+        ambient_scene = room_label
+
+        # 2. Independent real MUSAN noise/music overlay (coexists with room floor & recorded on dedicated Noise track).
+        # On `noise_interference` samples, keep ambient sparser & 6 dB quieter + disjoint from burst files for crisp contrast.
+        has_transient = bool(used_transient_files) or any(t.inject_noise for t in script.turns)
+        eff_musan_prob = min(0.25, ac.musan_ambient_prob) if has_transient else ac.musan_ambient_prob
+        eff_attenuation_db = 6.0 if has_transient else 0.0
+        if rng.random() < eff_musan_prob:
+            musan_wav, musan_events, musan_label = generate_musan_overlay(
+                n_samples=len(user_ch),
+                sample_rate=sr,
+                real_noise_dbfs_range=ac.real_noise_dbfs,
+                music_noise_dbfs_range=ac.music_noise_dbfs,
+                rng=rng,
+                noise_dir=ac.noise_dir,
+                sound_dirs=ac.sound_dirs,
+                music_dirs=ac.music_dirs,
+                weights=ac.musan_ambient_weights,
+                exclude_names=used_transient_files,
+                attenuation_db=eff_attenuation_db,
+            )
+            if musan_events:
+                total_bg = soft_limit(total_bg + musan_wav, ceiling=0.45)
+                ambient_scene = f"{room_label}+{musan_label}"
+                for mev in musan_events:
+                    events.append(
+                        RenderedEvent(
+                            turn_id=None,
+                            track="noise",
+                            event_type=str(mev["event_type"]),
+                            start_ms=int(mev["start_ms"]),
+                            end_ms=int(mev["end_ms"]),
+                            actual_spoken_text=str(mev["label"]),
+                        )
+                    )
+
+        ambient_db = round(rms_dbfs(total_bg), 2) if np.any(total_bg != 0) else None
+        user_ch = user_ch + total_bg
 
         # 2. Optionally simulate speakerphone AEC residual echo from Assistant -> User
         has_aec = rng.random() < ac.aec_echo_prob
@@ -555,6 +623,7 @@ class FullDuplexRenderer:
             duration_ms=duration_ms,
             has_aec_echo=has_aec,
             ambient_noise_dbfs=ambient_db,
+            ambient_noise_scene=ambient_scene,
             events=events,
             script=script,
         )
