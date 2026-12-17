@@ -32,13 +32,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Run full end-to-end pipeline (Stage 1 -> 2/3 -> 4)")
     _add_common_args(p_run)
-    p_run.add_argument("-n", "--num-samples", type=int, default=10, help="Number of samples to generate")
+    p_run.add_argument("-n", "--num-samples", type=int, default=10, help="Number of samples to generate (0 = continuous)")
+    p_run.add_argument("--continuous", action="store_true", help="Run indefinitely until interrupted (same as -n 0)")
     p_run.add_argument("--per-pattern", type=int, default=None, help="Exact N samples per full-duplex pattern (overrides -n)")
     p_run.add_argument("--id-prefix", default="fd", help="Sample ID prefix")
 
     p_s1 = sub.add_parser("scripts", help="Stage 1 only: generate dialogue scripts.jsonl")
     _add_common_args(p_s1)
-    p_s1.add_argument("-n", "--num-samples", type=int, default=10, help="Number of scripts to generate")
+    p_s1.add_argument("-n", "--num-samples", type=int, default=10, help="Number of scripts to generate (0 = continuous)")
+    p_s1.add_argument("--continuous", action="store_true", help="Run indefinitely until interrupted (same as -n 0)")
     p_s1.add_argument("--per-pattern", type=int, default=None, help="Exact N scripts per full-duplex pattern (overrides -n)")
     p_s1.add_argument("--id-prefix", default="fd", help="Sample ID prefix")
 
@@ -133,9 +135,10 @@ async def _dispatch(args: argparse.Namespace) -> None:
     resume = not args.no_resume
 
     try:
+        target_num = 0 if getattr(args, "continuous", False) else getattr(args, "num_samples", 10)
         if args.command == "run":
             stats = await task.run_end_to_end(
-                num_samples=args.num_samples,
+                num_samples=target_num,
                 ctx=ctx,
                 resume=resume,
                 id_prefix=args.id_prefix,
@@ -143,7 +146,7 @@ async def _dispatch(args: argparse.Namespace) -> None:
             )
         elif args.command == "scripts":
             stats = await task.run_stage1_scripts(
-                num_samples=args.num_samples,
+                num_samples=target_num,
                 ctx=ctx,
                 resume=resume,
                 id_prefix=args.id_prefix,

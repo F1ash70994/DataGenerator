@@ -25,6 +25,7 @@ import logging
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT_DIR / "src"
@@ -53,7 +54,12 @@ logger = logging.getLogger("run_elastic")
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Elastic GPU-aware Full-Duplex data production runner.")
     p.add_argument("-c", "--config", default="configs/full_duplex.yaml", help="Path to full_duplex.yaml")
-    p.add_argument("-n", "--num-samples", type=int, default=100, help="Target total samples")
+    p.add_argument("-n", "--num-samples", type=int, default=100, help="Target total samples (0 = unlimited continuous mode)")
+    p.add_argument(
+        "--continuous",
+        action="store_true",
+        help="Run indefinitely until Ctrl+C (equivalent to --num-samples 0)",
+    )
     p.add_argument(
         "--per-pattern",
         type=int,
@@ -90,6 +96,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tts-cache-dir", default="cache/tts")
     p.add_argument("--no-resume", action="store_true")
     p.add_argument("--mock", action="store_true", help="Run offline with mock models (no GPU required)")
+    p.add_argument("--log-file", default=None, help="Optional log file path (writes console + file natively without `| tee`)")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return p.parse_args()
 
@@ -103,23 +110,45 @@ async def run_async(args: argparse.Namespace) -> None:
 
     stop_event = asyncio.Event()
     ctrl_c_count = 0
+    active_task: asyncio.Task[Any] | None = None
+    drain_watchdog: asyncio.Task[None] | None = None
+    loop = asyncio.get_running_loop()
 
-    def _on_signal(signum: int, _frame: object) -> None:
-        nonlocal ctrl_c_count
+    async def _drain_timeout(timeout_s: float = 20.0) -> None:
+        await asyncio.sleep(timeout_s)
+        if active_task is not None and not active_task.done():
+            logger.warning(
+                "[停机中] 在途任务超过 %.0fs 仍未结束，自动取消并开始回收所有 GPU 进程...",
+                timeout_s,
+            )
+            active_task.cancel()
+
+    def _handle_stop_signal(signum: int) -> None:
+        nonlocal ctrl_c_count, drain_watchdog
         ctrl_c_count += 1
         if ctrl_c_count == 1:
             logger.warning(
-                "Signal %s received: finishing in-flight items safely & shutting down (press Ctrl+C again to force)...",
+                "[停机中] 收到信号 %s：不再派发新任务，等待手头在跑样本写盘（最多等 20s；再按一次 Ctrl+C 立即停止并回收全部 GPU 服务）...",
                 signum,
             )
             stop_event.set()
+            if active_task is not None and not active_task.done() and drain_watchdog is None:
+                drain_watchdog = asyncio.create_task(_drain_timeout(20.0))
+        elif ctrl_c_count == 2:
+            logger.warning("[强退中] 正在立即取消在途任务并回收 vLLM / Aligner / TTS 所有 GPU 进程，请稍候几秒...")
+            stop_event.set()
+            if active_task is not None and not active_task.done():
+                active_task.cancel()
+            else:
+                raise KeyboardInterrupt
         else:
-            raise KeyboardInterrupt
+            logger.warning("[强退中] 正在清理 GPU 进程，请等待几秒完成后自动返回命令行...")
 
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
-    if hasattr(signal, "SIGHUP"):
-        signal.signal(signal.SIGHUP, _on_signal)
+    for sig in (signal.SIGINT, signal.SIGTERM, *( [signal.SIGHUP] if hasattr(signal, "SIGHUP") else [] )):
+        try:
+            loop.add_signal_handler(sig, _handle_stop_signal, int(sig))
+        except NotImplementedError:
+            signal.signal(sig, lambda s, _f: _handle_stop_signal(int(s)))
 
     supervisor: ElasticServiceSupervisor | None = None
     llm_router = None
@@ -219,9 +248,10 @@ async def run_async(args: argparse.Namespace) -> None:
         # Feed enough concurrent tasks so elastic scale-up + micro-batching stay saturated
         pipeline_concurrency = max(task_cfg.concurrency, args.max_total_tts * max(2, args.tts_batch_size // 2))
 
+        target_num = 0 if args.continuous else args.num_samples
         if args.stage == "run":
-            stats = await task.run_end_to_end(
-                num_samples=args.num_samples,
+            coro = task.run_end_to_end(
+                num_samples=target_num,
                 ctx=ctx,
                 resume=resume,
                 id_prefix=args.id_prefix,
@@ -230,8 +260,8 @@ async def run_async(args: argparse.Namespace) -> None:
                 per_pattern=args.per_pattern,
             )
         elif args.stage == "scripts":
-            stats = await task.run_stage1_scripts(
-                num_samples=args.num_samples,
+            coro = task.run_stage1_scripts(
+                num_samples=target_num,
                 ctx=ctx,
                 resume=resume,
                 id_prefix=args.id_prefix,
@@ -240,32 +270,43 @@ async def run_async(args: argparse.Namespace) -> None:
                 per_pattern=args.per_pattern,
             )
         elif args.stage == "render":
-            stats = await task.run_stage2_3_render(
+            coro = task.run_stage2_3_render(
                 ctx=ctx,
                 resume=resume,
                 stop_event=stop_event,
                 concurrency=pipeline_concurrency,
             )
         else:
-            stats = await task.run_stage4_qc(
+            coro = task.run_stage4_qc(
                 ctx=ctx,
                 resume=resume,
                 stop_event=stop_event,
                 concurrency=pipeline_concurrency,
             )
 
-        status_word = "INTERRUPTED (safe to resume)" if stats.interrupted else "COMPLETED"
-        total_saved = stats.skipped_existing + stats.succeeded
-        dur_hours = stats.total_duration_ms / 3600000.0
-        dur_mins = stats.total_duration_ms / 60000.0
-        dur_str = f" | total_audio={dur_hours:.2f}h ({dur_mins:.1f}min)" if stats.total_duration_ms > 0 else ""
-        print(
-            f"[{args.stage}] {status_word} in {stats.elapsed_s:.2f}s | "
-            f"total_saved={total_saved} (ok={stats.succeeded} skipped={stats.skipped_existing} "
-            f"filtered={stats.filtered} failed={stats.failed}){dur_str}"
-        )
+        active_task = asyncio.create_task(coro)
+        try:
+            stats = await active_task
+        except asyncio.CancelledError:
+            logger.warning("[停机中] 主任务已取消，正在进入 GPU 进程回收...")
+            stats = None
+
+        if stats is not None:
+            status_word = "INTERRUPTED (safe to resume)" if stats.interrupted else "COMPLETED"
+            total_saved = stats.skipped_existing + stats.succeeded
+            dur_hours = stats.total_duration_ms / 3600000.0
+            dur_mins = stats.total_duration_ms / 60000.0
+            dur_str = f" | total_audio={dur_hours:.2f}h ({dur_mins:.1f}min)" if stats.total_duration_ms > 0 else ""
+            print(
+                f"[{args.stage}] {status_word} in {stats.elapsed_s:.2f}s | "
+                f"total_saved={total_saved} (ok={stats.succeeded} skipped={stats.skipped_existing} "
+                f"filtered={stats.filtered} failed={stats.failed}){dur_str}",
+                flush=True,
+            )
     finally:
         stop_event.set()
+        if drain_watchdog is not None:
+            drain_watchdog.cancel()
         if monitor_task is not None:
             monitor_task.cancel()
             try:
@@ -289,9 +330,15 @@ async def run_async(args: argparse.Namespace) -> None:
 
 def main() -> None:
     args = parse_args()
+    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+    if args.log_file:
+        lf = Path(args.log_file)
+        lf.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.FileHandler(lf, mode="a", encoding="utf-8"))
     logging.basicConfig(
         level=getattr(logging, args.log_level),
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+        handlers=handlers,
     )
     # Suppress noisy per-request HTTP 200 INFO logs from httpx/httpcore (still show WARNING/ERROR)
     for noisy_logger in ("httpx", "httpcore", "urllib3"):
@@ -299,7 +346,7 @@ def main() -> None:
     try:
         asyncio.run(run_async(args))
     except KeyboardInterrupt:
-        logger.warning("Forced exit via double Ctrl+C.")
+        logger.warning("Forced exit via Ctrl+C.")
 
 
 if __name__ == "__main__":

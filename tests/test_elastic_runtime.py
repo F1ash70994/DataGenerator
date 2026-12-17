@@ -143,6 +143,43 @@ class TestElasticRuntime(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_runner_continuous_mode_resumes_and_stops_on_event(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td) / "dataset.jsonl"
+                # Seed 3 existing completed samples
+                with out.open("w", encoding="utf-8") as f:
+                    for i in range(3):
+                        f.write(json.dumps({"sample_id": f"fd_{i:06d}", "duration_ms": 10000}) + "\n")
+
+                runner = AsyncBatchRunner(concurrency=2, log_every=50)
+                stop_ev = asyncio.Event()
+                seen_new: list[str] = []
+
+                async def worker(sid: str, idx: int) -> dict[str, int | str]:
+                    seen_new.append(sid)
+                    await asyncio.sleep(0.01)
+                    if len(seen_new) >= 5:
+                        stop_ev.set()
+                    return {"sample_id": sid, "idx": idx, "duration_ms": 12000}
+
+                stats = await runner.run_continuous(
+                    id_prefix="fd",
+                    worker_fn=worker,
+                    output_jsonl=out,
+                    resume=True,
+                    stop_event=stop_ev,
+                )
+                self.assertTrue(stats.interrupted)
+                self.assertEqual(stats.skipped_existing, 3)
+                self.assertGreaterEqual(stats.succeeded, 5)
+                self.assertEqual(stats.existing_duration_ms, 30000)
+                self.assertEqual(stats.total_duration_ms, 30000 + stats.succeeded * 12000)
+                # Ensure none of the already-existing IDs were re-run
+                self.assertTrue(all(sid not in {"fd_000000", "fd_000001", "fd_000002"} for sid in seen_new))
+
+        asyncio.run(_run())
+
     def test_supervisor_initializes_runtime_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sup = ElasticServiceSupervisor(

@@ -649,7 +649,7 @@ class ElasticServiceSupervisor:
             self._llm_proc = None
 
         if procs:
-            logger.info("Shutting down %d managed model service process(es) (LLM/Aligner/TTS)...", len(procs))
+            logger.info("[停机中] 正在并行停止 %d 个受管模型进程 (LLM/Aligner/TTS 及其子孙进程)...", len(procs))
             # Temporarily ignore SIGINT so a second Ctrl+C cannot abort GPU cleanup halfway
             prev_sigint = None
             try:
@@ -658,6 +658,7 @@ class ElasticServiceSupervisor:
                 pass
             try:
                 self._stop_procs_parallel(procs, term_timeout_s=6.0)
+                logger.info("[已退出] 所有受管 GPU 模型进程已全部清理完毕。")
             finally:
                 if prev_sigint is not None:
                     try:

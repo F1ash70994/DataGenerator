@@ -82,6 +82,18 @@ class FullDuplexTask(BaseTask):
         per_pattern: Optional[int] = None,
     ) -> RunStats:
         runner = AsyncBatchRunner(concurrency=concurrency or self.cfg.concurrency)
+        if (per_pattern is None or per_pattern <= 0) and num_samples <= 0:
+            async def _cont_worker(sample_id: str, idx: int) -> dict[str, Any] | None:
+                return await self.generate_one(idx=idx, sample_id=sample_id, ctx=ctx)
+
+            return await runner.run_continuous(
+                id_prefix=id_prefix,
+                worker_fn=_cont_worker,
+                output_jsonl=ctx.output_dir / "dataset.jsonl",
+                resume=resume,
+                stop_event=stop_event,
+            )
+
         items = self._build_plan_items(num_samples=num_samples, id_prefix=id_prefix, per_pattern=per_pattern)
 
         async def _worker(sample_id: str, payload: tuple[int, Optional[DialoguePlan]]) -> dict[str, Any] | None:
@@ -108,6 +120,20 @@ class FullDuplexTask(BaseTask):
     ) -> RunStats:
         """Stage 1 only: generate scripts.jsonl so scripts can be inspected before GPU TTS."""
         runner = AsyncBatchRunner(concurrency=concurrency or self.cfg.concurrency)
+        if (per_pattern is None or per_pattern <= 0) and num_samples <= 0:
+            async def _cont_script_worker(sample_id: str, idx: int) -> dict[str, Any]:
+                chosen_plan = sample_plan(idx=idx, sample_id=sample_id, cfg=self.cfg)
+                script = await generate_dialogue_script(plan=chosen_plan, llm_router=ctx.llm_router)
+                return script.model_dump(mode="json")
+
+            return await runner.run_continuous(
+                id_prefix=id_prefix,
+                worker_fn=_cont_script_worker,
+                output_jsonl=ctx.output_dir / "scripts.jsonl",
+                resume=resume,
+                stop_event=stop_event,
+            )
+
         items = self._build_plan_items(num_samples=num_samples, id_prefix=id_prefix, per_pattern=per_pattern)
 
         async def _worker(sample_id: str, payload: tuple[int, Optional[DialoguePlan]]) -> dict[str, Any]:

@@ -220,3 +220,134 @@ class AsyncBatchRunner:
             output_jsonl,
         )
         return stats
+
+    async def run_continuous(
+        self,
+        id_prefix: str,
+        worker_fn: Callable[[str, int], Awaitable[Optional[dict[str, Any]]]],
+        output_jsonl: Path,
+        resume: bool = True,
+        id_field: str = "sample_id",
+        stop_event: Optional[asyncio.Event] = None,
+    ) -> RunStats:
+        """Run indefinitely until `stop_event` is set (Ctrl+C / SIGTERM), with zero queue memory bloat."""
+        output_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        existing_ids, existing_dur_ms = (
+            load_existing_stats(output_jsonl, id_field=id_field) if resume else (set(), 0)
+        )
+
+        stats = RunStats(
+            total_requested=0,
+            skipped_existing=len(existing_ids),
+            existing_duration_ms=existing_dur_ms,
+        )
+        logger.info(
+            "Continuous mode started -> %s (已存在 %d 条, 累计时长 %s; 按 Ctrl+C 安全停止)",
+            output_jsonl,
+            stats.skipped_existing,
+            _fmt_duration(stats.existing_duration_ms),
+        )
+
+        write_lock = asyncio.Lock()
+        t0 = time.perf_counter()
+        last_log_t = t0
+        processed = 0
+        next_idx = 0
+
+        def _claim_next() -> tuple[str, int]:
+            nonlocal next_idx
+            while True:
+                idx = next_idx
+                next_idx += 1
+                sid = f"{id_prefix}_{idx:06d}"
+                if sid not in existing_ids:
+                    return sid, idx
+
+        mode = "a" if resume else "w"
+        with output_jsonl.open(mode, encoding="utf-8") as fp:
+
+            async def _worker() -> None:
+                nonlocal processed, last_log_t
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                    item_id, idx = _claim_next()
+                    try:
+                        result = await worker_fn(item_id, idx)
+                    except asyncio.CancelledError:
+                        stats.interrupted = True
+                        raise
+                    except Exception as exc:
+                        stats.failed += 1
+                        processed += 1
+                        logger.warning("Item %s failed: %s", item_id, exc)
+                    else:
+                        processed += 1
+                        if result is None:
+                            stats.filtered += 1
+                        else:
+                            dur = result.get("duration_ms")
+                            if isinstance(dur, (int, float)) and dur > 0:
+                                stats.batch_duration_ms += int(dur)
+                            line = json.dumps(result, ensure_ascii=False)
+                            async with write_lock:
+                                fp.write(line + "\n")
+                                fp.flush()
+                            stats.succeeded += 1
+
+                        now = time.perf_counter()
+                        if processed % self.log_every == 0 or (now - last_log_t) >= self.log_interval_s:
+                            last_log_t = now
+                            dt = max(0.01, now - t0)
+                            sample_rate = processed / dt * 60.0
+                            total_saved = stats.skipped_existing + stats.succeeded
+                            if stats.total_duration_ms > 0:
+                                audio_min_per_min = (stats.batch_duration_ms / 60000.0) / (dt / 60.0)
+                                logger.info(
+                                    "[生产进度] 累计 %d 条 (本次 +%d/∞, 过滤=%d, 失败=%d) | 累计时长 %s (本次 +%s) | 速率 %.1f条/min (%.1fmin音频/min)",
+                                    total_saved,
+                                    stats.succeeded,
+                                    stats.filtered,
+                                    stats.failed,
+                                    _fmt_duration(stats.total_duration_ms),
+                                    _fmt_duration(stats.batch_duration_ms),
+                                    sample_rate,
+                                    audio_min_per_min,
+                                )
+                            else:
+                                logger.info(
+                                    "[生产进度] 累计 %d 条 (本次 +%d/∞, 过滤=%d, 失败=%d) | 速率 %.1f条/min",
+                                    total_saved,
+                                    stats.succeeded,
+                                    stats.filtered,
+                                    stats.failed,
+                                    sample_rate,
+                                )
+
+            tasks = [asyncio.create_task(_worker()) for _ in range(self.concurrency)]
+            try:
+                await asyncio.gather(*tasks)
+            except asyncio.CancelledError:
+                stats.interrupted = True
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+            if stop_event is not None and stop_event.is_set():
+                stats.interrupted = True
+
+        stats.elapsed_s = round(time.perf_counter() - t0, 3)
+        total_saved = stats.skipped_existing + stats.succeeded
+        dur_part = f" | 累计时长 {_fmt_duration(stats.total_duration_ms)}" if stats.total_duration_ms > 0 else ""
+        logger.info(
+            "Continuous run stopped in %.2fs: 累计=%d条 (本次 ok=%d, skipped=%d, filtered=%d, failed=%d)%s -> %s",
+            stats.elapsed_s,
+            total_saved,
+            stats.succeeded,
+            stats.skipped_existing,
+            stats.filtered,
+            stats.failed,
+            dur_part,
+            output_jsonl,
+        )
+        return stats
