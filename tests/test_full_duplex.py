@@ -533,6 +533,8 @@ class TestFullDuplexPipeline(unittest.TestCase):
 
         cfg = FullDuplexConfig()
         p_zh = sample_plan(5, "bc_zh", cfg, forced_pattern="assistant_backchannel", forced_language="zh")
+        p_zh.backchannel_count = 2
+        p_zh.backchannel_turn_mode = "early_turn"
         raw_zh = [
             {
                 "turn_id": 1,
@@ -559,16 +561,17 @@ class TestFullDuplexPipeline(unittest.TestCase):
         self.assertNotEqual(bcs_zh[1].text, bcs_zh[0].text)
         for bc in bcs_zh:
             self.assertTrue(_is_valid_short_backchannel(bc.text, "zh"), f"Too long ZH backchannel: {bc.text}")
-        # Overlapping trigger ratios should be spread apart
-        self.assertGreaterEqual(bcs_zh[1].trigger_ratio - bcs_zh[0].trigger_ratio, 0.25)
+        self.assertGreaterEqual(bcs_zh[1].trigger_ratio - bcs_zh[0].trigger_ratio, 0.14)
 
         p_en = sample_plan(6, "bc_en", cfg, forced_pattern="assistant_backchannel", forced_language="en")
+        p_en.backchannel_count = 2
+        p_en.backchannel_turn_mode = "early_turn"
         raw_en = [
             {
                 "turn_id": 1,
                 "speaker": "user",
                 "event_type": "assistant_backchannel",
-                "text": "I have been working overtime all week and just want a lighthearted comedy movie to unwind tonight.",
+                "text": "I have been working overtime all week and just want a lighthearted comedy movie to unwind tonight with some snacks.",
                 "backchannels": [
                     {"speaker": "assistant", "text": "mm-hmm", "trigger_ratio": 0.30},
                     {"speaker": "assistant", "text": "that sounds really exhausting for you", "trigger_ratio": 0.65},
@@ -584,6 +587,67 @@ class TestFullDuplexPipeline(unittest.TestCase):
         norm_en = _normalize_turns(raw_en, p_en)
         for bc in norm_en[0].backchannels:
             self.assertTrue(_is_valid_short_backchannel(bc.text, "en"), f"Too long EN backchannel: {bc.text}")
+
+    def test_backchannel_count_timing_and_turn_diversity(self) -> None:
+        from datagen.tasks.full_duplex.planner import sample_plan
+        from datagen.tasks.full_duplex.script_gen import _is_valid_short_backchannel, _normalize_turns
+
+        cfg = FullDuplexConfig()
+        long_zh_turns = [
+            {
+                "turn_id": 1,
+                "speaker": "user",
+                "event_type": "normal",
+                "text": "这周末我想带家人去郊外露营两天，顺便爬爬山放松一下，但之前没怎么准备过户外装备，不知道该先买哪些东西。",
+            },
+            {
+                "turn_id": 2,
+                "speaker": "assistant",
+                "event_type": "user_backchannel",
+                "text": "第一次露营建议先准备三件核心装备：第一是双层防雨帐篷和防潮垫，第二是适合夜间温差的睡袋，第三是便携营地灯和卡式炉，这样过夜会舒服很多。",
+                "backchannels": [{"speaker": "user", "text": "嗯", "trigger_ratio": 0.45}],
+            },
+            {
+                "turn_id": 3,
+                "speaker": "user",
+                "event_type": "normal",
+                "text": "那食材和饮用水大概需要按什么标准带，晚上山里会不会特别冷，需要多准备厚外套吗？",
+            },
+            {
+                "turn_id": 4,
+                "speaker": "assistant",
+                "event_type": "normal",
+                "text": "山区夜晚通常比市区低八到十度，每人最好备一件防风抓绒衣或轻羽绒，饮用水按每人每天三升准备，食材选提前腌好的半成品最省心也最安全。",
+            },
+        ]
+
+        seen_counts: set[int] = set()
+        seen_ratios: list[float] = []
+        seen_turn_ids: set[tuple[int, ...]] = set()
+        for i in range(80):
+            p = sample_plan(i, f"ubc_{i:03d}", cfg, forced_pattern="user_backchannel", forced_language="zh")
+            norm = _normalize_turns(long_zh_turns, p)
+            bc_turns = [t for t in norm if t.backchannels]
+            self.assertGreaterEqual(len(bc_turns), 1)
+            seen_turn_ids.add(tuple(t.turn_id for t in bc_turns))
+            for t in bc_turns:
+                seen_counts.add(len(t.backchannels))
+                for k, bc in enumerate(t.backchannels):
+                    self.assertTrue(_is_valid_short_backchannel(bc.text, "zh"))
+                    seen_ratios.append(bc.trigger_ratio)
+                    if k > 0:
+                        self.assertGreaterEqual(bc.trigger_ratio - t.backchannels[k - 1].trigger_ratio, 0.139)
+
+        # Must cover 1, 2, 3, and 4 backchannels (breaking the "always 2" shortcut)
+        self.assertEqual(seen_counts, {1, 2, 3, 4})
+        # Must cover early (<0.30), middle (0.35..0.65), and late (>0.70) timings
+        self.assertTrue(any(r <= 0.30 for r in seen_ratios))
+        self.assertTrue(any(0.35 <= r <= 0.65 for r in seen_ratios))
+        self.assertTrue(any(r >= 0.70 for r in seen_ratios))
+        # Must cover Turn 2 only, Turn 4 only, AND both Turn 2 & Turn 4
+        self.assertIn((2,), seen_turn_ids)
+        self.assertIn((4,), seen_turn_ids)
+        self.assertIn((2, 4), seen_turn_ids)
 
 
 if __name__ == "__main__":

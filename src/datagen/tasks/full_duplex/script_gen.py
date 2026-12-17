@@ -73,14 +73,14 @@ def _normalize_speaker(raw_speaker: Any, fallback_idx: int) -> str:
     return "user" if fallback_idx % 2 == 1 else "assistant"
 
 
-def _clamp_ratio(val: Any, default: float = 0.5) -> float:
+def _clamp_ratio(val: Any, default: float = 0.5, lo: float = 0.08, hi: float = 0.90) -> float:
     try:
         r = float(val)
     except (TypeError, ValueError):
         return default
     if 1.0 < r <= 100.0:
         r /= 100.0
-    return round(max(0.15, min(0.85, r)), 2)
+    return round(max(lo, min(hi, r)), 2)
 
 
 def _normalize_event_type(raw_ev: Any, speaker: str, plan: DialoguePlan) -> str:
@@ -289,31 +289,115 @@ def _is_valid_short_backchannel(text: str, language: str) -> bool:
     return 1 <= len(core) <= 3
 
 
+def _max_backchannels_for_text(text: str, language: str) -> int:
+    """Estimate maximum natural backchannels that fit comfortably inside a turn's utterance length."""
+    if language == "en":
+        n_words = len(_EN_WORD_RE.findall(text))
+        if n_words < 10:
+            return 1
+        if n_words < 18:
+            return 2
+        if n_words < 26:
+            return 3
+        return 4
+    n_chars = len(_BC_PUNCT_RE.sub("", text))
+    if n_chars < 16:
+        return 1
+    if n_chars < 26:
+        return 2
+    if n_chars < 40:
+        return 3
+    return 4
+
+
+def _sample_diverse_backchannel_ratios(count: int, rng: random.Random) -> list[float]:
+    """Sample diverse non-overlapping trigger ratios across [0.09, 0.89] (early/mid/late/wide/clustered)."""
+    count = max(1, min(4, count))
+    if count == 1:
+        zone = rng.choice(["early", "middle", "late"])
+        if zone == "early":
+            ratios = [rng.uniform(0.10, 0.30)]
+        elif zone == "middle":
+            ratios = [rng.uniform(0.35, 0.65)]
+        else:
+            ratios = [rng.uniform(0.68, 0.88)]
+    elif count == 2:
+        profile = rng.choice(["wide", "early_pair", "late_pair", "mid_spread"])
+        if profile == "wide":
+            ratios = [rng.uniform(0.10, 0.28), rng.uniform(0.70, 0.88)]
+        elif profile == "early_pair":
+            ratios = [rng.uniform(0.10, 0.24), rng.uniform(0.38, 0.54)]
+        elif profile == "late_pair":
+            ratios = [rng.uniform(0.45, 0.60), rng.uniform(0.73, 0.88)]
+        else:
+            ratios = [rng.uniform(0.24, 0.42), rng.uniform(0.56, 0.76)]
+    elif count == 3:
+        profile = rng.choice(["full_span", "front_loaded", "back_loaded"])
+        if profile == "full_span":
+            ratios = [rng.uniform(0.10, 0.23), rng.uniform(0.41, 0.58), rng.uniform(0.74, 0.88)]
+        elif profile == "front_loaded":
+            ratios = [rng.uniform(0.10, 0.20), rng.uniform(0.34, 0.46), rng.uniform(0.60, 0.78)]
+        else:
+            ratios = [rng.uniform(0.20, 0.34), rng.uniform(0.48, 0.62), rng.uniform(0.76, 0.89)]
+    else:
+        ratios = [
+            rng.uniform(0.09, 0.18),
+            rng.uniform(0.31, 0.42),
+            rng.uniform(0.54, 0.66),
+            rng.uniform(0.77, 0.89),
+        ]
+
+    ratios.sort()
+    # Guarantee minimum separation >= 0.14 and valid [0.09, 0.89] bounds
+    out: list[float] = []
+    for r in ratios:
+        if out and r - out[-1] < 0.14:
+            r = out[-1] + 0.14
+        out.append(round(max(0.09, min(0.89, r)), 2))
+    return out
+
+
 def _enforce_short_backchannels(
     backchannels: list[BackchannelSpec],
     language: str,
     rng: random.Random,
+    *,
+    turn_text: str = "",
+    listener_speaker: str | None = None,
+    target_count: int | None = None,
 ) -> list[BackchannelSpec]:
-    if not backchannels:
-        return backchannels
-    capped = backchannels[:2]
-    used_texts: set[str] = set()
-    repaired: list[BackchannelSpec] = []
-    for bc in capped:
-        txt = bc.text.strip()
-        if not _is_valid_short_backchannel(txt, language):
-            pool = BACKCHANNEL_POOL[language].get(bc.speaker, BACKCHANNEL_POOL[language]["assistant"])
-            candidates = [c for c in pool if c not in used_texts] or pool
-            txt = rng.choice(candidates)
-        used_texts.add(txt)
-        repaired.append(BackchannelSpec(speaker=bc.speaker, text=txt, trigger_ratio=bc.trigger_ratio))
+    if not backchannels and not target_count:
+        return []
+    spk = listener_speaker or (backchannels[0].speaker if backchannels else "assistant")
+    pool = BACKCHANNEL_POOL[language].get(spk, BACKCHANNEL_POOL[language]["assistant"])
 
-    if len(repaired) == 2:
-        repaired.sort(key=lambda x: x.trigger_ratio)
-        if repaired[1].trigger_ratio - repaired[0].trigger_ratio < 0.25:
-            repaired[0].trigger_ratio = 0.32
-            repaired[1].trigger_ratio = 0.68
-    return repaired
+    max_allowed = _max_backchannels_for_text(turn_text, language) if turn_text else 4
+    desired = target_count if target_count is not None else len(backchannels)
+    desired = max(1, min(4, desired, max_allowed))
+
+    cleaned_texts: list[str] = []
+    for bc in backchannels:
+        txt = bc.text.strip()
+        if _is_valid_short_backchannel(txt, language):
+            if not cleaned_texts or cleaned_texts[-1] != txt:
+                cleaned_texts.append(txt)
+        else:
+            prev = cleaned_texts[-1] if cleaned_texts else None
+            candidates = [c for c in pool if c != prev and c not in cleaned_texts] or [c for c in pool if c != prev] or pool
+            cleaned_texts.append(rng.choice(candidates))
+
+    if len(cleaned_texts) > desired:
+        cleaned_texts = cleaned_texts[:desired]
+    while len(cleaned_texts) < desired:
+        prev = cleaned_texts[-1] if cleaned_texts else None
+        candidates = [c for c in pool if c != prev and c not in cleaned_texts] or [c for c in pool if c != prev] or pool
+        cleaned_texts.append(rng.choice(candidates))
+
+    ratios = _sample_diverse_backchannel_ratios(len(cleaned_texts), rng)
+    return [
+        BackchannelSpec(speaker=spk, text=txt, trigger_ratio=ratio)  # type: ignore[arg-type]
+        for txt, ratio in zip(cleaned_texts, ratios)
+    ]
 
 
 def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> list[TurnSpec]:
@@ -339,15 +423,22 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
             mid = max(2, len(turn.text) // 2)
             turn.hesitation_parts = [turn.text[:mid].strip(), turn.text[mid:].strip()]
 
-        # Ensure backchannel turns actually carry a language-matched short backchannel (<=3 ZH chars / <=2 EN words)
+        # Ensure backchannel turns carry valid short backchannels with diverse counts & timings
         if turn.event_type == "user_backchannel" and not turn.backchannels:
             bc_text = rng.choice(BACKCHANNEL_POOL[plan.language]["user"])
             turn.backchannels = [BackchannelSpec(speaker="user", text=bc_text, trigger_ratio=0.5)]
         elif turn.event_type == "assistant_backchannel" and not turn.backchannels:
             bc_text = rng.choice(BACKCHANNEL_POOL[plan.language]["assistant"])
             turn.backchannels = [BackchannelSpec(speaker="assistant", text=bc_text, trigger_ratio=0.5)]
-        if turn.backchannels:
-            turn.backchannels = _enforce_short_backchannels(turn.backchannels, plan.language, rng)
+        if turn.backchannels and plan.pattern not in ("user_backchannel", "assistant_backchannel"):
+            listener = "user" if turn.speaker == "assistant" else "assistant"
+            turn.backchannels = _enforce_short_backchannels(
+                turn.backchannels,
+                plan.language,
+                rng,
+                turn_text=turn.text,
+                listener_speaker=listener,
+            )
 
         if turn.event_type == "noise_interference":
             turn.inject_noise = True
@@ -443,6 +534,51 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
                         for k, txt in enumerate(chosen)
                     ]
                     break
+
+    # Enforce diverse backchannel count (1~4), timing (early/mid/late/wide), and turn position
+    # so models cannot learn spurious shortcuts like "always 2 backchannels in the middle of Turn 2".
+    if plan.pattern in ("user_backchannel", "assistant_backchannel"):
+        host_speaker = "assistant" if plan.pattern == "user_backchannel" else "user"
+        listener_speaker = "user" if plan.pattern == "user_backchannel" else "assistant"
+        bc_event = plan.pattern
+        host_turns = [t for t in turns if t.speaker == host_speaker]
+
+        if host_turns:
+            if plan.backchannel_turn_mode == "multi_turn" and len(host_turns) >= 2:
+                selected = [host_turns[0], host_turns[-1]]
+                for sel in selected:
+                    sel.event_type = bc_event  # type: ignore[assignment]
+                    sub_count = rng.choices([1, 2, 3], weights=[0.45, 0.35, 0.20], k=1)[0]
+                    sel.backchannels = _enforce_short_backchannels(
+                        sel.backchannels,
+                        plan.language,
+                        rng,
+                        turn_text=sel.text,
+                        listener_speaker=listener_speaker,
+                        target_count=sub_count,
+                    )
+            else:
+                if plan.backchannel_turn_mode == "late_turn" and len(host_turns) >= 2:
+                    preferred = host_turns[-1]
+                    if _max_backchannels_for_text(preferred.text, plan.language) < min(2, plan.backchannel_count):
+                        preferred = max(host_turns, key=lambda t: len(t.text))
+                else:
+                    existing = [t for t in host_turns if t.backchannels]
+                    preferred = existing[0] if existing else host_turns[0]
+                for t in host_turns:
+                    if t is not preferred and t.backchannels:
+                        t.backchannels = []
+                        if t.event_type == bc_event:
+                            t.event_type = "normal"
+                preferred.event_type = bc_event  # type: ignore[assignment]
+                preferred.backchannels = _enforce_short_backchannels(
+                    preferred.backchannels,
+                    plan.language,
+                    rng,
+                    turn_text=preferred.text,
+                    listener_speaker=listener_speaker,
+                    target_count=plan.backchannel_count,
+                )
 
     # For noise_interference, the LLM prompt intentionally omits noise instructions so the dialogue
     # text stays 100% pure & natural; attach the noise injection trigger programmatically here.

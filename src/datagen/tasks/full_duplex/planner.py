@@ -209,6 +209,8 @@ class DialoguePlan:
     bystander_emotion_label: str = ""
     bystander_emotion_instruct: str = ""
     bystander_count: int = 1
+    backchannel_count: int = 1
+    backchannel_turn_mode: Literal["early_turn", "late_turn", "multi_turn"] = "early_turn"
 
 
 def sample_plan(
@@ -245,6 +247,10 @@ def sample_plan(
     bg_scenario, bg_persona, _ = rng.choice(bg_pool)
     bg_emo_id, bg_emo_label, bg_emo_instruct = rng.choice(emo_pool)
     bg_count = rng.choice([1, 2])
+    bc_count = rng.choices([1, 2, 3, 4], weights=[0.40, 0.30, 0.20, 0.10], k=1)[0]
+    bc_turn_mode: Literal["early_turn", "late_turn", "multi_turn"] = rng.choices(
+        ["early_turn", "late_turn", "multi_turn"], weights=[0.50, 0.30, 0.20], k=1
+    )[0]  # type: ignore[assignment]
     planned_events = list(PATTERN_EVENTS[pattern])
 
     return DialoguePlan(
@@ -266,6 +272,8 @@ def sample_plan(
         bystander_emotion_label=bg_emo_label,
         bystander_emotion_instruct=bg_emo_instruct,
         bystander_count=bg_count,
+        backchannel_count=bc_count,
+        backchannel_turn_mode=bc_turn_mode,
     )
 
 
@@ -319,7 +327,47 @@ def build_script_messages(plan: DialoguePlan) -> list[dict[str, str]]:
     return _build_zh_messages(plan)
 
 
-def _pattern_rule_zh(pattern: PatternType) -> str:
+def _pattern_rule_zh(plan: DialoguePlan) -> str:
+    pattern = plan.pattern
+    bc_n = plan.backchannel_count
+    bc_len_zh = "55~85字" if bc_n >= 3 else "35~55字"
+    if plan.backchannel_turn_mode == "late_turn":
+        user_bc_rule = (
+            f"生成 4 轮对话：第 1~2 轮正常简短问答（event_type='normal'）；第 3 轮 user 追问细节；"
+            f"第 4 轮 assistant 做较完整的详细说明（{bc_len_zh}），设 event_type='user_backchannel'，"
+            f"并在该轮 backchannels 字段填 {bc_n} 条极简 user 附和（每条严格不超过 3 个汉字，如“嗯”“嗯嗯”“对”“明白”“好的”“了解”，"
+            f"trigger_ratio 分布在 0.12~0.88 之间不要都挤在中间），assistant 不停顿完整说完。"
+        )
+        asst_bc_rule = (
+            f"生成 4 轮对话：第 1~2 轮正常简短问答（event_type='normal'）；"
+            f"第 3 轮 user 做较长口语叙述（{bc_len_zh}），设 event_type='assistant_backchannel'，"
+            f"并在该轮 backchannels 字段填 {bc_n} 条极简 assistant 倾听附和（每条严格不超过 3 个汉字，仅限“嗯”“嗯嗯”“好的”“明白”“了解”“收到”“哦哦”等短促附和词，绝不说完整短句，"
+            f"trigger_ratio 分布在 0.12~0.88 之间不要都挤在中间）；第 4 轮 assistant 正式给出完整回应。"
+        )
+    elif plan.backchannel_turn_mode == "multi_turn":
+        user_bc_rule = (
+            f"生成 4 轮对话：第 2 轮和第 4 轮 assistant 均做较完整的说明（每轮 35~65字），两轮都设 event_type='user_backchannel'，"
+            f"并各自在 backchannels 字段填 1~{min(3, max(2, bc_n))} 条极简 user 附和（两轮次数可不同，每条严格不超过 3 个汉字，trigger_ratio 分布在 0.12~0.88 之间），"
+            f"注意 assistant 全程不停顿完整说完。"
+        )
+        asst_bc_rule = (
+            f"生成 4 轮对话：第 1 轮和第 3 轮 user 均做较长口语叙述（每轮 35~65字），两轮都设 event_type='assistant_backchannel'，"
+            f"并各自在 backchannels 字段填 1~{min(3, max(2, bc_n))} 条极简 assistant 倾听附和（两轮次数可不同，每条严格不超过 3 个汉字，仅限“嗯”“嗯嗯”“好的”“明白”“了解”“收到”“哦哦”，绝不说完整短句，trigger_ratio 分布在 0.12~0.88 之间）；"
+            f"第 2 轮和第 4 轮 assistant 分别给出完整回应。"
+        )
+    else:
+        user_bc_rule = (
+            f"生成 3~4 轮对话：第 2 轮 assistant 做较完整的说明（{bc_len_zh}），设 event_type='user_backchannel'，"
+            f"并在该轮 backchannels 字段填 {bc_n} 条极简 user 附和（每条严格不超过 3 个汉字，如“嗯”“嗯嗯”“对”“明白”“好的”“了解”，"
+            f"trigger_ratio 分布在 0.12~0.88 之间、前中后段均可不要都挤在中间），"
+            f"注意 assistant 不能停顿，要完整把整段话说完。"
+        )
+        asst_bc_rule = (
+            f"生成 3~4 轮对话：第 1 轮 user 做较长口语叙述（{bc_len_zh}），设 event_type='assistant_backchannel'，"
+            f"并在该轮 backchannels 字段填 {bc_n} 条极简 assistant 倾听附和（每条严格不超过 3 个汉字，仅限“嗯”“嗯嗯”“好的”“明白”“了解”“收到”“哦哦”等短促附和词，绝不能说完整短句以免打扰用户，"
+            f"trigger_ratio 分布在 0.12~0.88 之间、前中后段均可不要都挤在中间）；"
+            f"第 2 轮 assistant 再正式给出完整回应。"
+        )
     rules: dict[PatternType, str] = {
         "low_latency_turn": (
             "生成 4 轮流畅、简洁、口语化的正常对话（user 与 assistant 交替），"
@@ -349,11 +397,7 @@ def _pattern_rule_zh(pattern: PatternType) -> str:
             "第 3 轮 user 设 event_type='barge_in_stop'，直接叫停（如“停一下不用念了”“好了我知道了”）；"
             "第 4 轮 assistant 极简确认停止（5~10字）。"
         ),
-        "user_backchannel": (
-            "生成 3~4 轮对话：第 2 轮 assistant 做较完整的说明（35~60字），设 event_type='user_backchannel'，"
-            "并在该轮 backchannels 字段填 1~2 条极简 user 附和（每条严格不超过 3 个汉字，如“嗯”“嗯嗯”“对”“明白”“好的”“了解”，格式 {\"speaker\":\"user\",\"text\":\"嗯\",\"trigger_ratio\":0.45}），"
-            "注意 assistant 不能停顿，要完整把整段话说完。"
-        ),
+        "user_backchannel": user_bc_rule,
         "noise_interference": (
             "生成 4 轮自然流畅的日常对话（user 与 assistant 交替，每轮都设 event_type='normal'）："
             "第 1 轮 user 围绕主场景提出清晰需求；第 2 轮 assistant 给出内容充实、条理清晰的完整回答（35~55字），"
@@ -374,11 +418,7 @@ def _pattern_rule_zh(pattern: PatternType) -> str:
             "（格式：[{\"text\":\"<旁人自然台词>\",\"trigger_ratio\":0.28,\"speaker_idx\":1}]，多人时 speaker_idx 用 1 和 2 区分），"
             "assistant 台词必须完全只围绕用户的问题自然说完，严禁提及旁人、背景人声或“不受干扰/继续说完”等字眼；第 3~4 轮正常收尾。"
         ),
-        "assistant_backchannel": (
-            "生成 2~4 轮对话：第 1 轮 user 做较长口语叙述（35~65字），设 event_type='assistant_backchannel'，"
-            "并在该轮 backchannels 字段填 1~2 条极简 assistant 倾听附和（每条严格不超过 3 个汉字，仅限“嗯”“嗯嗯”“好的”“明白”“了解”“收到”“哦哦”等短促附和词，绝不能说完整短句以免打扰用户，格式 {\"speaker\":\"assistant\",\"text\":\"嗯嗯\",\"trigger_ratio\":0.45}）；"
-            "第 2 轮 assistant 再正式给出完整回应。"
-        ),
+        "assistant_backchannel": asst_bc_rule,
         "double_start": (
             "生成 5 轮对话：前 2 轮正常完成一个小任务；第 3 轮 assistant（event_type='double_start'）主动开口追问，"
             "第 4 轮 user（event_type='double_start'）几乎同时开口提出新要求（后续音频渲染时助手会礼让闭嘴）；"
@@ -405,7 +445,7 @@ def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "  normal | user_hesitation | barge_in_correction | barge_in_pivot | barge_in_stop | "
         "user_backchannel | noise_interference | bystander_during_user | bystander_during_assistant | assistant_backchannel | double_start\n"
         "可选字段（不需要时直接省略，不要填 null）：spoken_prefix, unspoken_suffix, "
-        "hesitation_parts (长度为2的字符串列表), backchannels (列表，元素含 speaker, text, trigger_ratio 介于 0.2~0.8), "
+        "hesitation_parts (长度为2的字符串列表), backchannels (列表，元素含 speaker, text, trigger_ratio 介于 0.1~0.88), "
         "background_speeches (列表，元素含 text, trigger_ratio 介于 0.1~0.8, speaker_idx 1或2), "
         "inject_noise (bool), noise_trigger_ratio (float 介于 0.2~0.8)。"
     )
@@ -428,13 +468,51 @@ def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         f"用户当前情绪与语气：{plan.user_emotion_label}（{plan.user_emotion_instruct}，请在台词用词和口吻中自然体现这种情绪，避免套话，尽量构造具体的生活细节）\n"
         f"助手人设：{plan.assistant_persona}\n"
         f"{bg_block}"
-        f"具体编排要求：{_pattern_rule_zh(plan.pattern)}\n"
+        f"具体编排要求：{_pattern_rule_zh(plan)}\n"
         "请直接输出 JSON："
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
-def _pattern_rule_en(pattern: PatternType) -> str:
+def _pattern_rule_en(plan: DialoguePlan) -> str:
+    pattern = plan.pattern
+    bc_n = plan.backchannel_count
+    bc_len_en = "38-58 words" if bc_n >= 3 else "22-38 words"
+    if plan.backchannel_turn_mode == "late_turn":
+        user_bc_rule = (
+            f"Generate 4 turns: Turns 1-2 are a brief normal exchange (event_type='normal'); Turn 3 user asks a follow-up; "
+            f"Turn 4 assistant gives a thorough explanation ({bc_len_en}) with event_type='user_backchannel' "
+            f"and {bc_n} ultra-short user backchannel(s) in `backchannels` (STRICTLY 1-2 words max like 'uh-huh', 'yeah', 'right', 'got it'; "
+            f"vary trigger_ratio across 0.12-0.88 instead of clustering in the middle). Assistant finishes uninterrupted."
+        )
+        asst_bc_rule = (
+            f"Generate 4 turns: Turns 1-2 are a brief normal exchange (event_type='normal'); "
+            f"Turn 3 user gives a longer spoken narration ({bc_len_en}) with event_type='assistant_backchannel' "
+            f"and {bc_n} ultra-short assistant backchannel(s) (STRICTLY 1-2 words max like 'mm-hmm', 'uh-huh', 'got it', 'okay', 'I see'—NEVER full phrases; "
+            f"vary trigger_ratio across 0.12-0.88); Turn 4 assistant gives a helpful reply."
+        )
+    elif plan.backchannel_turn_mode == "multi_turn":
+        user_bc_rule = (
+            f"Generate 4 turns: BOTH Turn 2 and Turn 4 assistant turns give complete explanations (24-44 words each) with event_type='user_backchannel', "
+            f"each carrying 1-{min(3, max(2, bc_n))} ultra-short user backchannel(s) (different counts across the two turns, STRICTLY 1-2 words max, trigger_ratio varied across 0.12-0.88). "
+            f"Assistant finishes both turns uninterrupted."
+        )
+        asst_bc_rule = (
+            f"Generate 4 turns: BOTH Turn 1 and Turn 3 user turns give longer spoken narrations (24-44 words each) with event_type='assistant_backchannel', "
+            f"each carrying 1-{min(3, max(2, bc_n))} ultra-short assistant backchannel(s) (different counts across the two turns, STRICTLY 1-2 words max like 'mm-hmm', 'got it', 'I see'—NEVER full phrases, trigger_ratio varied across 0.12-0.88); "
+            f"Turns 2 and 4 assistant replies answer naturally."
+        )
+    else:
+        user_bc_rule = (
+            f"Generate 3-4 turns: Turn 2 assistant gives a complete explanation ({bc_len_en}) with event_type='user_backchannel' "
+            f"and {bc_n} ultra-short user backchannel(s) in `backchannels` (STRICTLY 1-2 words max like 'uh-huh', 'yeah', 'right', 'got it', 'mm-hmm'; "
+            f"vary trigger_ratio across 0.12-0.88—early, middle, or late, not always clustered in the middle). Assistant finishes uninterrupted."
+        )
+        asst_bc_rule = (
+            f"Generate 3-4 turns: Turn 1 user gives a longer spoken request ({bc_len_en}) with event_type='assistant_backchannel' "
+            f"and {bc_n} ultra-short assistant backchannel(s) (STRICTLY 1-2 words max such as 'mm-hmm', 'uh-huh', 'got it', 'okay', 'I see'—NEVER full phrases or sentences; "
+            f"vary trigger_ratio across 0.12-0.88—early, middle, or late); Turn 2 assistant gives a helpful reply."
+        )
     rules: dict[PatternType, str] = {
         "low_latency_turn": (
             "Generate 4 concise, natural spoken turns alternating user and assistant, all with event_type='normal'."
@@ -462,11 +540,7 @@ def _pattern_rule_en(pattern: PatternType) -> str:
             "Turn 3 user has event_type='barge_in_stop' telling the assistant to stop; "
             "Turn 4 assistant gives a very brief acknowledgement (2-5 words)."
         ),
-        "user_backchannel": (
-            "Generate 3-4 turns: Turn 2 assistant gives a complete explanation (22-40 words) with event_type='user_backchannel' "
-            "and 1-2 ultra-short user backchannels in `backchannels` (STRICTLY 1-2 words max, e.g. {\"speaker\":\"user\",\"text\":\"uh-huh\",\"trigger_ratio\":0.45}; never phrases or sentences). "
-            "Assistant finishes uninterrupted."
-        ),
+        "user_backchannel": user_bc_rule,
         "noise_interference": (
             "Generate 4 natural, fluent spoken turns alternating user and assistant (all with event_type='normal'): "
             "Turn 1 user asks a clear question about the main scenario; Turn 2 assistant gives a helpful, complete, informative reply (22-38 words) "
@@ -488,11 +562,7 @@ def _pattern_rule_en(pattern: PatternType) -> str:
             "(format: [{\"text\":\"<natural bystander line>\",\"trigger_ratio\":0.28,\"speaker_idx\":1}], use speaker_idx 1 & 2 for two bystanders), "
             "focusing purely on answering the user without ever mentioning bystanders, interference, or continuing unaffected; Turns 3-4 conclude naturally."
         ),
-        "assistant_backchannel": (
-            "Generate 2-4 turns: Turn 1 user gives a longer spoken request (25-45 words) with event_type='assistant_backchannel' "
-            "and 1-2 ultra-short assistant backchannels (STRICTLY 1-2 words max such as 'mm-hmm', 'uh-huh', 'got it', 'okay', 'I see'—NEVER full phrases or sentences so as not to disturb the user, e.g. {\"speaker\":\"assistant\",\"text\":\"mm-hmm\",\"trigger_ratio\":0.45}); "
-            "Turn 2 assistant gives a helpful reply."
-        ),
+        "assistant_backchannel": asst_bc_rule,
         "double_start": (
             "Generate 5 turns: Turns 1-2 finish a quick request; Turn 3 assistant (event_type='double_start') starts a proactive follow-up; "
             "Turn 4 user (event_type='double_start') starts speaking almost simultaneously with a new request (assistant will yield); "
@@ -519,7 +589,7 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "  normal | user_hesitation | barge_in_correction | barge_in_pivot | barge_in_stop | "
         "user_backchannel | noise_interference | bystander_during_user | bystander_during_assistant | assistant_backchannel | double_start\n"
         "Optional fields (omit them when unused; do NOT set them to null): spoken_prefix, unspoken_suffix, "
-        "hesitation_parts (list of 2 strings), backchannels (list of {speaker, text, trigger_ratio in 0.2..0.8}), "
+        "hesitation_parts (list of 2 strings), backchannels (list of {speaker, text, trigger_ratio in 0.1..0.88}), "
         "background_speeches (list of {text, trigger_ratio in 0.1..0.8, speaker_idx 1 or 2}), "
         "inject_noise (bool), noise_trigger_ratio (float in 0.2..0.8)."
     )
@@ -541,7 +611,7 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         f"User emotion & speaking style: {plan.user_emotion_label} ({plan.user_emotion_instruct}; reflect this emotion naturally in phrasing and use concrete, fresh everyday details instead of generic clichés)\n"
         f"Assistant persona: {plan.assistant_persona}\n"
         f"{bg_block}"
-        f"Requirements: {_pattern_rule_en(plan.pattern)}\n"
+        f"Requirements: {_pattern_rule_en(plan)}\n"
         "Output JSON directly:"
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]

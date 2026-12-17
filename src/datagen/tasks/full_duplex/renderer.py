@@ -412,15 +412,25 @@ class FullDuplexRenderer:
                 )
             )
 
-            # Overlay non-interrupting backchannels on the listener track
-            for bc_idx, bc in enumerate(turn.backchannels):
+            # Overlay non-interrupting backchannels on the listener track (sorted, non-overlapping, within turn)
+            prev_bc_end_ms = -1
+            ordered_bcs = sorted(enumerate(turn.backchannels), key=lambda pair: pair[1].trigger_ratio)
+            for out_idx, (bc_idx, bc) in enumerate(ordered_bcs):
                 bc_buf, bc_prov = clips[f"turn_{turn.turn_id}_bc_{bc_idx}"]
                 bc_voice = user_voice if bc.speaker == "user" else asst_voice
                 bc_start = t0 + int(turn_dur * bc.trigger_ratio)
+                if prev_bc_end_ms >= 0:
+                    bc_start = max(bc_start, prev_bc_end_ms + rng.randint(180, 420))
+                if out_idx == 0:
+                    bc_start = min(bc_start, max(t0 + 100, t1 - 240))
+                elif bc_start >= t1 - 220:
+                    # Skip overflowing trailing clip if the actual synthesized turn turned out shorter than expected
+                    continue
                 bc_gain = rng.uniform(*ac.backchannel_gain_db)
                 b0, b1 = timeline.add_clip(
                     bc.speaker, bc_buf.samples, start_ms=bc_start, gain_db=bc_gain
                 )
+                prev_bc_end_ms = b1
                 events.append(
                     RenderedEvent(
                         turn_id=turn.turn_id,

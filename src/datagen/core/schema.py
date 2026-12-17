@@ -72,7 +72,7 @@ class BackchannelSpec(BaseModel):
 
     speaker: Literal["user", "assistant"]
     text: str
-    trigger_ratio: float = Field(default=0.5, ge=0.15, le=0.85)
+    trigger_ratio: float = Field(default=0.5, ge=0.08, le=0.90)
 
 
 class BackgroundSpeechSpec(BaseModel):
