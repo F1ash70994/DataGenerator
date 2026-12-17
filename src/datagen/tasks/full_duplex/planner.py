@@ -247,7 +247,7 @@ def sample_plan(
     bg_scenario, bg_persona, _ = rng.choice(bg_pool)
     bg_emo_id, bg_emo_label, bg_emo_instruct = rng.choice(emo_pool)
     bg_count = rng.choice([1, 2])
-    bc_count = rng.choices([1, 2, 3, 4], weights=[0.40, 0.30, 0.20, 0.10], k=1)[0]
+    bc_count = rng.choices([1, 2, 3, 4], weights=[0.25, 0.30, 0.27, 0.18], k=1)[0]
     bc_turn_mode: Literal["early_turn", "late_turn", "multi_turn"] = rng.choices(
         ["early_turn", "late_turn", "multi_turn"], weights=[0.50, 0.30, 0.20], k=1
     )[0]  # type: ignore[assignment]
@@ -330,7 +330,12 @@ def build_script_messages(plan: DialoguePlan) -> list[dict[str, str]]:
 def _pattern_rule_zh(plan: DialoguePlan) -> str:
     pattern = plan.pattern
     bc_n = plan.backchannel_count
-    bc_len_zh = "55~85字" if bc_n >= 3 else "35~55字"
+    if bc_n >= 3:
+        bc_len_zh = "65~95字（内容详实、分点多说两三句）"
+    elif bc_n == 2:
+        bc_len_zh = "45~65字（内容充实、至少两三句）"
+    else:
+        bc_len_zh = "28~45字"
     if plan.backchannel_turn_mode == "late_turn":
         user_bc_rule = (
             f"生成 4 轮对话：第 1~2 轮正常简短问答（event_type='normal'）；第 3 轮 user 追问细节；"
@@ -477,7 +482,12 @@ def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
 def _pattern_rule_en(plan: DialoguePlan) -> str:
     pattern = plan.pattern
     bc_n = plan.backchannel_count
-    bc_len_en = "38-58 words" if bc_n >= 3 else "22-38 words"
+    if bc_n >= 3:
+        bc_len_en = "42-65 words (detailed, multi-sentence)"
+    elif bc_n == 2:
+        bc_len_en = "28-45 words"
+    else:
+        bc_len_en = "18-32 words"
     if plan.backchannel_turn_mode == "late_turn":
         user_bc_rule = (
             f"Generate 4 turns: Turns 1-2 are a brief normal exchange (event_type='normal'); Turn 3 user asks a follow-up; "

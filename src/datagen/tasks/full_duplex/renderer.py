@@ -413,37 +413,67 @@ class FullDuplexRenderer:
             )
 
             # Overlay non-interrupting backchannels on the listener track (sorted, non-overlapping, within turn)
-            prev_bc_end_ms = -1
             ordered_bcs = sorted(enumerate(turn.backchannels), key=lambda pair: pair[1].trigger_ratio)
-            for out_idx, (bc_idx, bc) in enumerate(ordered_bcs):
-                bc_buf, bc_prov = clips[f"turn_{turn.turn_id}_bc_{bc_idx}"]
-                bc_voice = user_voice if bc.speaker == "user" else asst_voice
-                bc_start = t0 + int(turn_dur * bc.trigger_ratio)
-                if prev_bc_end_ms >= 0:
-                    bc_start = max(bc_start, prev_bc_end_ms + rng.randint(180, 420))
-                if out_idx == 0:
-                    bc_start = min(bc_start, max(t0 + 100, t1 - 240))
-                elif bc_start >= t1 - 220:
-                    # Skip overflowing trailing clip if the actual synthesized turn turned out shorter than expected
-                    continue
-                bc_gain = rng.uniform(*ac.backchannel_gain_db)
-                b0, b1 = timeline.add_clip(
-                    bc.speaker, bc_buf.samples, start_ms=bc_start, gain_db=bc_gain
-                )
-                prev_bc_end_ms = b1
-                events.append(
-                    RenderedEvent(
-                        turn_id=turn.turn_id,
-                        track=bc.speaker,
-                        event_type=f"{bc.speaker}_backchannel_clip",
-                        start_ms=b0,
-                        end_ms=b1,
-                        full_text=bc.text,
-                        actual_spoken_text=bc.text,
-                        tts_provider=bc_prov,
-                        voice_id=bc_voice.voice_id,
+            if ordered_bcs:
+                win_start = t0 + 100
+                win_end = max(win_start + 120, t1 - 150)
+                min_gap_ms = 140
+                bc_items = []
+                for bc_idx, bc in ordered_bcs:
+                    bc_buf, bc_prov = clips[f"turn_{turn.turn_id}_bc_{bc_idx}"]
+                    bc_dur_ms = max(80, int(len(bc_buf.samples) * 1000 / ac.sample_rate))
+                    bc_items.append((bc, bc_buf, bc_prov, bc_dur_ms))
+
+                # First pass: place at planned trigger_ratio with gentle non-overlap nudging
+                planned_starts: list[int] = []
+                prev_end = -1
+                for bc, _, _, bc_dur_ms in bc_items:
+                    s_ms = t0 + int(turn_dur * bc.trigger_ratio)
+                    if prev_end >= 0:
+                        s_ms = max(s_ms, prev_end + rng.randint(min_gap_ms, 260))
+                    s_ms = max(win_start, s_ms)
+                    planned_starts.append(s_ms)
+                    prev_end = s_ms + bc_dur_ms
+
+                # If the last clip spilled past win_end, repack cleanly inside [win_start, win_end]
+                # whenever the actual audio turn has enough physical space (avoids silently dropping clips).
+                if len(bc_items) > 1 and planned_starts[-1] >= win_end:
+                    avail = win_end - win_start
+                    total_durs = sum(x[3] for x in bc_items[:-1])
+                    if total_durs + (len(bc_items) - 1) * min_gap_ms <= avail:
+                        slack = max(0, avail - total_durs - (len(bc_items) - 1) * min_gap_ms)
+                        step_extra = slack // len(bc_items)
+                        cur = win_start + min(step_extra, rng.randint(0, max(0, step_extra)))
+                        repacked: list[int] = []
+                        for k, (_, _, _, bc_dur_ms) in enumerate(bc_items):
+                            repacked.append(cur)
+                            if k < len(bc_items) - 1:
+                                cur += bc_dur_ms + min_gap_ms + step_extra
+                        planned_starts = repacked
+
+                for out_idx, ((bc, bc_buf, bc_prov, _), bc_start) in enumerate(zip(bc_items, planned_starts)):
+                    if out_idx == 0:
+                        bc_start = min(bc_start, max(win_start, win_end - 80))
+                    elif bc_start >= win_end:
+                        continue
+                    bc_voice = user_voice if bc.speaker == "user" else asst_voice
+                    bc_gain = rng.uniform(*ac.backchannel_gain_db)
+                    b0, b1 = timeline.add_clip(
+                        bc.speaker, bc_buf.samples, start_ms=bc_start, gain_db=bc_gain
                     )
-                )
+                    events.append(
+                        RenderedEvent(
+                            turn_id=turn.turn_id,
+                            track=bc.speaker,
+                            event_type=f"{bc.speaker}_backchannel_clip",
+                            start_ms=b0,
+                            end_ms=b1,
+                            full_text=bc.text,
+                            actual_spoken_text=bc.text,
+                            tts_provider=bc_prov,
+                            voice_id=bc_voice.voice_id,
+                        )
+                    )
 
             # Overlay bystander background speech(es) onto the User microphone channel (Ch0).
             # Assistant ignores bystanders during user turns and does NOT stop during assistant turns.

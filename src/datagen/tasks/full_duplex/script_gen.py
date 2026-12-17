@@ -293,19 +293,19 @@ def _max_backchannels_for_text(text: str, language: str) -> int:
     """Estimate maximum natural backchannels that fit comfortably inside a turn's utterance length."""
     if language == "en":
         n_words = len(_EN_WORD_RE.findall(text))
-        if n_words < 10:
+        if n_words < 7:
             return 1
-        if n_words < 18:
+        if n_words < 13:
             return 2
-        if n_words < 26:
+        if n_words < 20:
             return 3
         return 4
     n_chars = len(_BC_PUNCT_RE.sub("", text))
-    if n_chars < 16:
+    if n_chars < 10:
         return 1
-    if n_chars < 26:
+    if n_chars < 18:
         return 2
-    if n_chars < 40:
+    if n_chars < 28:
         return 3
     return 4
 
@@ -548,7 +548,7 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
                 selected = [host_turns[0], host_turns[-1]]
                 for sel in selected:
                     sel.event_type = bc_event  # type: ignore[assignment]
-                    sub_count = rng.choices([1, 2, 3], weights=[0.45, 0.35, 0.20], k=1)[0]
+                    sub_count = rng.choices([1, 2, 3], weights=[0.35, 0.40, 0.25], k=1)[0]
                     sel.backchannels = _enforce_short_backchannels(
                         sel.backchannels,
                         plan.language,
@@ -560,11 +560,18 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
             else:
                 if plan.backchannel_turn_mode == "late_turn" and len(host_turns) >= 2:
                     preferred = host_turns[-1]
-                    if _max_backchannels_for_text(preferred.text, plan.language) < min(2, plan.backchannel_count):
-                        preferred = max(host_turns, key=lambda t: len(t.text))
                 else:
                     existing = [t for t in host_turns if t.backchannels]
                     preferred = existing[0] if existing else host_turns[0]
+                if (
+                    len(host_turns) >= 2
+                    and _max_backchannels_for_text(preferred.text, plan.language) < plan.backchannel_count
+                ):
+                    longest = max(host_turns, key=lambda t: len(t.text))
+                    if _max_backchannels_for_text(longest.text, plan.language) > _max_backchannels_for_text(
+                        preferred.text, plan.language
+                    ):
+                        preferred = longest
                 for t in host_turns:
                     if t is not preferred and t.backchannels:
                         t.backchannels = []
