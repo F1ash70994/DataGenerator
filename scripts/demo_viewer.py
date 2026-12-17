@@ -4,11 +4,12 @@
 Designed for large datasets (thousands to 100k+ samples / tens to hundreds of hours) over SSH:
   - Byte-offset JSONL index: keeps only lightweight summaries + byte offsets in RAM; single-sample
     details are read in O(1) via seek (tolerates incomplete trailing lines during live generation).
-  - Server-side 5-category / 10-pattern / language / QC / keyword filtering + pagination (50/page)
-    + one-click "随机抽 20 条" sampling (with background MP3 pre-warming of all 20 clips).
-  - Real-time total duration & distribution stats (total hours, ZH/EN hours, per-pattern counts & hours).
-  - Automatic on-the-fly MP3 compression (ffmpeg libmp3lame `-joint_stereo 0` or soundfile MP3)
-    + RAM LRU audio cache + full RFC 7233 HTTP Range (206) + ETag + browser cache.
+  - Server-side 6-category / 12-pattern / language / QC / keyword filtering + pagination (50/page)
+    + one-click "随机抽 20 条" sampling.
+  - Ultra-fast rapid sample switching: AbortController cancels stale detail fetches, explicit
+    `<audio>` teardown cancels abandoned downloads so SSH/HTTP connections never queue up,
+    single-read stdin-piped fast MP3 encoding (`-compression_level 9`, 48k mono / 64k simple-stereo),
+    foreground-prioritized single-flight LRU cache, and explicit loading indicators everywhere.
 
 Run on the server:
   # 1) 查看小时级全双工数据集（若有 configs/voices.local.jsonl 会自动附带音色库页签）
@@ -31,6 +32,7 @@ import math
 import random
 import re
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -87,7 +89,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .view-panel { display: none; flex: 1; min-height: 0; }
   .view-panel.active { display: flex; }
   .layout { display: grid; grid-template-columns: 350px 1fr; flex: 1; min-height: 0; width: 100%; }
-  .sidebar { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; background: var(--panel-2); }
+  .sidebar { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; background: var(--panel-2); position: relative; }
   .stats-banner { padding: 10px 12px; border-bottom: 1px solid var(--border); background: rgba(30,41,59,0.55); display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
   .stats-main { font-weight: 700; color: #f8fafc; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .stats-sub { font-size: 11px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; }
@@ -100,7 +102,8 @@ HTML_PAGE = """<!DOCTYPE html>
   .mode-banner.show { display: flex; }
   .filters select, .filters input, .voice-toolbar select, .voice-toolbar input, .header-select { padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; }
   .filters select, .filters input, .voice-toolbar select, .voice-toolbar input { width: 100%; }
-  .sample-list { overflow-y: auto; flex: 1; padding: 6px; }
+  .sample-list { overflow-y: auto; flex: 1; padding: 6px; transition: opacity 0.12s; }
+  .sample-list.loading { opacity: 0.45; pointer-events: none; }
   .sample-item { padding: 9px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 5px; border: 1px solid transparent; background: rgba(30,41,59,0.55); }
   .sample-item:hover { border-color: var(--border); }
   .sample-item.active { border-color: var(--user); background: rgba(56,189,248,0.14); }
@@ -114,7 +117,9 @@ HTML_PAGE = """<!DOCTYPE html>
   .badge.warn { background: rgba(244,63,94,0.2); color: #fb7185; }
   .badge.user { background: rgba(56,189,248,0.2); color: #7dd3fc; }
   .badge.assistant { background: rgba(167,139,250,0.22); color: #c4b5fd; }
-  .main { overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+  .main-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .main { overflow-y: auto; flex: 1; padding: 20px; display: flex; flex-direction: column; gap: 16px; transition: opacity 0.12s; }
+  .main.loading { opacity: 0.55; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
   .card h2 { margin: 0 0 10px 0; font-size: 14px; color: #f8fafc; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .meta-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; font-size: 12px; }
@@ -123,16 +128,31 @@ HTML_PAGE = """<!DOCTYPE html>
   .kv .v { margin-top: 2px; font-weight: 600; word-break: break-all; }
   .players { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .player-box { background: var(--panel-2); padding: 10px 12px; border-radius: 8px; }
-  .player-box label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .player-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .player-box label { display: block; font-size: 12px; color: var(--muted); margin: 0; }
   audio { width: 100%; height: 36px; }
   .channel-btns { display: flex; gap: 6px; margin-top: 8px; }
-  .btn { padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; cursor: pointer; }
+  .btn { padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
   .btn:hover:not(:disabled) { border-color: #64748b; }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn.active { border-color: var(--user); background: rgba(56,189,248,0.2); color: #7dd3fc; }
   .btn.primary { border-color: rgba(167,139,250,0.6); background: rgba(167,139,250,0.2); color: #e9d5ff; font-weight: 600; }
   .btn.primary:hover:not(:disabled) { background: rgba(167,139,250,0.3); }
   .btn.sm { padding: 4px 8px; font-size: 11px; }
+
+  /* Explicit loading spinners & status indicators */
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(148,163,184,0.35); border-top-color: #38bdf8; border-radius: 50%; animation: spin 0.7s linear infinite; flex-shrink: 0; }
+  .list-loading-bar { display: none; padding: 7px 10px; background: rgba(56,189,248,0.12); border-bottom: 1px solid rgba(56,189,248,0.3); color: #7dd3fc; font-size: 12px; align-items: center; gap: 8px; }
+  .list-loading-bar.show { display: flex; }
+  .detail-loading-toast { display: none; position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 30; background: rgba(15,23,42,0.95); border: 1px solid rgba(56,189,248,0.55); color: #e0f2fe; padding: 8px 14px; border-radius: 999px; font-size: 12px; font-weight: 600; align-items: center; gap: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.45); pointer-events: none; }
+  .detail-loading-toast.show { display: inline-flex; }
+  .audio-status { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(51,65,85,0.65); color: var(--muted); white-space: nowrap; }
+  .audio-status.loading { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+  .audio-status.ready { background: rgba(16,185,129,0.18); color: #34d399; }
+  .audio-status.playing { background: rgba(167,139,250,0.22); color: #ddd6fe; }
+  .audio-status.error { background: rgba(244,63,94,0.2); color: #fb7185; }
+
   .timeline-wrap { position: relative; background: var(--panel-2); border-radius: 8px; padding: 12px; border: 1px solid var(--border); }
   .lane { display: grid; grid-template-columns: 88px 1fr; align-items: center; gap: 10px; margin-bottom: 10px; }
   .lane:last-child { margin-bottom: 0; }
@@ -159,7 +179,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .voice-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
   .voice-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .voice-id { font-size: 15px; font-weight: 700; color: #f8fafc; }
-  .voice-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+  .voice-badges { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .voice-field { background: var(--panel-2); border-radius: 6px; padding: 8px 10px; font-size: 12px; line-height: 1.5; }
   .voice-field .k { color: var(--muted); font-size: 11px; margin-bottom: 2px; }
   .voice-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
@@ -176,7 +196,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <header>
   <div>
     <h1>DataGenerator · Full-Duplex & Voice Bank Inspector</h1>
-    <div class="sub" id="summaryBar">Loading...</div>
+    <div class="sub" id="summaryBar">正在初始化加载...</div>
   </div>
   <div class="header-right">
     <select id="audioFormatSelect" class="header-select" onchange="onAudioFormatChange()" title="切换音频传输模式">
@@ -191,7 +211,7 @@ HTML_PAGE = """<!DOCTYPE html>
         音色库试听 <span class="tab-count" id="voicesCount">0</span>
       </button>
     </div>
-    <button class="btn" onclick="reloadAll(true)">刷新</button>
+    <button class="btn" id="refreshBtn" onclick="reloadAll(true)">刷新</button>
   </div>
 </header>
 
@@ -200,7 +220,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <aside class="sidebar">
       <div class="stats-banner" id="datasetStatsBanner">
         <div class="stats-main">
-          <span id="statsHeadline">总时长: --</span>
+          <span id="statsHeadline">总时长: 加载中...</span>
           <span class="sub" id="statsQcText"></span>
         </div>
         <div class="stats-sub" id="statsLangLine">等待加载统计...</div>
@@ -227,19 +247,24 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
         <input id="searchBox" placeholder="搜索 sample_id / 场景 / 文本..." oninput="onSearchInput()" />
         <div class="filter-row">
-          <button class="btn primary" style="flex:1" onclick="drawRandom20()" title="在当前筛选条件下随机抽取 20 条样本盲听抽检">随机抽 20 条</button>
+          <button class="btn primary" id="random20Btn" style="flex:1" onclick="drawRandom20()" title="在当前筛选条件下随机抽取 20 条样本盲听抽检">随机抽 20 条</button>
           <button class="btn" id="exitRandomBtn" style="display:none" onclick="exitRandomMode()">返回分页</button>
           <button class="btn" onclick="resetDatasetFilters()" title="重置全部筛选条件">重置</button>
         </div>
         <div class="mode-banner" id="randomBanner">
           <span id="randomBannerText">随机抽检模式：20 条</span>
-          <button class="btn sm primary" onclick="drawRandom20()">换一批</button>
+          <button class="btn sm primary" id="redrawRandomBtn" onclick="drawRandom20()">换一批</button>
         </div>
         <div class="pattern-desc" id="patternDescBox"></div>
         <div class="filter-summary">
           <span id="filteredCountText">显示 0 / 0 条</span>
           <span title="键盘快捷键：↑/↓ 切换样本，Space 播放/暂停">↑↓ 切条 · Space 播停</span>
         </div>
+      </div>
+
+      <div class="list-loading-bar" id="listLoadingBar">
+        <span class="spinner"></span>
+        <span id="listLoadingText">正在加载列表...</span>
       </div>
 
       <div class="sample-list" id="sampleList"></div>
@@ -254,9 +279,15 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
     </aside>
 
-    <main class="main" id="detailArea">
-      <div class="card">左侧选择一条样本开始查看时间轴与试听。</div>
-    </main>
+    <div class="main-wrap">
+      <div class="detail-loading-toast" id="detailLoadingToast">
+        <span class="spinner"></span>
+        <span id="detailLoadingText">正在加载样本...</span>
+      </div>
+      <main class="main" id="detailArea">
+        <div class="card">左侧选择一条样本开始查看时间轴与试听。</div>
+      </main>
+    </div>
   </div>
 </div>
 
@@ -419,7 +450,7 @@ let DATASET_STATS = null;
 let DATASET_META = {};
 let LIST_ITEMS = [];
 let LIST_STATE = {
-  mode: "page", // "page" | "random"
+  mode: "page",
   page: 1,
   pageSize: 50,
   totalPages: 1,
@@ -429,6 +460,11 @@ let LIST_STATE = {
 };
 let CURRENT_ID = null;
 let CURRENT_DETAIL = null;
+let DETAIL_CACHE = new Map(); // sample_id -> payload (client-side LRU up to 100)
+let SAMPLE_ABORT = null;
+let LIST_ABORT = null;
+let SWITCH_TIMER = null;
+let AUDIO_ATTACH_TIMER = null;
 let ALL_VOICES = [];
 let VOICES_META = {};
 let AUDIO_MODE = "fast";
@@ -440,6 +476,85 @@ let AUDIO_CTX = null;
 let STEREO_NODE = null;
 let STEREO_GAINS = null;
 let STEREO_MODE = "both";
+
+function setRefreshLoading(busy) {
+  const btn = document.getElementById("refreshBtn");
+  btn.disabled = busy;
+  btn.innerHTML = busy ? `<span class="spinner"></span> 刷新中...` : "刷新";
+}
+
+function setListLoading(busy, text = "正在加载列表...") {
+  const bar = document.getElementById("listLoadingBar");
+  const list = document.getElementById("sampleList");
+  const rBtn = document.getElementById("random20Btn");
+  const rRedraw = document.getElementById("redrawRandomBtn");
+  document.getElementById("listLoadingText").textContent = text;
+  bar.classList.toggle("show", busy);
+  list.classList.toggle("loading", busy);
+  rBtn.disabled = busy;
+  if (rRedraw) rRedraw.disabled = busy;
+  rBtn.innerHTML = busy && LIST_STATE.mode === "random"
+    ? `<span class="spinner"></span> 抽取中...`
+    : "随机抽 20 条";
+}
+
+function setDetailLoading(busy, text = "正在加载样本...") {
+  const toast = document.getElementById("detailLoadingToast");
+  const area = document.getElementById("detailArea");
+  document.getElementById("detailLoadingText").textContent = text;
+  toast.classList.toggle("show", busy);
+  area.classList.toggle("loading", busy);
+}
+
+function setAudioBadge(badgeId, state, text) {
+  const el = document.getElementById(badgeId);
+  if (!el) return;
+  el.className = `audio-status ${state}`;
+  if (state === "loading") {
+    el.innerHTML = `<span class="spinner"></span> ${escapeHtml(text)}`;
+  } else {
+    el.textContent = text;
+  }
+}
+
+function bindAudioStatus(audioEl, badgeId, onReadyOnce = null) {
+  if (!audioEl) return;
+  let firedReady = false;
+  audioEl.addEventListener("loadstart", () => {
+    if (audioEl.getAttribute("src")) setAudioBadge(badgeId, "loading", "音频加载中...");
+  });
+  audioEl.addEventListener("waiting", () => setAudioBadge(badgeId, "loading", "缓冲中..."));
+  audioEl.addEventListener("stalled", () => setAudioBadge(badgeId, "loading", "网络等待中..."));
+  audioEl.addEventListener("seeking", () => setAudioBadge(badgeId, "loading", "跳转缓冲中..."));
+  audioEl.addEventListener("canplay", () => {
+    setAudioBadge(badgeId, audioEl.paused ? "ready" : "playing", audioEl.paused ? "已就绪" : "播放中");
+    if (!firedReady && onReadyOnce) {
+      firedReady = true;
+      onReadyOnce();
+    }
+  });
+  audioEl.addEventListener("playing", () => setAudioBadge(badgeId, "playing", "播放中"));
+  audioEl.addEventListener("pause", () => {
+    if (audioEl.readyState >= 2) setAudioBadge(badgeId, "ready", "已就绪");
+  });
+  audioEl.addEventListener("ended", () => setAudioBadge(badgeId, "ready", "播放完成"));
+  audioEl.addEventListener("error", () => {
+    if (audioEl.getAttribute("src")) setAudioBadge(badgeId, "error", "加载失败");
+  });
+}
+
+function teardownDetailAudios() {
+  // Explicitly cancel in-flight audio HTTP streams BEFORE DOM replacement so the
+  // browser immediately frees its 6-connection pool & SSH tunnel bandwidth!
+  clearTimeout(AUDIO_ATTACH_TIMER);
+  document.querySelectorAll("#detailArea audio").forEach(el => {
+    try {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    } catch (e) {}
+  });
+}
 
 function switchTab(tab) {
   CURRENT_TAB = tab;
@@ -454,7 +569,7 @@ function onAudioFormatChange() {
   AUDIO_MODE = document.getElementById("audioFormatSelect").value;
   renderVoices();
   if (CURRENT_DETAIL) {
-    renderSampleDetail(CURRENT_DETAIL);
+    renderSampleDetail(CURRENT_DETAIL, { immediateAudio: true });
   }
 }
 
@@ -500,7 +615,6 @@ function renderStatsBanner() {
 
 function rebuildPatternFilters() {
   const st = DATASET_STATS || { total_count: 0, total_duration_ms: 0, by_pattern: {}, by_category: {} };
-  const byPat = st.by_pattern || {};
   const byCat = st.by_category || {};
 
   const cSel = document.getElementById("categoryFilter");
@@ -578,41 +692,61 @@ function updatePatternDescBox() {
 }
 
 async function reloadAll(forceRefresh = false) {
-  await Promise.all([loadDatasetOverview(forceRefresh), loadVoices(forceRefresh)]);
-  if (!INITIALIZED_TAB) {
-    INITIALIZED_TAB = true;
-    const totalSamples = (DATASET_STATS && DATASET_STATS.total_count) || 0;
-    if (totalSamples === 0 && ALL_VOICES.length > 0) {
-      switchTab("voices");
+  setRefreshLoading(true);
+  if (forceRefresh) {
+    DETAIL_CACHE.clear();
+  }
+  try {
+    await Promise.all([loadDatasetOverview(forceRefresh), loadVoices(forceRefresh)]);
+    if (!INITIALIZED_TAB) {
+      INITIALIZED_TAB = true;
+      const totalSamples = (DATASET_STATS && DATASET_STATS.total_count) || 0;
+      if (totalSamples === 0 && ALL_VOICES.length > 0) {
+        switchTab("voices");
+      } else {
+        switchTab("dataset");
+      }
     } else {
-      switchTab("dataset");
+      updateSummaryBar();
     }
-  } else {
-    updateSummaryBar();
+  } finally {
+    setRefreshLoading(false);
   }
 }
 
 async function loadDatasetOverview(forceRefresh = false) {
-  const res = await fetch(forceRefresh ? "/api/stats?refresh=1" : "/api/stats");
-  const data = await res.json();
-  DATASET_META = data;
-  DATASET_STATS = data.stats || { total_count: 0, total_duration_ms: 0, by_language: {}, by_pattern: {}, by_category: {} };
-  if (data.encoder) ENCODER_LABEL = data.encoder;
-  document.getElementById("datasetCount").textContent = DATASET_STATS.total_count;
-  renderStatsBanner();
-  rebuildPatternFilters();
+  setListLoading(true, forceRefresh ? "正在重新扫描数据集..." : "正在加载数据集统计...");
+  try {
+    const res = await fetch(forceRefresh ? "/api/stats?refresh=1" : "/api/stats");
+    const data = await res.json();
+    DATASET_META = data;
+    DATASET_STATS = data.stats || { total_count: 0, total_duration_ms: 0, by_language: {}, by_pattern: {}, by_category: {} };
+    if (data.encoder) ENCODER_LABEL = data.encoder;
+    document.getElementById("datasetCount").textContent = DATASET_STATS.total_count;
+    renderStatsBanner();
+    rebuildPatternFilters();
 
-  if (DATASET_STATS.total_count === 0) {
-    LIST_ITEMS = [];
-    renderSampleList();
-    document.getElementById("detailArea").innerHTML =
-      `<div class="card">当前未加载全双工数据集（可用 <code>--dir outputs/run01</code> 启动）。如只需试听参考音色，请切换到右上角「音色库试听」页签。</div>`;
-    return;
+    if (DATASET_STATS.total_count === 0) {
+      LIST_ITEMS = [];
+      renderSampleList();
+      setListLoading(false);
+      document.getElementById("detailArea").innerHTML =
+        `<div class="card">当前未加载全双工数据集（可用 <code>--dir outputs/run01</code> 启动）。如只需试听参考音色，请切换到右上角「音色库试听」页签。</div>`;
+      return;
+    }
+    await fetchSampleList({ autoSelectFirst: !CURRENT_ID, refresh: forceRefresh });
+  } catch (err) {
+    setListLoading(false);
   }
-  await fetchSampleList({ autoSelectFirst: !CURRENT_ID, refresh: forceRefresh });
 }
 
-async function fetchSampleList({ autoSelectFirst = false, refresh = false } = {}) {
+async function fetchSampleList({ autoSelectFirst = false, refresh = false, loadingMsg = null } = {}) {
+  if (LIST_ABORT) LIST_ABORT.abort();
+  LIST_ABORT = new AbortController();
+
+  const msg = loadingMsg || (LIST_STATE.mode === "random" ? "正在随机抽取 20 条..." : "正在加载样本列表...");
+  setListLoading(true, msg);
+
   const params = new URLSearchParams();
   const cf = document.getElementById("categoryFilter").value;
   const pf = document.getElementById("patternFilter").value;
@@ -636,24 +770,30 @@ async function fetchSampleList({ autoSelectFirst = false, refresh = false } = {}
     params.set("page_size", String(LIST_STATE.pageSize));
   }
 
-  const res = await fetch(`/api/samples?${params.toString()}`);
-  const data = await res.json();
-  if (data.cache_token) DATASET_META.cache_token = data.cache_token;
-  LIST_ITEMS = data.items || [];
-  LIST_STATE.totalFiltered = data.total_filtered || 0;
-  LIST_STATE.filteredDurationMs = data.filtered_duration_ms || 0;
-  LIST_STATE.page = data.page || 1;
-  LIST_STATE.totalPages = data.total_pages || 1;
+  try {
+    const res = await fetch(`/api/samples?${params.toString()}`, { signal: LIST_ABORT.signal });
+    const data = await res.json();
+    if (data.cache_token) DATASET_META.cache_token = data.cache_token;
+    LIST_ITEMS = data.items || [];
+    LIST_STATE.totalFiltered = data.total_filtered || 0;
+    LIST_STATE.filteredDurationMs = data.filtered_duration_ms || 0;
+    LIST_STATE.page = data.page || 1;
+    LIST_STATE.totalPages = data.total_pages || 1;
 
-  renderSampleList();
-  updatePagerUI();
+    renderSampleList();
+    updatePagerUI();
+    setListLoading(false);
 
-  if (LIST_ITEMS.length === 0) {
-    return;
-  }
-  const currentStillVisible = CURRENT_ID && LIST_ITEMS.some(item => item.sample_id === CURRENT_ID);
-  if (autoSelectFirst || !currentStillVisible) {
-    await selectSample(LIST_ITEMS[0].sample_id);
+    if (LIST_ITEMS.length === 0) {
+      return;
+    }
+    const currentStillVisible = CURRENT_ID && LIST_ITEMS.some(item => item.sample_id === CURRENT_ID);
+    if (autoSelectFirst || !currentStillVisible) {
+      selectSample(LIST_ITEMS[0].sample_id, { debounceMs: 0 });
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    setListLoading(false);
   }
 }
 
@@ -669,7 +809,7 @@ function updatePagerUI() {
 
   if (isRandom) {
     document.getElementById("randomBannerText").textContent =
-      `随机抽检：${LIST_ITEMS.length} / ${LIST_STATE.totalFiltered.toLocaleString()} 条（已后台预热音频）`;
+      `随机抽检：${LIST_ITEMS.length} / ${LIST_STATE.totalFiltered.toLocaleString()} 条`;
     document.getElementById("filteredCountText").textContent =
       `当前随机 ${LIST_ITEMS.length} 条 · 匹配池 ${LIST_STATE.totalFiltered.toLocaleString()} 条 (${fmtDuration(LIST_STATE.filteredDurationMs)})`;
   } else {
@@ -697,7 +837,7 @@ function renderSampleList() {
       : `<span class="badge">No QC</span>`;
     const numPrefix = LIST_STATE.mode === "random" ? `<span style="color:var(--muted);font-weight:400">#${idx + 1}</span> ` : "";
     return `
-      <div class="sample-item ${active}" data-sid="${escapeHtml(s.sample_id)}" onclick="selectSample('${escapeHtml(s.sample_id)}')">
+      <div class="sample-item ${active}" data-sid="${escapeHtml(s.sample_id)}" onclick="selectSample('${escapeHtml(s.sample_id)}', { debounceMs: 80 })">
         <div class="top">
           <span>${numPrefix}${escapeHtml(s.sample_id)}</span>
           <span>${(s.duration_ms / 1000).toFixed(1)}s</span>
@@ -724,38 +864,38 @@ function highlightActiveItem(sampleId) {
 function onCategoryChange() {
   populatePatternOptions();
   LIST_STATE.page = 1;
-  fetchSampleList({ autoSelectFirst: true });
+  fetchSampleList({ autoSelectFirst: true, loadingMsg: "正在按大类筛选..." });
 }
 
 function onPatternChange() {
   updatePatternDescBox();
   LIST_STATE.page = 1;
-  fetchSampleList({ autoSelectFirst: true });
+  fetchSampleList({ autoSelectFirst: true, loadingMsg: "正在按类型筛选..." });
 }
 
 function onFilterChanged() {
   LIST_STATE.page = 1;
-  fetchSampleList({ autoSelectFirst: true });
+  fetchSampleList({ autoSelectFirst: true, loadingMsg: "正在筛选..." });
 }
 
 function onSearchInput() {
   clearTimeout(SEARCH_TIMER);
   SEARCH_TIMER = setTimeout(() => {
     LIST_STATE.page = 1;
-    fetchSampleList({ autoSelectFirst: false });
+    fetchSampleList({ autoSelectFirst: false, loadingMsg: "正在搜索..." });
   }, 240);
 }
 
 function drawRandom20() {
   LIST_STATE.mode = "random";
   LIST_STATE.randomSize = 20;
-  fetchSampleList({ autoSelectFirst: true });
+  fetchSampleList({ autoSelectFirst: true, loadingMsg: "正在随机抽取 20 条..." });
 }
 
 function exitRandomMode() {
   LIST_STATE.mode = "page";
   LIST_STATE.page = 1;
-  fetchSampleList({ autoSelectFirst: true });
+  fetchSampleList({ autoSelectFirst: true, loadingMsg: "正在返回分页列表..." });
 }
 
 function gotoPage(p) {
@@ -763,7 +903,7 @@ function gotoPage(p) {
   if (target === LIST_STATE.page && LIST_STATE.mode === "page") return;
   LIST_STATE.mode = "page";
   LIST_STATE.page = target;
-  fetchSampleList({ autoSelectFirst: true });
+  fetchSampleList({ autoSelectFirst: true, loadingMsg: `正在加载第 ${target} 页...` });
 }
 
 function resetDatasetFilters() {
@@ -775,7 +915,7 @@ function resetDatasetFilters() {
   LIST_STATE.mode = "page";
   LIST_STATE.page = 1;
   populatePatternOptions();
-  fetchSampleList({ autoSelectFirst: true });
+  fetchSampleList({ autoSelectFirst: true, loadingMsg: "正在重置列表..." });
 }
 
 function stepSample(delta) {
@@ -783,7 +923,8 @@ function stepSample(delta) {
   const idx = LIST_ITEMS.findIndex(s => s.sample_id === CURRENT_ID);
   const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(LIST_ITEMS.length - 1, idx + delta));
   if (nextIdx !== idx || idx < 0) {
-    selectSample(LIST_ITEMS[nextIdx].sample_id);
+    // Small debounce (130ms) so holding/spamming ↑↓ never queues up wasted audio downloads
+    selectSample(LIST_ITEMS[nextIdx].sample_id, { debounceMs: 130 });
   }
 }
 
@@ -809,21 +950,91 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-async function selectSample(sampleId) {
+function selectSample(sampleId, { debounceMs = 80 } = {}) {
   CURRENT_ID = sampleId;
   highlightActiveItem(sampleId);
-  const res = await fetch(`/api/sample/${encodeURIComponent(sampleId)}`);
-  if (!res.ok) {
-    document.getElementById("detailArea").innerHTML = `<div class="card">加载样本 ${escapeHtml(sampleId)} 失败。</div>`;
+
+  // Immediately abort any previous pending detail fetch & abandoned audio downloads!
+  clearTimeout(SWITCH_TIMER);
+  if (SAMPLE_ABORT) SAMPLE_ABORT.abort();
+  teardownDetailAudios();
+
+  // Instant UI feedback so rapid clicks feel responsive
+  const cached = DETAIL_CACHE.get(sampleId);
+  if (cached) {
+    CURRENT_DETAIL = cached;
+    setDetailLoading(false);
+    renderSampleDetail(cached, { immediateAudio: debounceMs === 0 });
     return;
   }
-  const data = await res.json();
-  if (CURRENT_ID !== sampleId) return; // User clicked another item while loading
-  CURRENT_DETAIL = data;
-  renderSampleDetail(data);
+
+  setDetailLoading(true, `正在加载样本 ${sampleId} ...`);
+  const runLoad = async () => {
+    if (CURRENT_ID !== sampleId) return;
+    SAMPLE_ABORT = new AbortController();
+    try {
+      const res = await fetch(`/api/sample/${encodeURIComponent(sampleId)}`, { signal: SAMPLE_ABORT.signal });
+      if (!res.ok) {
+        if (CURRENT_ID === sampleId) {
+          setDetailLoading(false);
+          document.getElementById("detailArea").innerHTML = `<div class="card">加载样本 ${escapeHtml(sampleId)} 失败。</div>`;
+        }
+        return;
+      }
+      const data = await res.json();
+      if (DETAIL_CACHE.size >= 100) {
+        const oldestKey = DETAIL_CACHE.keys().next().value;
+        DETAIL_CACHE.delete(oldestKey);
+      }
+      DETAIL_CACHE.set(sampleId, data);
+
+      if (CURRENT_ID !== sampleId) return;
+      CURRENT_DETAIL = data;
+      setDetailLoading(false);
+      renderSampleDetail(data, { immediateAudio: true });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (CURRENT_ID === sampleId) {
+        setDetailLoading(false);
+        document.getElementById("detailArea").innerHTML = `<div class="card">网络错误：无法加载样本 ${escapeHtml(sampleId)}。</div>`;
+      }
+    }
+  };
+
+  if (debounceMs > 0) {
+    SWITCH_TIMER = setTimeout(runLoad, debounceMs);
+  } else {
+    runLoad();
+  }
 }
 
-function renderSampleDetail(payload) {
+function prefetchNextAfterReady(currentSampleId) {
+  const idx = LIST_ITEMS.findIndex(x => x.sample_id === currentSampleId);
+  if (idx < 0 || idx + 1 >= LIST_ITEMS.length) return;
+  const nextId = LIST_ITEMS[idx + 1].sample_id;
+  if (!DETAIL_CACHE.has(nextId)) {
+    fetch(`/api/sample/${encodeURIComponent(nextId)}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!data) return;
+        DETAIL_CACHE.set(nextId, data);
+        const mono = data.sample && data.sample.mono_audio;
+        if (mono && mono.path) {
+          fetch(`/api/prewarm?path=${encodeURIComponent(mono.path)}&fmt=${AUDIO_MODE}`).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  } else {
+    const data = DETAIL_CACHE.get(nextId);
+    const mono = data && data.sample && data.sample.mono_audio;
+    if (mono && mono.path) {
+      fetch(`/api/prewarm?path=${encodeURIComponent(mono.path)}&fmt=${AUDIO_MODE}`).catch(() => {});
+    }
+  }
+}
+
+function renderSampleDetail(payload, { immediateAudio = true } = {}) {
+  teardownDetailAudios();
   const s = payload.sample;
   const dur = Math.max(1, s.duration_ms || 1);
   const events = s.events || [];
@@ -868,11 +1079,9 @@ function renderSampleDetail(payload) {
   }).join("");
 
   const pInfo = getPatternInfo(s.pattern);
-  const boot = payload.cache_token || DATASET_META.cache_token || "0";
-  const monoVer = `${boot}_${payload.mono_mtime_ns || 0}`;
-  const stereoVer = `${boot}_${payload.stereo_mtime_ns || 0}`;
-  const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}&fmt=${AUDIO_MODE}&v=${encodeURIComponent(monoVer)}` : "";
-  const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}&fmt=${AUDIO_MODE}&v=${encodeURIComponent(stereoVer)}` : "";
+  const ver = payload.cache_token || DATASET_META.cache_token || "0";
+  const monoUrl = s.mono_audio ? `/api/audio?path=${encodeURIComponent(s.mono_audio.path)}&fmt=${AUDIO_MODE}&v=${encodeURIComponent(ver)}` : "";
+  const stereoUrl = s.stereo_audio ? `/api/audio?path=${encodeURIComponent(s.stereo_audio.path)}&fmt=${AUDIO_MODE}&v=${encodeURIComponent(ver)}` : "";
 
   const curIdx = LIST_ITEMS.findIndex(x => x.sample_id === s.sample_id);
   const posLabel = curIdx >= 0 ? `${curIdx + 1} / ${LIST_ITEMS.length}` : "";
@@ -899,20 +1108,26 @@ function renderSampleDetail(payload) {
     </div>
 
     <div class="card">
-      <h2>音频试听（按需加载 · 点击时间轴任意块可跳转播放）</h2>
+      <h2>音频试听（点击时间轴任意块可跳转播放）</h2>
       <div class="players">
         <div class="player-box">
-          <label>混音单声道 (_mono.wav) — 推荐整体听感</label>
-          ${monoUrl ? `<audio id="monoPlayer" controls preload="metadata" src="${monoUrl}" onplay="pauseOtherAudios(this)"></audio>` : `<div class="sub">未生成 mono_audio</div>`}
+          <div class="player-head">
+            <label>混音单声道 (_mono.wav) — 推荐整体听感</label>
+            <span id="monoStatusBadge" class="audio-status loading"><span class="spinner"></span> 准备加载...</span>
+          </div>
+          ${monoUrl ? `<audio id="monoPlayer" controls preload="auto" data-src="${monoUrl}" onplay="pauseOtherAudios(this)"></audio>` : `<div class="sub">未生成 mono_audio</div>`}
         </div>
         <div class="player-box">
-          <label>双声道 (_stereo.wav: 左=User, 右=Assistant · 点击播放再加载)</label>
+          <div class="player-head">
+            <label>双声道 (_stereo.wav: 左=User, 右=Assistant)</label>
+            <span id="stereoStatusBadge" class="audio-status">点播放按需加载</span>
+          </div>
           ${stereoUrl ? `
             <audio id="stereoPlayer" controls preload="none" src="${stereoUrl}" onplay="pauseOtherAudios(this)"></audio>
             <div class="channel-btns">
-              <button class="btn ch-btn active" data-mode="both" onclick="setStereoChannel('both')">双轨立体声</button>
-              <button class="btn ch-btn" data-mode="user" onclick="setStereoChannel('user')">只听 User (Ch0)</button>
-              <button class="btn ch-btn" data-mode="assistant" onclick="setStereoChannel('assistant')">只听 Assistant (Ch1)</button>
+              <button class="btn ch-btn active" data-mode="both" onclick="setStereoChannel('both', true)">双轨立体声</button>
+              <button class="btn ch-btn" data-mode="user" onclick="setStereoChannel('user', true)">只听 User (Ch0)</button>
+              <button class="btn ch-btn" data-mode="assistant" onclick="setStereoChannel('assistant', true)">只听 Assistant (Ch1)</button>
             </div>
           ` : `<div class="sub">未生成 stereo_audio</div>`}
         </div>
@@ -945,7 +1160,27 @@ function renderSampleDetail(payload) {
   const stereoEl = document.getElementById("stereoPlayer");
   bindPlayhead(monoEl, dur);
   bindPlayhead(stereoEl, dur);
+  if (monoEl) {
+    bindAudioStatus(monoEl, "monoStatusBadge", () => prefetchNextAfterReady(s.sample_id));
+    const attachMono = () => {
+      if (CURRENT_ID !== s.sample_id) return;
+      const u = monoEl.dataset.src;
+      if (u && !monoEl.getAttribute("src")) {
+        setAudioBadge("monoStatusBadge", "loading", "音频加载中...");
+        monoEl.src = u;
+      }
+    };
+    if (immediateAudio) {
+      attachMono();
+    } else {
+      // Delay attaching audio src by 120ms when flipping through cached items rapidly
+      AUDIO_ATTACH_TIMER = setTimeout(attachMono, 120);
+    }
+  } else {
+    setAudioBadge("monoStatusBadge", "", "无音频");
+  }
   if (stereoEl) {
+    bindAudioStatus(stereoEl, "stereoStatusBadge");
     stereoEl.addEventListener("play", () => setupStereoRouting(stereoEl), { once: true });
   }
 }
@@ -986,13 +1221,14 @@ function renderVoices() {
   const readyCount = items.filter(v => v.has_audio).length;
   sumEl.textContent = `来源: ${VOICES_META.voices_source || "-"} | 当前筛选显示 ${items.length} / ${ALL_VOICES.length} 个音色（其中 ${readyCount} 个有音频文件 · 服务端已后台预压缩缓存）`;
 
-  grid.innerHTML = items.map(v => {
+  grid.innerHTML = items.map((v, idx) => {
     const roleCls = v.role_hint === "assistant" ? "assistant" : (v.role_hint === "user" ? "user" : "");
     const durBadge = v.duration_s != null ? `<span class="badge ok">${v.duration_s.toFixed(2)}s</span>` : "";
     const ver = v.mtime_ns || 0;
     const audioUrl = `/api/voice_audio?voice_id=${encodeURIComponent(v.voice_id)}&fmt=${AUDIO_MODE}&v=${ver}`;
+    const badgeId = `voiceStatus_${idx}`;
     const audioHtml = v.has_audio
-      ? `<audio controls preload="none" src="${audioUrl}" onplay="pauseOtherAudios(this)"></audio>`
+      ? `<audio id="voiceAudio_${idx}" controls preload="none" src="${audioUrl}" onplay="pauseOtherAudios(this)"></audio>`
       : `<div class="sub" style="color:#fb7185">未找到对应 WAV 文件（请检查 ref_audio_path 或运行 build_voice_bank.py）</div>`;
 
     return `
@@ -1004,6 +1240,7 @@ function renderVoices() {
             ${v.role_hint ? `<span class="badge ${roleCls}">${escapeHtml(v.role_hint)}</span>` : ""}
             ${v.gender ? `<span class="badge">${escapeHtml(v.gender)}</span>` : ""}
             ${durBadge}
+            ${v.has_audio ? `<span id="${badgeId}" class="audio-status">点播放试听</span>` : ""}
           </div>
         </div>
         ${audioHtml}
@@ -1012,6 +1249,12 @@ function renderVoices() {
         ${v.ref_audio_path ? `<div class="voice-path">${escapeHtml(v.ref_audio_path)}</div>` : ""}
       </div>`;
   }).join("");
+
+  items.forEach((v, idx) => {
+    if (!v.has_audio) return;
+    const el = document.getElementById(`voiceAudio_${idx}`);
+    bindAudioStatus(el, `voiceStatus_${idx}`);
+  });
 }
 
 function setupStereoRouting(audioEl) {
@@ -1038,24 +1281,31 @@ function setupStereoRouting(audioEl) {
 
   STEREO_NODE = merger;
   STEREO_GAINS = { gLeft, gRight, splitter, merger };
-  setStereoChannel(STEREO_MODE);
+  setStereoChannel(STEREO_MODE, false);
 }
 
-function setStereoChannel(mode) {
+function setStereoChannel(mode, autoPlay = false) {
   STEREO_MODE = mode;
   document.querySelectorAll(".ch-btn").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
-  if (!STEREO_GAINS) return;
-  const { gLeft, gRight, merger } = STEREO_GAINS;
-  gLeft.disconnect(); gRight.disconnect();
-  if (mode === "user") {
-    gLeft.gain.value = 1; gRight.gain.value = 0;
-    gLeft.connect(merger, 0, 0); gLeft.connect(merger, 0, 1);
-  } else if (mode === "assistant") {
-    gLeft.gain.value = 0; gRight.gain.value = 1;
-    gRight.connect(merger, 0, 0); gRight.connect(merger, 0, 1);
-  } else {
-    gLeft.gain.value = 1; gRight.gain.value = 1;
-    gLeft.connect(merger, 0, 0); gRight.connect(merger, 0, 1);
+  if (STEREO_GAINS) {
+    const { gLeft, gRight, merger } = STEREO_GAINS;
+    gLeft.disconnect(); gRight.disconnect();
+    if (mode === "user") {
+      gLeft.gain.value = 1; gRight.gain.value = 0;
+      gLeft.connect(merger, 0, 0); gLeft.connect(merger, 0, 1);
+    } else if (mode === "assistant") {
+      gLeft.gain.value = 0; gRight.gain.value = 1;
+      gRight.connect(merger, 0, 0); gRight.connect(merger, 0, 1);
+    } else {
+      gLeft.gain.value = 1; gRight.gain.value = 1;
+      gLeft.connect(merger, 0, 0); gRight.connect(merger, 0, 1);
+    }
+  }
+  if (autoPlay) {
+    const stereoEl = document.getElementById("stereoPlayer");
+    if (stereoEl && stereoEl.paused) {
+      stereoEl.play().catch(() => {});
+    }
   }
 }
 
@@ -1064,6 +1314,9 @@ function jumpToMs(ms) {
   const stereo = document.getElementById("stereoPlayer");
   const target = (stereo && !stereo.paused) ? stereo : (mono || stereo);
   if (!target) return;
+  if (target === mono && !mono.getAttribute("src") && mono.dataset.src) {
+    mono.src = mono.dataset.src;
+  }
   target.currentTime = ms / 1000.0;
   target.play().catch(() => {});
 }
@@ -1192,7 +1445,6 @@ class _DatasetIndex:
                 try:
                     rec = json.loads(stripped.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError):
-                    # Safely skip incomplete trailing line while production is still running
                     continue
 
                 sid = str(rec.get("sample_id") or "")
@@ -1209,7 +1461,6 @@ class _DatasetIndex:
                 mono = rec.get("mono_audio")
                 mono_rel = str(mono.get("path")) if isinstance(mono, dict) and mono.get("path") else None
 
-                # Build compact searchable text (sample_id + scenario + voice IDs + spoken texts)
                 text_parts = [sid, pat, lang, scenario, str(rec.get("user_voice_id") or ""), str(rec.get("assistant_voice_id") or "")]
                 for ev in rec.get("events") or ():
                     if isinstance(ev, dict):
@@ -1328,18 +1579,27 @@ class _DatasetIndex:
         return chosen, total_filtered, filtered_dur, cur_page, total_pages, mtime_ns
 
     def get_sample_detail(self, sample_id: str) -> tuple[dict[str, Any] | None, int]:
-        mf, sig = self.ensure_loaded(force=False)
-        if mf is None or sig is None:
-            return None, 0
+        # Fast path: avoid NFS stat() on every single sample click; index is refreshed on /api/stats or /api/samples
         with self._lock:
+            mf = self._manifest_path
+            sig = self._sig
             summary = self._by_id.get(sample_id)
-            if summary is None:
-                return None, sig[1]
-            cache_key = (sig[0], sig[1], sig[2], sample_id)
-            hit = self._detail_cache.get(cache_key)
-            if hit is not None:
-                self._detail_cache.move_to_end(cache_key)
-                return hit, sig[1]
+            if mf is not None and sig is not None and summary is not None:
+                cache_key = (sig[0], sig[1], sig[2], sample_id)
+                hit = self._detail_cache.get(cache_key)
+                if hit is not None:
+                    self._detail_cache.move_to_end(cache_key)
+                    return hit, sig[1]
+
+        if mf is None or sig is None or summary is None:
+            mf, sig = self.ensure_loaded(force=False)
+            if mf is None or sig is None:
+                return None, 0
+            with self._lock:
+                summary = self._by_id.get(sample_id)
+                if summary is None:
+                    return None, sig[1]
+                cache_key = (sig[0], sig[1], sig[2], sample_id)
 
         with mf.open("rb") as f:
             f.seek(summary.byte_offset)
@@ -1348,20 +1608,23 @@ class _DatasetIndex:
 
         with self._lock:
             self._detail_cache[cache_key] = record
-            if len(self._detail_cache) > 128:
+            if len(self._detail_cache) > 256:
                 self._detail_cache.popitem(last=False)
         return record, sig[1]
 
 
 class _FastAudioStore:
-    """In-memory LRU audio cache with fast on-the-fly MP3 compression (~8-10x smaller over SSH)."""
+    """In-memory LRU audio cache with single-flight dedup, foreground priority & fast MP3 pipe."""
 
     def __init__(self, max_bytes: int = 256 * 1024 * 1024) -> None:
         self._max_bytes = max_bytes
         self._cur_bytes = 0
         self._cache: OrderedDict[tuple[str, int, int, str], _CachedAudio] = OrderedDict()
+        self._inflight: dict[tuple[str, int, int, str], threading.Event] = {}
+        self._fg_active = 0
         self._lock = threading.Lock()
-        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="audio_prewarm")
+        # Keep prewarm pool small (2 workers) so background jobs never starve foreground clicks
+        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="audio_prewarm")
         self._ffmpeg_bin = shutil.which("ffmpeg")
         self.encoder: Literal["ffmpeg_mp3", "soundfile_mp3", "wav"] = self._detect_encoder()
 
@@ -1400,16 +1663,26 @@ class _FastAudioStore:
         return "原始 WAV (未检测到 MP3 编码器)"
 
     @staticmethod
-    def _wav_channels(path: Path) -> int:
+    def _wav_channels_from_bytes(wav_bytes: bytes) -> int:
+        # Parse WAV header in memory (avoids an extra NFS open/stat)
+        if len(wav_bytes) >= 24 and wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE":
+            try:
+                ch = struct.unpack_from("<H", wav_bytes, 22)[0]
+                if ch in (1, 2):
+                    return ch
+            except Exception:
+                pass
         try:
-            with wave.open(str(path), "rb") as wf:
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
                 return max(1, int(wf.getnchannels()))
         except Exception:
             return 1
 
     def _encode_fast(self, path: Path) -> tuple[bytes, str, str]:
+        # Single NFS read into memory, then pipe into fast LAME (`-compression_level 9` is ~4x faster)
+        wav_bytes = path.read_bytes()
         if self.encoder == "ffmpeg_mp3" and self._ffmpeg_bin:
-            channels = self._wav_channels(path)
+            channels = self._wav_channels_from_bytes(wav_bytes)
             cmd = [
                 self._ffmpeg_bin,
                 "-nostdin",
@@ -1417,21 +1690,23 @@ class _FastAudioStore:
                 "-loglevel",
                 "error",
                 "-i",
-                str(path),
+                "pipe:0",
                 "-vn",
                 "-ac",
                 str(2 if channels >= 2 else 1),
                 "-c:a",
                 "libmp3lame",
                 "-b:a",
-                "96k" if channels >= 2 else "64k",
+                "64k" if channels >= 2 else "48k",
+                "-compression_level",
+                "9",
             ]
             if channels >= 2:
                 # Strict simple stereo so Ch0 (User) and Ch1 (Assistant) never bleed when soloed
                 cmd.extend(["-joint_stereo", "0"])
             cmd.extend(["-f", "mp3", "pipe:1"])
             try:
-                mp3_bytes = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=30)
+                mp3_bytes = subprocess.check_output(cmd, input=wav_bytes, stderr=subprocess.DEVNULL, timeout=30)
                 if mp3_bytes:
                     return mp3_bytes, "audio/mpeg", f"{path.stem}.mp3"
             except Exception:
@@ -1441,7 +1716,7 @@ class _FastAudioStore:
             try:
                 import soundfile as sf
 
-                data, sr = sf.read(str(path), dtype="float32")
+                data, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
                 buf = io.BytesIO()
                 sf.write(buf, data, int(sr), format="MP3")
                 mp3_bytes = buf.getvalue()
@@ -1450,48 +1725,83 @@ class _FastAudioStore:
             except Exception:
                 pass
 
-        return path.read_bytes(), "audio/wav", path.name
+        return wav_bytes, "audio/wav", path.name
 
-    def get(self, path: Path, fmt: str = "fast") -> _CachedAudio | None:
+    def get(self, path: Path, fmt: str = "fast", foreground: bool = True) -> _CachedAudio | None:
         st = path.stat()
         mode = "fast" if fmt == "fast" and self.encoder != "wav" else "wav"
         if mode == "wav" and st.st_size > 32 * 1024 * 1024:
             return None
 
         key = (str(path), st.st_mtime_ns, st.st_size, mode)
+
+        # Single-flight dedup: if another thread is already encoding this exact file, wait for it
+        wait_event: threading.Event | None = None
+        is_owner = False
         with self._lock:
             hit = self._cache.get(key)
             if hit is not None:
                 self._cache.move_to_end(key)
                 return hit
-
-        if mode == "fast":
-            raw, media_type, fname = self._encode_fast(path)
-        else:
-            raw, media_type, fname = path.read_bytes(), "audio/wav", path.name
-
-        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-{mode}"'
-        entry = _CachedAudio(data=raw, media_type=media_type, etag=etag, filename=fname)
-
-        with self._lock:
-            if key not in self._cache:
-                self._cache[key] = entry
-                self._cur_bytes += len(raw)
-                while self._cur_bytes > self._max_bytes and len(self._cache) > 1:
-                    _, evicted = self._cache.popitem(last=False)
-                    self._cur_bytes -= len(evicted.data)
+            if not foreground and self._fg_active > 0:
+                # Yield immediately if a user click is currently being served
+                return None
+            existing_ev = self._inflight.get(key)
+            if existing_ev is not None:
+                wait_event = existing_ev
             else:
-                self._cache.move_to_end(key)
-        return entry
+                ev = threading.Event()
+                self._inflight[key] = ev
+                is_owner = True
+                if foreground:
+                    self._fg_active += 1
 
-    def prewarm(self, paths: list[Path], limit: int = 25) -> None:
+        if wait_event is not None:
+            wait_event.wait(timeout=30.0)
+            with self._lock:
+                hit = self._cache.get(key)
+                if hit is not None:
+                    self._cache.move_to_end(key)
+                    return hit
+            # Fallback if owner failed
+            return self.get(path, fmt=fmt, foreground=foreground)
+
+        try:
+            if mode == "fast":
+                raw, media_type, fname = self._encode_fast(path)
+            else:
+                raw, media_type, fname = path.read_bytes(), "audio/wav", path.name
+
+            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-{mode}"'
+            entry = _CachedAudio(data=raw, media_type=media_type, etag=etag, filename=fname)
+
+            with self._lock:
+                if key not in self._cache:
+                    self._cache[key] = entry
+                    self._cur_bytes += len(raw)
+                    while self._cur_bytes > self._max_bytes and len(self._cache) > 1:
+                        _, evicted = self._cache.popitem(last=False)
+                        self._cur_bytes -= len(evicted.data)
+                else:
+                    self._cache.move_to_end(key)
+            return entry
+        finally:
+            if is_owner:
+                with self._lock:
+                    if foreground:
+                        self._fg_active = max(0, self._fg_active - 1)
+                    done_ev = self._inflight.pop(key, None)
+                    if done_ev is not None:
+                        done_ev.set()
+
+    def prewarm(self, paths: list[Path], fmt: str = "fast", limit: int = 4) -> None:
         for p in paths[:limit]:
             if p.is_file():
-                self._pool.submit(self._safe_prewarm_one, p)
+                self._pool.submit(self._safe_prewarm_one, p, fmt)
 
-    def _safe_prewarm_one(self, path: Path) -> None:
+    def _safe_prewarm_one(self, path: Path, fmt: str) -> None:
         try:
-            self.get(path, fmt="fast")
+            self.get(path, fmt=fmt, foreground=False)
         except Exception:
             pass
 
@@ -1689,20 +1999,8 @@ def create_app(
             voice_cache["voices"] = voices
             voice_cache["audio_map"] = audio_map
         if audio_map:
-            audio_store.prewarm(list(audio_map.values()), limit=40)
+            audio_store.prewarm(list(audio_map.values()), limit=12)
         return voices, audio_map
-
-    def _safe_mtime_ns(rel_path: str | None) -> int:
-        if resolved_dir is None or not rel_path:
-            return 0
-        try:
-            target = (resolved_dir / rel_path).resolve()
-            target.relative_to(resolved_dir)
-            if target.is_file():
-                return target.stat().st_mtime_ns
-        except Exception:
-            pass
-        return 0
 
     if resolved_voices is not None:
         _get_voices_cached(force=True)
@@ -1757,14 +2055,14 @@ def create_app(
             seed=seed,
             force=bool(refresh),
         )
-        # In random-20 mode, background pre-warm all 20 mono clips into RAM MP3 cache
-        if mode == "random" and resolved_dir is not None and chosen:
+        # Gently prewarm only the first 3 clips (foreground clicks always preempt prewarm)
+        if resolved_dir is not None and chosen:
             prewarm_paths = [
                 (resolved_dir / s.mono_rel_path).resolve()
-                for s in chosen
+                for s in chosen[:3]
                 if s.mono_rel_path
             ]
-            audio_store.prewarm(prewarm_paths, limit=len(prewarm_paths))
+            audio_store.prewarm(prewarm_paths, limit=3)
 
         return {
             "data_dir": str(resolved_dir) if resolved_dir else None,
@@ -1784,16 +2082,26 @@ def create_app(
         record, mtime_ns = dataset_index.get_sample_detail(sample_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Sample not found: {sample_id}")
-        mono = record.get("mono_audio")
-        stereo = record.get("stereo_audio")
-        mono_rel = mono.get("path") if isinstance(mono, dict) else None
-        stereo_rel = stereo.get("path") if isinstance(stereo, dict) else None
         return {
             "cache_token": f"{boot_token}_{mtime_ns}",
-            "mono_mtime_ns": _safe_mtime_ns(mono_rel),
-            "stereo_mtime_ns": _safe_mtime_ns(stereo_rel),
             "sample": record,
         }
+
+    @app.get("/api/prewarm")
+    def prewarm_audio(
+        path: str = Query(...),
+        fmt: Literal["fast", "wav"] = Query("fast"),
+    ) -> dict[str, str]:
+        if resolved_dir is None:
+            return {"status": "ignored"}
+        target = (resolved_dir / path).resolve()
+        try:
+            target.relative_to(resolved_dir)
+        except ValueError:
+            return {"status": "forbidden"}
+        if target.is_file():
+            audio_store.prewarm([target], fmt=fmt, limit=1)
+        return {"status": "queued"}
 
     @app.get("/api/audio")
     def get_audio(
@@ -1811,7 +2119,7 @@ def create_app(
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail=f"Audio file not found: {path}")
 
-        entry = audio_store.get(target, fmt=fmt)
+        entry = audio_store.get(target, fmt=fmt, foreground=True)
         if entry is None:
             return FileResponse(target, media_type="audio/wav", filename=target.name)
         return _serve_bytes_with_range(request, entry)
@@ -1839,7 +2147,7 @@ def create_app(
         if target is None or not target.is_file():
             raise HTTPException(status_code=404, detail=f"Voice audio not found for voice_id={voice_id}")
 
-        entry = audio_store.get(target, fmt=fmt)
+        entry = audio_store.get(target, fmt=fmt, foreground=True)
         if entry is None:
             return FileResponse(target, media_type="audio/wav", filename=target.name)
         return _serve_bytes_with_range(request, entry)
