@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 import yaml
 
-DEFAULT_RESERVE_GB = 18.0  # Safe buffer in the 15~20 GiB range
+DEFAULT_RESERVE_GB = 15.0  # Safe buffer in the 15~20 GiB range
 TTS_WORKER_VRAM_GB = 6.0   # Conservative per-worker footprint for Qwen3-TTS-12Hz-1.7B (bf16 + peak)
 
 

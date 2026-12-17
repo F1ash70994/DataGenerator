@@ -3,14 +3,14 @@
 #
 # 计算公式（每张卡独立计算）：
 #   空闲显存   = 全部显存 - 已用显存
-#   可用预算   = 空闲显存 - RESERVE_VRAM_GB（默认预留 18GiB 防 OOM，可在 15~20 间调整）
+#   可用预算   = 空闲显存 - RESERVE_VRAM_GB（默认预留 15GiB 防 OOM，可在 15~20 间调整）
 #   vLLM 占比  = 可用预算 / 全部显存
 #   TTS 数量   = floor(可用预算 / 6GiB)
 #
 # 启动后会自动生成完全匹配的运行时配置：configs/models.runtime.yaml
 #
 # 常用启动方式：
-#   1) 默认双卡同时启动（默认预留 18GiB 防 OOM）：
+#   1) 默认双卡同时启动（默认预留 15GiB 防 OOM）：
 #      bash scripts/start_h200_services.sh
 #
 #   2) 自定义预留显存（例如 15GiB 或 20GiB）：
@@ -42,7 +42,7 @@ TTS_BASE_PORT="${TTS_BASE_PORT:-9001}"
 LLM_MODEL="${LLM_MODEL:-/lizhou/models/Qwen3-8B}"
 TTS_MODEL="${TTS_MODEL:-/lizhou/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign}"
 TTS_MODE="${TTS_MODE:-voice_design}"
-RESERVE_VRAM_GB="${RESERVE_VRAM_GB:-18}"
+RESERVE_VRAM_GB="${RESERVE_VRAM_GB:-15}"
 MAX_TTS_PER_GPU="${MAX_TTS_PER_GPU:-6}"
 RUNTIME_CONFIG="${RUNTIME_CONFIG:-configs/models.runtime.yaml}"
 LOG_DIR="${LOG_DIR:-logs/services}"

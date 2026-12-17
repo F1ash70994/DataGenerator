@@ -37,13 +37,14 @@ class ManagedTTSWorker:
     port: int
     url: str
     proc: subprocess.Popen[bytes]
+    log_fp: Optional[object] = None
 
 
 class ElasticServiceSupervisor:
     """Supervises local vLLM + Qwen3-TTS child processes with live VRAM OOM guard & elastic scaling.
 
     Lifecycle:
-      1. Startup: queries live GPU `free = total - used`, reserves `reserve_gb` (default 18 GiB),
+      1. Startup: queries live GPU `free = total - used`, reserves `reserve_gb` (default 15 GiB),
          launches vLLM on `llm_gpu` and initial Qwen3-TTS workers on `tts_gpus`.
       2. Monitor loop (runs concurrently during data production):
          - Periodically inspects GPU VRAM every `poll_interval_s`.
@@ -123,6 +124,7 @@ class ElasticServiceSupervisor:
         self._aligner_proc: Optional[subprocess.Popen[bytes]] = None
         self._tts_workers: list[ManagedTTSWorker] = []
         self._next_port = tts_base_port
+        self._warned_busy_ports: set[int] = set()
         self._log_files: list[object] = []
         self._cleaned_up = False
         atexit.register(self.shutdown_all)
@@ -175,12 +177,38 @@ class ElasticServiceSupervisor:
                 return False
 
     def _allocate_free_tts_port(self) -> int:
-        while not self._is_port_free(self._next_port):
-            logger.warning("TTS port %d is already in use; skipping to %d", self._next_port, self._next_port + 1)
-            self._next_port += 1
-        port = self._next_port
-        self._next_port += 1
-        return port
+        active_ports = {w.port for w in self._tts_workers if w.proc.poll() is None}
+        reserved_ports = {self.llm_port}
+        if self.aligner_model:
+            reserved_ports.add(self.aligner_port)
+
+        port = self.tts_base_port
+        while True:
+            if port in active_ports or port in reserved_ports:
+                port += 1
+                continue
+            if self._is_port_free(port):
+                self._warned_busy_ports.discard(port)
+                reused = port < self._next_port
+                if port >= self._next_port:
+                    self._next_port = port + 1
+                if reused:
+                    logger.info("Reusing freed TTS port %d", port)
+                return port
+            if port not in self._warned_busy_ports:
+                logger.warning("TTS port %d is already in use; skipping", port)
+                self._warned_busy_ports.add(port)
+            port += 1
+
+    def _close_worker_log(self, worker: ManagedTTSWorker) -> None:
+        if worker.log_fp is not None:
+            try:
+                worker.log_fp.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            if worker.log_fp in self._log_files:
+                self._log_files.remove(worker.log_fp)
+            worker.log_fp = None
 
     def _spawn_vllm(self, plan: LLMPlan) -> None:
         if not self._is_port_free(self.llm_port):
@@ -271,7 +299,7 @@ class ElasticServiceSupervisor:
 
     def _spawn_tts_worker(self, gpu_id: int) -> ManagedTTSWorker:
         port = self._allocate_free_tts_port()
-        log_fp = (self.log_dir / f"tts_{port}.log").open("wb")
+        log_fp = (self.log_dir / f"tts_{port}.log").open("ab")
         self._log_files.append(log_fp)
 
         cmd = [
@@ -306,6 +334,7 @@ class ElasticServiceSupervisor:
             port=port,
             url=f"http://127.0.0.1:{port}",
             proc=proc,
+            log_fp=log_fp,
         )
         self._tts_workers.append(worker)
         logger.info("Spawned Qwen3-TTS worker on GPU %d port %d (pid=%d)", gpu_id, port, proc.pid)
@@ -407,6 +436,7 @@ class ElasticServiceSupervisor:
         while tts_provider.inflight_count(worker.url) > 0 and time.monotonic() < deadline:
             await asyncio.sleep(0.5)
         self._stop_proc(worker.proc)
+        self._close_worker_log(worker)
         if worker in self._tts_workers:
             self._tts_workers.remove(worker)
         logger.info("Drained and stopped TTS worker on GPU %d port %d", worker.gpu_id, worker.port)
@@ -440,6 +470,7 @@ class ElasticServiceSupervisor:
                         alive.append(w)
                     else:
                         logger.warning("TTS worker port %d exited unexpectedly (code=%s)", w.port, w.proc.returncode)
+                        self._close_worker_log(w)
                 if len(alive) != len(self._tts_workers):
                     self._tts_workers = alive
                     if alive:
@@ -509,6 +540,7 @@ class ElasticServiceSupervisor:
                     for w, ok in zip(new_workers, health):
                         if not ok:
                             self._stop_proc(w.proc)
+                            self._close_worker_log(w)
                             if w in self._tts_workers:
                                 self._tts_workers.remove(w)
                     if healthy_new:

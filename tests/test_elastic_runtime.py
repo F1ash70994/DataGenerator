@@ -14,8 +14,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 from datagen.core.config import TTSEndpointConfig  # noqa: E402
 from datagen.core.runner import AsyncBatchRunner  # noqa: E402
 from datagen.providers.tts import Qwen3TTSProvider  # noqa: E402
-from datagen.runtime.supervisor import ElasticServiceSupervisor  # noqa: E402
-from datagen.runtime.vram import GPUStatus, plan_tts_delta  # noqa: E402
+from datagen.runtime.supervisor import ElasticServiceSupervisor, ManagedTTSWorker  # noqa: E402
+from datagen.runtime.vram import DEFAULT_RESERVE_GB, GPUStatus, plan_tts_delta  # noqa: E402
 
 
 class TestElasticRuntime(unittest.TestCase):
@@ -245,6 +245,67 @@ class TestElasticRuntime(unittest.TestCase):
             time.sleep(0.2)
             self.assertIsNotNone(proc.poll())
             self.assertFalse(sup._pid_alive(gc_pid), f"Grandchild pid {gc_pid} survived shutdown_all!")
+
+    def test_default_reserve_gb_and_tts_port_reuse_checks_port_free(self) -> None:
+        import socket
+
+        self.assertEqual(DEFAULT_RESERVE_GB, 15.0)
+
+        class _FakeProc:
+            def __init__(self, alive: bool = True) -> None:
+                self._alive = alive
+
+            def poll(self):
+                return None if self._alive else 0
+
+        # Pick a guaranteed free high base port range for testing
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            base = probe.getsockname()[1]
+        # Ensure we test from an even range not colliding near 65535
+        if base > 65000:
+            base = 42000
+
+        with tempfile.TemporaryDirectory() as td:
+            sup = ElasticServiceSupervisor(
+                root_dir=Path(td),
+                llm_model="/models/Qwen3-8B",
+                tts_model="/models/Qwen3-TTS-12Hz-1.7B-Base",
+                llm_port=base + 10,
+                tts_base_port=base,
+                aligner_model="/models/Qwen3-ForcedAligner-0.6B",
+                aligner_port=base + 2,  # Deliberately inside TTS range to verify skip
+            )
+            self.assertEqual(sup.reserve_gb, 15.0)
+
+            # Allocate first 2 workers -> base and base+1
+            p1 = sup._allocate_free_tts_port()
+            sup._tts_workers.append(ManagedTTSWorker(gpu_id=2, port=p1, url=f"http://127.0.0.1:{p1}", proc=_FakeProc()))  # type: ignore[arg-type]
+            p2 = sup._allocate_free_tts_port()
+            sup._tts_workers.append(ManagedTTSWorker(gpu_id=2, port=p2, url=f"http://127.0.0.1:{p2}", proc=_FakeProc()))  # type: ignore[arg-type]
+            # Third worker must skip base+2 (aligner_port)
+            p3 = sup._allocate_free_tts_port()
+            sup._tts_workers.append(ManagedTTSWorker(gpu_id=2, port=p3, url=f"http://127.0.0.1:{p3}", proc=_FakeProc()))  # type: ignore[arg-type]
+            self.assertNotEqual(p3, base + 2)
+
+            # Stop worker on p2 (remove from active workers) -> when free, next allocation must reuse p2
+            sup._tts_workers = [w for w in sup._tts_workers if w.port != p2]
+            self.assertEqual(sup._allocate_free_tts_port(), p2)
+
+            # If p2 is currently occupied by another socket, must skip p2 and pick a different free port
+            blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                blocker.bind(("127.0.0.1", p2))
+                blocker.listen(1)
+                p_next = sup._allocate_free_tts_port()
+                self.assertNotEqual(p_next, p2)
+            finally:
+                blocker.close()
+
+            # Once blocker releases p2, allocation reuses p2 again
+            self.assertEqual(sup._allocate_free_tts_port(), p2)
+            sup._tts_workers.clear()
+            sup.shutdown_all()
 
 
 if __name__ == "__main__":

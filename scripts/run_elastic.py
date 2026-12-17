@@ -4,7 +4,7 @@
 Features:
   1. Crash & Ctrl+C safe resume: press Ctrl+C anytime; re-running the exact same command
      continues directly from completed sample_ids in dataset.jsonl / rendered.jsonl / scripts.jsonl.
-  2. Live VRAM monitor (every `--poll-interval` seconds): always keeps `--reserve-gb` (default 18 GiB,
+  2. Live VRAM monitor (every `--poll-interval` seconds): always keeps `--reserve-gb` (default 15 GiB,
      within 15~20 GiB) untouched to prevent OOM.
   3. Elastic GPU scaling: if co-located training finishes and releases VRAM (e.g. 100 GiB freed),
      automatically spawns extra Qwen3-TTS workers across available GPUs and hot-adds them to the
@@ -84,7 +84,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--aligner-gpu", type=int, default=None, help="GPU ID for ForcedAligner (defaults to first TTS GPU)")
     p.add_argument("--aligner-port", type=int, default=9100, help="Local port for ForcedAligner HTTP server")
     p.add_argument("--aligner-python", default=None, help="Optional python binary for aligner (defaults to envs/aligner/bin/python)")
-    p.add_argument("--reserve-gb", type=float, default=DEFAULT_RESERVE_GB, help="Extra GiB to keep free (15~20)")
+    p.add_argument("--reserve-gb", type=float, default=DEFAULT_RESERVE_GB, help="Extra GiB to keep free (default 15)")
     p.add_argument("--tts-worker-gb", type=float, default=TTS_WORKER_VRAM_GB)
     p.add_argument("--tts-batch-size", type=int, default=6, help="Micro-batch size & concurrency per TTS worker (1=no batching)")
     p.add_argument("--max-tts-per-gpu", type=int, default=6)
