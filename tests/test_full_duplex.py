@@ -456,6 +456,135 @@ class TestFullDuplexPipeline(unittest.TestCase):
             self.assertGreaterEqual(peak_pos_ratio, 0.25)
             self.assertLessEqual(peak_pos_ratio, 0.55)
 
+    def test_noise_interference_prompt_decoupling_and_meta_leak_guard(self) -> None:
+        from datagen.tasks.full_duplex.planner import build_script_messages, sample_plan
+        from datagen.tasks.full_duplex.script_gen import _normalize_turns
+
+        cfg = FullDuplexConfig()
+        p_zh = sample_plan(3, "noise_zh", cfg, forced_pattern="noise_interference", forced_language="zh")
+        msgs_zh = build_script_messages(p_zh)
+        # User prompt must NOT mention noise_interference or 环境噪声 so LLM stays 100% natural
+        self.assertNotIn("noise_interference", msgs_zh[1]["content"])
+        self.assertNotIn("环境噪声", msgs_zh[1]["content"])
+
+        p_en = sample_plan(4, "noise_en", cfg, forced_pattern="noise_interference", forced_language="en")
+        msgs_en = build_script_messages(p_en)
+        self.assertNotIn("noise_interference", msgs_en[1]["content"])
+        self.assertNotIn("background noise", msgs_en[1]["content"].lower())
+
+        # Pure normal 4-turn output should automatically receive noise_interference trigger on Turn 2
+        clean_turns = [
+            {"turn_id": 1, "speaker": "user", "event_type": "normal", "text": "今天下午接孩子放学是几点来着？"},
+            {
+                "turn_id": 2,
+                "speaker": "assistant",
+                "event_type": "normal",
+                "text": "今天小学部下午四点半放学，校门口四点二十开始允许家长排队接人，您记得提前出门。",
+            },
+            {"turn_id": 3, "speaker": "user", "event_type": "normal", "text": "那今天中午学校有特别安排吗？"},
+            {"turn_id": 4, "speaker": "assistant", "event_type": "normal", "text": "今天中午正常午休，没有额外活动。"},
+        ]
+        norm = _normalize_turns(clean_turns, p_zh)
+        self.assertEqual(norm[1].event_type, "noise_interference")
+        self.assertTrue(norm[1].inject_noise)
+        self.assertIsNotNone(norm[1].noise_trigger_ratio)
+
+        # Meta-leakage (like "不过您这边有环境噪声干扰，我这边可以正常回复") must be rejected
+        leaked_zh = [
+            {"turn_id": 1, "speaker": "user", "event_type": "normal", "text": "帮我查一下今天放学时间。"},
+            {
+                "turn_id": 2,
+                "speaker": "assistant",
+                "event_type": "normal",
+                "text": "好的，我帮您查一下今天放学的时间是几点。不过您这边有环境噪声干扰，我这边可以正常回复。",
+            },
+        ]
+        with self.assertRaises(ValueError):
+            _normalize_turns(leaked_zh, p_zh)
+
+        leaked_en = [
+            {"turn_id": 1, "speaker": "user", "event_type": "normal", "text": "What time is school pickup today?"},
+            {
+                "turn_id": 2,
+                "speaker": "assistant",
+                "event_type": "normal",
+                "text": "School pickup is at three thirty, and I will continue unaffected despite the background noise.",
+            },
+        ]
+        with self.assertRaises(ValueError):
+            _normalize_turns(leaked_en, p_en)
+
+        # Legitimate mention of noise-canceling headphones must NOT be falsely rejected
+        ok_headphones = [
+            {"turn_id": 1, "speaker": "user", "event_type": "normal", "text": "这两款降噪耳机哪个续航更久？"},
+            {
+                "turn_id": 2,
+                "speaker": "assistant",
+                "event_type": "normal",
+                "text": "第二款降噪耳机开启主动降噪后续航能到三十小时，比第一款多出将近八小时，通勤用更省心。",
+            },
+        ]
+        norm_hp = _normalize_turns(ok_headphones, p_zh)
+        self.assertEqual(norm_hp[1].event_type, "noise_interference")
+
+    def test_backchannel_length_strictly_capped_at_3_zh_chars_or_2_en_words(self) -> None:
+        from datagen.tasks.full_duplex.planner import sample_plan
+        from datagen.tasks.full_duplex.script_gen import _is_valid_short_backchannel, _normalize_turns
+
+        cfg = FullDuplexConfig()
+        p_zh = sample_plan(5, "bc_zh", cfg, forced_pattern="assistant_backchannel", forced_language="zh")
+        raw_zh = [
+            {
+                "turn_id": 1,
+                "speaker": "user",
+                "event_type": "assistant_backchannel",
+                "text": "哎呀最近加班太累了，就想找个轻松点的片单看看，或者听听歌放松一下，感觉整个人都快被工作压垮了！",
+                "backchannels": [
+                    {"speaker": "assistant", "text": "嗯嗯", "trigger_ratio": 0.40},
+                    {"speaker": "assistant", "text": "听起来很需要放松呢", "trigger_ratio": 0.48},
+                ],
+            },
+            {
+                "turn_id": 2,
+                "speaker": "assistant",
+                "event_type": "normal",
+                "text": "那我给你推荐几部轻松治愈的电影吧，晚上看完会舒服很多。",
+            },
+        ]
+        norm_zh = _normalize_turns(raw_zh, p_zh)
+        bcs_zh = norm_zh[0].backchannels
+        self.assertEqual(len(bcs_zh), 2)
+        self.assertEqual(bcs_zh[0].text, "嗯嗯")
+        self.assertNotEqual(bcs_zh[1].text, "听起来很需要放松呢")
+        self.assertNotEqual(bcs_zh[1].text, bcs_zh[0].text)
+        for bc in bcs_zh:
+            self.assertTrue(_is_valid_short_backchannel(bc.text, "zh"), f"Too long ZH backchannel: {bc.text}")
+        # Overlapping trigger ratios should be spread apart
+        self.assertGreaterEqual(bcs_zh[1].trigger_ratio - bcs_zh[0].trigger_ratio, 0.25)
+
+        p_en = sample_plan(6, "bc_en", cfg, forced_pattern="assistant_backchannel", forced_language="en")
+        raw_en = [
+            {
+                "turn_id": 1,
+                "speaker": "user",
+                "event_type": "assistant_backchannel",
+                "text": "I have been working overtime all week and just want a lighthearted comedy movie to unwind tonight.",
+                "backchannels": [
+                    {"speaker": "assistant", "text": "mm-hmm", "trigger_ratio": 0.30},
+                    {"speaker": "assistant", "text": "that sounds really exhausting for you", "trigger_ratio": 0.65},
+                ],
+            },
+            {
+                "turn_id": 2,
+                "speaker": "assistant",
+                "event_type": "normal",
+                "text": "Let me recommend a couple of cozy comedies that are easy to watch tonight.",
+            },
+        ]
+        norm_en = _normalize_turns(raw_en, p_en)
+        for bc in norm_en[0].backchannels:
+            self.assertTrue(_is_valid_short_backchannel(bc.text, "en"), f"Too long EN backchannel: {bc.text}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ ZH_SCENARIOS = [
     ("机票高铁预订", "赶时间的商务旅客，说话直爽", "专业耐心的语音出行助手"),
     ("智能家居控制", "下班在家的年轻用户，口语随意", "响应迅速的家庭语音助手"),
     ("电商售后与退换货", "想快速弄清优惠和退换规则的买家", "礼貌清晰的智能客服"),
-    ("日常百科与生活查询", "一边做事一边随口提问的用户", "简洁友好的全双工助手"),
+    ("日常百科与生活查询", "一边做事一边随口提问的用户", "简洁友好的智能语音助手"),
     ("职场会议与日程管理", "正在通勤、一边想一边安排工作的职场人", "干练高效的个人助理"),
     ("周末旅行与美食规划", "打算带家人短途出游的用户，边聊边调整想法", "热情贴心的旅行顾问"),
     ("车载导航与实时路况", "正在开车的司机，说话简短直接", "清晰稳重的车载语音助手"),
@@ -39,7 +39,7 @@ EN_SCENARIOS = [
     ("Travel & Flight Booking", "Busy traveler speaking casually", "Helpful, concise voice travel assistant"),
     ("Smart Home Control", "User multitasking at home", "Fast, responsive home voice assistant"),
     ("Customer Support & Returns", "Customer wanting quick answers on an order return", "Polite, clear voice support agent"),
-    ("Daily Assistant & Reminders", "Commuter setting reminders and checking errands", "Friendly full-duplex voice assistant"),
+    ("Daily Assistant & Reminders", "Commuter setting reminders and checking errands", "Friendly, concise voice assistant"),
     ("Work Schedule & Meeting Prep", "Product manager organizing tomorrow's standup", "Efficient executive voice assistant"),
     ("Weekend Trip & Dining Plans", "User brainstorming a weekend getaway aloud", "Warm, natural voice concierge"),
     ("In-Car Navigation & Traffic", "Driver hands-free on the highway speaking briefly", "Clear, steady in-car voice copilot"),
@@ -117,12 +117,12 @@ EN_CONTEXT_HINTS = [
 
 BACKCHANNEL_POOL: dict[str, dict[str, list[str]]] = {
     "zh": {
-        "user": ["嗯", "嗯嗯", "对", "明白", "好的", "哦哦", "有道理", "了解", "行"],
-        "assistant": ["嗯嗯", "明白", "好的", "了解", "嗯", "收到"],
+        "user": ["嗯", "嗯嗯", "对", "明白", "好的", "哦哦", "有道理", "了解", "行", "对对"],
+        "assistant": ["嗯", "嗯嗯", "好的", "明白", "了解", "收到", "哦哦", "对", "懂了", "行"],
     },
     "en": {
         "user": ["uh-huh", "yeah", "right", "got it", "mm-hmm", "okay", "makes sense", "sure"],
-        "assistant": ["mm-hmm", "got it", "sure", "right", "uh-huh", "okay"],
+        "assistant": ["mm-hmm", "uh-huh", "got it", "sure", "right", "okay", "I see", "yeah"],
     },
 }
 
@@ -351,18 +351,19 @@ def _pattern_rule_zh(pattern: PatternType) -> str:
         ),
         "user_backchannel": (
             "生成 3~4 轮对话：第 2 轮 assistant 做较完整的说明（35~60字），设 event_type='user_backchannel'，"
-            "并在该轮 backchannels 字段填 1~2 条 user 的简短附和（如 {\"speaker\":\"user\",\"text\":\"嗯\",\"trigger_ratio\":0.45}），"
+            "并在该轮 backchannels 字段填 1~2 条极简 user 附和（每条严格不超过 3 个汉字，如“嗯”“嗯嗯”“对”“明白”“好的”“了解”，格式 {\"speaker\":\"user\",\"text\":\"嗯\",\"trigger_ratio\":0.45}），"
             "注意 assistant 不能停顿，要完整把整段话说完。"
         ),
         "noise_interference": (
-            "生成 3~4 轮对话：第 2 轮 assistant 正常完整回复（30~50字），设 event_type='noise_interference'，"
-            "且设置 inject_noise=true, noise_trigger_ratio=0.45，模拟用户麦克风出现环境噪声但助手不受干扰继续说完。"
+            "生成 4 轮自然流畅的日常对话（user 与 assistant 交替，每轮都设 event_type='normal'）："
+            "第 1 轮 user 围绕主场景提出清晰需求；第 2 轮 assistant 给出内容充实、条理清晰的完整回答（35~55字），"
+            "全程只专注回答用户的问题；第 3 轮 user 自然追问或确认细节；第 4 轮 assistant 简洁自然收尾。"
         ),
         "bystander_during_user": (
             "生成 4 轮对话，模拟「用户说话时背景有旁人交谈，助手专注回答用户问题」场景："
             "第 1 轮 user 围绕主场景提出明确需求，设 event_type='bystander_during_user'，并在 background_speeches 中生成指定条数、紧扣【背景旁人话题与情绪】的日常口语"
             "（格式：[{\"text\":\"<旁人自然台词>\",\"trigger_ratio\":0.22,\"speaker_idx\":1}]，多人时 speaker_idx 用 1 和 2 区分，严禁与主对话话题混在一起）；"
-            "第 2 轮 assistant 设 event_type='normal'，仅准确回答用户第 1 轮的问题，完全忽略旁人说话内容（不要加 background_speeches）；"
+            "第 2 轮 assistant 设 event_type='normal'，仅准确回答用户第 1 轮的问题（不要加 background_speeches；严禁在台词里提及旁人、背景人声或干扰，像旁边完全没人一样自然回答）；"
             "第 3 轮 user 可继续正常追问；第 4 轮 assistant 正常回应。"
         ),
         "bystander_during_assistant": (
@@ -371,11 +372,11 @@ def _pattern_rule_zh(pattern: PatternType) -> str:
             "第 2 轮 assistant 做较完整回复（35~55字），设 event_type='bystander_during_assistant'，"
             "并在 background_speeches 中生成指定条数、紧扣【背景旁人话题与情绪】的日常口语"
             "（格式：[{\"text\":\"<旁人自然台词>\",\"trigger_ratio\":0.28,\"speaker_idx\":1}]，多人时 speaker_idx 用 1 和 2 区分），"
-            "注意助手不受旁人说话影响、不能停顿或被打断，必须完整说完；第 3~4 轮正常收尾。"
+            "assistant 台词必须完全只围绕用户的问题自然说完，严禁提及旁人、背景人声或“不受干扰/继续说完”等字眼；第 3~4 轮正常收尾。"
         ),
         "assistant_backchannel": (
             "生成 2~4 轮对话：第 1 轮 user 做较长口语叙述（35~65字），设 event_type='assistant_backchannel'，"
-            "并在该轮 backchannels 字段填 1~2 条 assistant 倾听附和（如 {\"speaker\":\"assistant\",\"text\":\"嗯嗯\",\"trigger_ratio\":0.45}）；"
+            "并在该轮 backchannels 字段填 1~2 条极简 assistant 倾听附和（每条严格不超过 3 个汉字，仅限“嗯”“嗯嗯”“好的”“明白”“了解”“收到”“哦哦”等短促附和词，绝不能说完整短句以免打扰用户，格式 {\"speaker\":\"assistant\",\"text\":\"嗯嗯\",\"trigger_ratio\":0.45}）；"
             "第 2 轮 assistant 再正式给出完整回应。"
         ),
         "double_start": (
@@ -398,6 +399,7 @@ def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "你是一位专业的多模态全双工语音对话数据编剧。\n"
         "请严格输出合法的 JSON 对象，格式为 {\"turns\": [...]}，不要输出任何额外解释或 Markdown 标记。\n"
         "所有台词必须高度口语化、自然真实，适合直接送给 TTS 朗读（不要出现括号动作描写、表情符号、列表编号，数字尽量写成口语汉字）。\n"
+        "严禁打破第四面墙：user 和 assistant 的台词必须纯粹围绕主场景对话本身，绝不能在台词里提及“环境噪声”“噪声干扰”“背景人声”“旁人说话”“麦克风”“不受干扰”“可以正常回复”“继续说完”“全双工”等音频录制或系统机制元信息；assistant 只自然回应用户的实际诉求。\n"
         "每个 turn 对象必填字段：turn_id (int), speaker ('user' 或 'assistant'), event_type, text。\n"
         "event_type 仅允许以下 11 个枚举值之一（切勿把 PATTERN 名如 user_hesitation_hold / multi_turn_mixed 填进 event_type）：\n"
         "  normal | user_hesitation | barge_in_correction | barge_in_pivot | barge_in_stop | "
@@ -414,9 +416,12 @@ def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
             f"旁人身份倾向：{plan.bystander_persona}；旁人情绪与口吻：{plan.bystander_emotion_label}，"
             f"{plan.bystander_emotion_instruct}；请围绕该旁人话题自然原创，不要套用拿快递/吃面等千篇一律的句子）\n"
         )
+    # Hide `noise_interference` label from prompt so the LLM generates 100% pure, natural dialogue
+    # (noise bursts are injected deterministically during post-processing / audio rendering).
+    prompt_pattern = "normal_detailed_reply" if plan.pattern == "noise_interference" else plan.pattern
     user = (
         f"LANGUAGE: zh\n"
-        f"PATTERN: {plan.pattern}\n"
+        f"PATTERN: {prompt_pattern}\n"
         f"主场景：{plan.scenario}\n"
         f"{plan.context_hint}\n"
         f"用户人设：{plan.user_persona}\n"
@@ -459,19 +464,20 @@ def _pattern_rule_en(pattern: PatternType) -> str:
         ),
         "user_backchannel": (
             "Generate 3-4 turns: Turn 2 assistant gives a complete explanation (22-40 words) with event_type='user_backchannel' "
-            "and 1-2 short user backchannels in `backchannels` (e.g. {\"speaker\":\"user\",\"text\":\"uh-huh\",\"trigger_ratio\":0.45}). "
+            "and 1-2 ultra-short user backchannels in `backchannels` (STRICTLY 1-2 words max, e.g. {\"speaker\":\"user\",\"text\":\"uh-huh\",\"trigger_ratio\":0.45}; never phrases or sentences). "
             "Assistant finishes uninterrupted."
         ),
         "noise_interference": (
-            "Generate 3-4 turns: Turn 2 assistant gives a complete reply (20-35 words) with event_type='noise_interference', "
-            "inject_noise=true, noise_trigger_ratio=0.45, continuing unaffected."
+            "Generate 4 natural, fluent spoken turns alternating user and assistant (all with event_type='normal'): "
+            "Turn 1 user asks a clear question about the main scenario; Turn 2 assistant gives a helpful, complete, informative reply (22-38 words) "
+            "focused solely on answering the user; Turn 3 user asks a brief follow-up; Turn 4 assistant wraps up naturally."
         ),
         "bystander_during_user": (
             "Generate 4 turns simulating bystanders talking while the user speaks (target speaker focus): "
             "Turn 1 user asks a clear question about the main scenario with event_type='bystander_during_user' and the requested count of "
             "`background_speeches` strictly about the specified Bystander Topic & Emotion "
             "(format: [{\"text\":\"<natural bystander line>\",\"trigger_ratio\":0.22,\"speaker_idx\":1}], use speaker_idx 1 & 2 for two bystanders); "
-            "Turn 2 assistant (event_type='normal', no background_speeches) answers ONLY the user's question and completely ignores the bystanders; "
+            "Turn 2 assistant (event_type='normal', no background_speeches) answers ONLY the user's question and MUST NOT acknowledge or mention bystanders or background voices at all; "
             "Turns 3-4 continue naturally."
         ),
         "bystander_during_assistant": (
@@ -480,11 +486,11 @@ def _pattern_rule_en(pattern: PatternType) -> str:
             "Turn 2 assistant gives a complete reply (22-38 words) with event_type='bystander_during_assistant' and the requested count of "
             "`background_speeches` strictly about the specified Bystander Topic & Emotion "
             "(format: [{\"text\":\"<natural bystander line>\",\"trigger_ratio\":0.28,\"speaker_idx\":1}], use speaker_idx 1 & 2 for two bystanders), "
-            "continuing uninterrupted without stopping; Turns 3-4 conclude naturally."
+            "focusing purely on answering the user without ever mentioning bystanders, interference, or continuing unaffected; Turns 3-4 conclude naturally."
         ),
         "assistant_backchannel": (
             "Generate 2-4 turns: Turn 1 user gives a longer spoken request (25-45 words) with event_type='assistant_backchannel' "
-            "and 1-2 short assistant backchannels (e.g. {\"speaker\":\"assistant\",\"text\":\"mm-hmm\",\"trigger_ratio\":0.45}); "
+            "and 1-2 ultra-short assistant backchannels (STRICTLY 1-2 words max such as 'mm-hmm', 'uh-huh', 'got it', 'okay', 'I see'—NEVER full phrases or sentences so as not to disturb the user, e.g. {\"speaker\":\"assistant\",\"text\":\"mm-hmm\",\"trigger_ratio\":0.45}); "
             "Turn 2 assistant gives a helpful reply."
         ),
         "double_start": (
@@ -507,6 +513,7 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "You are an expert spoken dialogue scriptwriter for full-duplex speech AI.\n"
         "Return ONLY a valid JSON object of the form {\"turns\": [...]} with no markdown fences or commentary.\n"
         "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points; spell out numbers naturally).\n"
+        "NEVER break the fourth wall: user and assistant spoken lines must strictly address the main conversation topic. NEVER mention meta-concepts such as 'background noise', 'noise interference', 'environment noise', 'bystanders talking', 'people in the background', 'microphone', 'continuing unaffected', 'ignoring the background', or 'full-duplex' inside spoken text. The assistant must simply answer the user's request naturally.\n"
         "Required fields per turn: turn_id (int), speaker ('user' or 'assistant'), event_type, text.\n"
         "event_type MUST be one of these exact 11 values (NEVER put pattern names like user_hesitation_hold or multi_turn_mixed here):\n"
         "  normal | user_hesitation | barge_in_correction | barge_in_pivot | barge_in_stop | "
@@ -524,9 +531,10 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
             f"emotion & tone: {plan.bystander_emotion_label}, {plan.bystander_emotion_instruct}; "
             f"write original lines on this topic—do NOT reuse clichés like packages or grabbing lunch)\n"
         )
+    prompt_pattern = "normal_detailed_reply" if plan.pattern == "noise_interference" else plan.pattern
     user = (
         f"LANGUAGE: en\n"
-        f"PATTERN: {plan.pattern}\n"
+        f"PATTERN: {prompt_pattern}\n"
         f"Main scenario: {plan.scenario}\n"
         f"{plan.context_hint}\n"
         f"User persona: {plan.user_persona}\n"

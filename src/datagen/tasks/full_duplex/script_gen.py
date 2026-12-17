@@ -28,6 +28,24 @@ _VALID_EVENT_TYPES = {
 }
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_BC_PUNCT_RE = re.compile(r"[\s，。！？、,.!?~～…\-—'\"“”‘’]+")
+_EN_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)?")
+_META_LEAK_RE = re.compile(
+    r"(?:"
+    r"环境噪[声音]|噪[声音]干扰|背景噪[声音]|突发噪[声音]|背景人声|"
+    r"旁人(?:说话|交谈|声音|干扰)|忽略旁人|"
+    r"不受(?:噪[声音]|背景|旁人)?干扰|"
+    r"我这边可以正常回复|我会继续(?:正常)?回复|全双工|"
+    r"\b(?:background|ambient|environment(?:al)?)\s+noise\b|"
+    r"\bnoise\s+interference\b|"
+    r"\bbackground\s+(?:speech|voices?|chatter)\b|"
+    r"\bbystanders?\b|"
+    r"\bignore\s+(?:the\s+)?(?:background|bystanders?|noise|people\s+talking)\b|"
+    r"\b(?:continuing|continue)\s+unaffected\b|"
+    r"\bfull[\s-]?duplex\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
@@ -259,6 +277,45 @@ def _has_double_start_pair(turns: list[TurnSpec]) -> bool:
     )
 
 
+def _is_valid_short_backchannel(text: str, language: str) -> bool:
+    """Enforce ultra-short backchannels (ZH: <=3 chars, EN: <=2 short words) so they never disturb the speaker."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if language == "en":
+        words = _EN_WORD_RE.findall(stripped)
+        return 1 <= len(words) <= 2 and len(stripped) <= 14
+    core = _BC_PUNCT_RE.sub("", stripped)
+    return 1 <= len(core) <= 3
+
+
+def _enforce_short_backchannels(
+    backchannels: list[BackchannelSpec],
+    language: str,
+    rng: random.Random,
+) -> list[BackchannelSpec]:
+    if not backchannels:
+        return backchannels
+    capped = backchannels[:2]
+    used_texts: set[str] = set()
+    repaired: list[BackchannelSpec] = []
+    for bc in capped:
+        txt = bc.text.strip()
+        if not _is_valid_short_backchannel(txt, language):
+            pool = BACKCHANNEL_POOL[language].get(bc.speaker, BACKCHANNEL_POOL[language]["assistant"])
+            candidates = [c for c in pool if c not in used_texts] or pool
+            txt = rng.choice(candidates)
+        used_texts.add(txt)
+        repaired.append(BackchannelSpec(speaker=bc.speaker, text=txt, trigger_ratio=bc.trigger_ratio))
+
+    if len(repaired) == 2:
+        repaired.sort(key=lambda x: x.trigger_ratio)
+        if repaired[1].trigger_ratio - repaired[0].trigger_ratio < 0.25:
+            repaired[0].trigger_ratio = 0.32
+            repaired[1].trigger_ratio = 0.68
+    return repaired
+
+
 def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> list[TurnSpec]:
     """Validate, repair minor 8B LLM formatting quirks, and enforce full-duplex pattern semantics."""
     rng = random.Random(plan.seed + 7919)
@@ -282,13 +339,15 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
             mid = max(2, len(turn.text) // 2)
             turn.hesitation_parts = [turn.text[:mid].strip(), turn.text[mid:].strip()]
 
-        # Ensure backchannel turns actually carry a language-matched backchannel
+        # Ensure backchannel turns actually carry a language-matched short backchannel (<=3 ZH chars / <=2 EN words)
         if turn.event_type == "user_backchannel" and not turn.backchannels:
             bc_text = rng.choice(BACKCHANNEL_POOL[plan.language]["user"])
             turn.backchannels = [BackchannelSpec(speaker="user", text=bc_text, trigger_ratio=0.5)]
         elif turn.event_type == "assistant_backchannel" and not turn.backchannels:
             bc_text = rng.choice(BACKCHANNEL_POOL[plan.language]["assistant"])
             turn.backchannels = [BackchannelSpec(speaker="assistant", text=bc_text, trigger_ratio=0.5)]
+        if turn.backchannels:
+            turn.backchannels = _enforce_short_backchannels(turn.backchannels, plan.language, rng)
 
         if turn.event_type == "noise_interference":
             turn.inject_noise = True
@@ -385,9 +444,32 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
                     ]
                     break
 
+    # For noise_interference, the LLM prompt intentionally omits noise instructions so the dialogue
+    # text stays 100% pure & natural; attach the noise injection trigger programmatically here.
+    if plan.pattern == "noise_interference" and not any(t.speaker == "assistant" and t.inject_noise for t in turns):
+        asst_turns = [t for t in turns if t.speaker == "assistant"]
+        if asst_turns:
+            # Prefer the first substantive assistant turn (typically Turn 2), else the longest assistant turn
+            target = next((t for t in asst_turns if len(t.text) >= 15), max(asst_turns, key=lambda t: len(t.text)))
+            target.event_type = "noise_interference"
+            target.inject_noise = True
+            target.noise_trigger_ratio = round(rng.uniform(0.25, 0.70), 2)
+
+    # Reject scripts where the LLM broke the fourth wall (e.g. mentioning "环境噪声干扰" in spoken text)
+    _verify_no_meta_leakage(turns)
+
     # Strict semantic check: never silently accept a plain dialogue when a full-duplex pattern was planned
     _verify_pattern_present(turns, plan)
     return turns
+
+
+def _verify_no_meta_leakage(turns: list[TurnSpec]) -> None:
+    for t in turns:
+        m = _META_LEAK_RE.search(t.text)
+        if m:
+            raise ValueError(
+                f"Turn {t.turn_id} ({t.speaker}) leaked prompt meta-text {m.group(0)!r} into spoken dialogue: {t.text!r}"
+            )
 
 
 def _verify_pattern_present(turns: list[TurnSpec], plan: DialoguePlan) -> None:
