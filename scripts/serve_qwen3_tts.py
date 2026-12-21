@@ -23,13 +23,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import io
 import logging
+import tarfile
+import tempfile
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
-from typing import Any, Literal, Optional
+from pathlib import Path
+from typing import Any, Iterator, Literal, Optional
+from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
 import soundfile as sf
@@ -41,10 +46,40 @@ from pydantic import BaseModel
 logger = logging.getLogger("serve_qwen3_tts")
 
 
+_CUSTOM_VOICE_SPEAKERS: dict[str, dict[str, list[str]]] = {
+    "Chinese": {
+        "female": ["Vivian", "Serena"],
+        "male": ["Uncle_Fu", "Dylan", "Eric", "Ryan"],
+    },
+    "English": {
+        "female": ["Vivian", "Serena", "Ono_Anna", "Sohee"],
+        "male": ["Ryan", "Aiden", "Dylan", "Eric"],
+    },
+}
+_ALL_CUSTOM_VOICE_SPEAKERS = {
+    spk for by_gender in _CUSTOM_VOICE_SPEAKERS.values() for spks in by_gender.values() for spk in spks
+}
+
+
+def _resolve_custom_voice_speaker(req: "TTSRequest") -> str:
+    """Resolve a valid built-in Qwen3-TTS CustomVoice speaker deterministically from voice metadata."""
+    if req.speaker and req.speaker in _ALL_CUSTOM_VOICE_SPEAKERS:
+        return req.speaker
+    lang_map = _CUSTOM_VOICE_SPEAKERS.get(req.language, _CUSTOM_VOICE_SPEAKERS["Chinese"])
+    gender = (req.gender or "").strip().lower()
+    pool = lang_map.get(gender) or (lang_map["female"] + lang_map["male"])
+    key = req.voice_id or req.speaker or "default"
+    idx = sum(ord(ch) * (i + 1) for i, ch in enumerate(key)) % len(pool)
+    return pool[idx]
+
+
 class TTSRequest(BaseModel):
     text: str
     language: str = "Chinese"
     speaker: Optional[str] = None
+    voice_id: Optional[str] = None
+    gender: Optional[str] = None
+    mode: Optional[str] = None
     instruct: Optional[str] = None
     ref_audio: Optional[str] = None
     ref_text: Optional[str] = None
@@ -101,6 +136,48 @@ def _encode_wav_pcm16(wav: Any, sr: int) -> bytes:
     return buf.getvalue()
 
 
+@contextlib.contextmanager
+def _materialize_ref_audio(ref_audio: str) -> Iterator[str]:
+    """Yield a readable audio file path for direct paths or zero-copy `tar://` byte-range URIs."""
+    if not ref_audio.startswith("tar://"):
+        yield ref_audio
+        return
+
+    parsed = urlparse(ref_audio)
+    tar_path = unquote(parsed.path)
+    qs = parse_qs(parsed.query)
+    ext = (qs.get("ext", [".mp3"])[0] or ".mp3").strip()
+    if not ext.startswith("."):
+        ext = f".{ext}"
+
+    shm_dir = "/dev/shm" if Path("/dev/shm").is_dir() else None
+    tmp_path: Optional[Path] = None
+    try:
+        if "offset" in qs and "size" in qs:
+            offset = int(qs["offset"][0])
+            size = int(qs["size"][0])
+            with open(tar_path, "rb") as fp:
+                fp.seek(offset)
+                raw = fp.read(size)
+        elif "member" in qs:
+            member_name = unquote(qs["member"][0])
+            with tarfile.open(tar_path, "r:*") as tf:
+                fobj = tf.extractfile(member_name)
+                if fobj is None:
+                    raise FileNotFoundError(f"Member {member_name!r} not found in {tar_path}")
+                raw = fobj.read()
+        else:
+            raise ValueError(f"Invalid tar:// URI (missing offset/size or member): {ref_audio}")
+
+        with tempfile.NamedTemporaryFile(suffix=ext, dir=shm_dir, delete=False) as tf_out:
+            tf_out.write(raw)
+            tmp_path = Path(tf_out.name)
+        yield str(tmp_path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 class _TTSBatchEngine:
     """Background GPU thread that micro-batches concurrent /tts requests cleanly."""
 
@@ -110,12 +187,14 @@ class _TTSBatchEngine:
         mode: Literal["voice_design", "voice_clone", "custom_voice"],
         max_batch_size: int = 6,
         batch_wait_ms: float = 35.0,
+        prompt_cache_size: int = 512,
     ) -> None:
         self.model = model
         self.mode = mode
         self.max_batch_size = max(1, max_batch_size)
         self.batch_wait_s = max(0.0, batch_wait_ms / 1000.0)
-        self._clone_prompt_cache: dict[tuple[str, str], Any] = {}
+        self._prompt_cache_size = max(16, prompt_cache_size)
+        self._clone_prompt_cache: OrderedDict[tuple[str, str], Any] = OrderedDict()
         self._mixed_clone_batch_ok = True
         self._cond = threading.Condition()
         self._queue: deque[_PendingJob] = deque()
@@ -134,14 +213,22 @@ class _TTSBatchEngine:
 
     def _get_clone_prompt(self, ref_audio: str, ref_text: str) -> Any:
         key = (ref_audio, ref_text)
-        if key not in self._clone_prompt_cache:
+        cached = self._clone_prompt_cache.get(key)
+        if cached is not None:
+            self._clone_prompt_cache.move_to_end(key)
+            return cached
+        with _materialize_ref_audio(ref_audio) as local_ref:
             with torch.inference_mode():
-                self._clone_prompt_cache[key] = self.model.create_voice_clone_prompt(
-                    ref_audio=ref_audio,
+                prompt = self.model.create_voice_clone_prompt(
+                    ref_audio=local_ref,
                     ref_text=ref_text,
                     x_vector_only_mode=(not bool(ref_text)),
                 )
-        return self._clone_prompt_cache[key]
+        self._clone_prompt_cache[key] = prompt
+        self._clone_prompt_cache.move_to_end(key)
+        while len(self._clone_prompt_cache) > self._prompt_cache_size:
+            self._clone_prompt_cache.popitem(last=False)
+        return prompt
 
     @staticmethod
     def _set_result(job: _PendingJob, data: bytes) -> None:
@@ -178,7 +265,7 @@ class _TTSBatchEngine:
                     voice_clone_prompt=prompt,
                 )
             elif self.mode == "custom_voice":
-                speaker = req.speaker or "Vivian"
+                speaker = _resolve_custom_voice_speaker(req)
                 kwargs: dict[str, Any] = {
                     "text": text,
                     "language": req.language,
@@ -217,7 +304,7 @@ class _TTSBatchEngine:
                     voice_clone_prompt=flat_prompts,
                 )
             elif self.mode == "custom_voice":
-                speakers = [j.req.speaker or "Vivian" for j in batch]
+                speakers = [_resolve_custom_voice_speaker(j.req) for j in batch]
                 kwargs: dict[str, Any] = {
                     "text": texts,
                     "language": langs,
@@ -315,6 +402,7 @@ def _build_app(
     device: str,
     max_batch_size: int = 6,
     batch_wait_ms: float = 35.0,
+    prompt_cache_size: int = 512,
 ) -> FastAPI:
     print(
         f"[serve_qwen3_tts] Loading {model_path} (mode={mode}, max_batch_size={max_batch_size}) on {device} ..."
@@ -327,6 +415,7 @@ def _build_app(
         mode=mode,
         max_batch_size=max_batch_size,
         batch_wait_ms=batch_wait_ms,
+        prompt_cache_size=prompt_cache_size,
     )
 
     app = FastAPI(title="Qwen3-TTS Local Worker")
@@ -335,6 +424,7 @@ def _build_app(
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
+            "backend": "qwen3_tts",
             "mode": mode,
             "model_path": model_path,
             "attn_implementation": attn_impl,
@@ -371,6 +461,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=9001)
     parser.add_argument("--max-batch-size", type=int, default=6, help="Max concurrent requests batched per GPU step")
     parser.add_argument("--batch-wait-ms", type=float, default=35.0, help="Micro-batching coalesce window in ms")
+    parser.add_argument("--prompt-cache-size", type=int, default=512, help="LRU max cached voice_clone prompts per worker")
     args = parser.parse_args()
 
     app = _build_app(
@@ -379,6 +470,7 @@ def main() -> None:
         device=args.device,
         max_batch_size=args.max_batch_size,
         batch_wait_ms=args.batch_wait_ms,
+        prompt_cache_size=args.prompt_cache_size,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 

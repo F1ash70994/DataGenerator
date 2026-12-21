@@ -55,6 +55,8 @@ acoustic:
   aec_echo_attenuation_db: [18.0, 28.0]
   aec_echo_delay_ms: [20, 60]
   speech_target_dbfs: -20.0
+  # Backchannel 短词防复读：0 = 跳过磁盘缓存（每次自然随机韵律且不破坏 GPU batch=6）；>0 = 轮换 N 个缓存变体
+  backchannel_cache_variants: 0
 
 # 质检阈值
 qc:

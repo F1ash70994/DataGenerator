@@ -307,6 +307,138 @@ class TestElasticRuntime(unittest.TestCase):
             sup._tts_workers.clear()
             sup.shutdown_all()
 
+    def test_multi_tts_elastic_planning_scale_down_protection_and_yaml_loading(self) -> None:
+        from datagen.providers.tts import resolve_qwen3_custom_voice_speaker
+        from datagen.runtime.supervisor import TTSBackendSpec
+        from run_elastic import load_tts_backends_yaml
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+        backends = [
+            TTSBackendSpec(
+                name="qwen3-clone",
+                kind="qwen3_tts",
+                model_path="/models/Qwen3-TTS-Base",
+                mode="voice_clone",
+                python_bin="/envs/datagen/bin/python",
+                weight=0.50,
+                worker_vram_gb=7.0,
+                batch_size=6,
+                min_workers=1,
+                gpus=[2, 3],
+            ),
+            TTSBackendSpec(
+                name="cosyvoice2",
+                kind="cosyvoice",
+                model_path="/models/CosyVoice2-0.5B",
+                mode="instruct_clone",
+                python_bin="/envs/cosyvoice/bin/python",
+                weight=0.35,
+                worker_vram_gb=5.5,
+                batch_size=2,
+                min_workers=1,
+                gpus=[2, 3],
+                extra_server_args=["--cosyvoice-repo", "/repos/CosyVoice"],
+            ),
+            TTSBackendSpec(
+                name="indextts2",
+                kind="indextts",
+                model_path="/models/IndexTTS-2",
+                mode="instruct_clone",
+                python_bin="/envs/indextts/bin/python",
+                weight=0.15,
+                worker_vram_gb=8.5,
+                batch_size=1,
+                min_workers=1,
+                gpus=[2, 3],
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            sup = ElasticServiceSupervisor(
+                root_dir=Path(td),
+                llm_model="/models/Qwen3-8B",
+                tts_model="/models/Qwen3-TTS-Base",
+                tts_gpus=[2, 3],
+                reserve_gb=15.0,
+                max_tts_per_gpu=6,
+                max_total_tts=10,
+                tts_backends=backends,
+            )
+
+            # 1) Initial heterogeneous VRAM planning respects reserve_gb & covers every backend's min_workers
+            statuses = {
+                2: GPUStatus(gpu_id=2, total_gb=141.0, used_gb=86.0, free_gb=55.0),  # 40 GiB usable
+                3: GPUStatus(gpu_id=3, total_gb=141.0, used_gb=96.0, free_gb=45.0),  # 30 GiB usable
+            }
+            planned = sup._plan_initial_multi_backend_slots(statuses)
+            self.assertEqual(len(planned), 10)
+            by_backend: dict[str, int] = {}
+            vram_by_gpu: dict[int, float] = {2: 0.0, 3: 0.0}
+            for gid, spec in planned:
+                by_backend[spec.name] = by_backend.get(spec.name, 0) + 1
+                vram_by_gpu[gid] += spec.worker_vram_gb
+            # Every backend has >= min_workers=1, weighted ordering qwen3 >= cosyvoice >= indextts
+            self.assertGreaterEqual(by_backend.get("qwen3-clone", 0), 4)
+            self.assertGreaterEqual(by_backend.get("cosyvoice2", 0), 3)
+            self.assertGreaterEqual(by_backend.get("indextts2", 0), 1)
+            self.assertLessEqual(vram_by_gpu[2], 40.0 + 1e-6)
+            self.assertLessEqual(vram_by_gpu[3], 30.0 + 1e-6)
+
+            # 2) Command builders route to the right script & isolated python venv
+            cmd_q = sup._build_tts_worker_cmd(backends[0], 9001)
+            self.assertEqual(cmd_q[0], "/envs/datagen/bin/python")
+            self.assertIn("scripts/serve_qwen3_tts.py", cmd_q)
+            self.assertIn("--max-batch-size", cmd_q)
+
+            cmd_c = sup._build_tts_worker_cmd(backends[1], 9002)
+            self.assertEqual(cmd_c[0], "/envs/cosyvoice/bin/python")
+            self.assertIn("scripts/serve_cosyvoice.py", cmd_c)
+            self.assertIn("--cosyvoice-repo", cmd_c)
+
+            cmd_i = sup._build_tts_worker_cmd(backends[2], 9003)
+            self.assertEqual(cmd_i[0], "/envs/indextts/bin/python")
+            self.assertIn("scripts/serve_indextts.py", cmd_i)
+
+            # 3) Scale-down protects the sole worker of a backend (min_workers=1) when surplus workers exist
+            sup._tts_workers = [
+                ManagedTTSWorker(gpu_id=2, port=9001, url="http://127.0.0.1:9001", proc=_FakeProc(), backend_name="qwen3-clone"),  # type: ignore[arg-type]
+                ManagedTTSWorker(gpu_id=2, port=9002, url="http://127.0.0.1:9002", proc=_FakeProc(), backend_name="qwen3-clone"),  # type: ignore[arg-type]
+                ManagedTTSWorker(gpu_id=2, port=9003, url="http://127.0.0.1:9003", proc=_FakeProc(), backend_name="qwen3-clone"),  # type: ignore[arg-type]
+                ManagedTTSWorker(gpu_id=2, port=9004, url="http://127.0.0.1:9004", proc=_FakeProc(), backend_name="cosyvoice2"),  # type: ignore[arg-type]
+            ]
+            victims = sup._select_scale_down_victims(gpu_id=2, n_rem=2)
+            self.assertEqual(len(victims), 2)
+            self.assertTrue(all(v.backend_name == "qwen3-clone" for v in victims))
+            sup._tts_workers.clear()
+            sup.shutdown_all()
+
+        # 4) YAML template parses cleanly into managed backends
+        example_yaml = Path(__file__).resolve().parents[1] / "configs" / "tts_backends.example.yaml"
+        managed, external = load_tts_backends_yaml(
+            path=example_yaml,
+            default_gpus=[2, 3],
+            default_worker_vram_gb=7.0,
+            default_batch_size=6,
+            default_python=None,
+        )
+        self.assertGreaterEqual(len(managed), 3)
+        self.assertEqual(external, [])
+        self.assertIn("cosyvoice", {b.kind for b in managed})
+        self.assertIn("indextts", {b.kind for b in managed})
+
+        # 5) CustomVoice deterministic speaker resolution maps gender/voice_id cleanly
+        spk_m = resolve_qwen3_custom_voice_speaker(
+            speaker="zh_user_01", voice_id="zh_user_01", gender="male", language="Chinese"
+        )
+        spk_f = resolve_qwen3_custom_voice_speaker(
+            speaker="zh_user_02", voice_id="zh_user_02", gender="female", language="Chinese"
+        )
+        self.assertIn(spk_m, {"Uncle_Fu", "Dylan", "Eric", "Ryan"})
+        self.assertIn(spk_f, {"Vivian", "Serena"})
+
 
 if __name__ == "__main__":
     unittest.main()

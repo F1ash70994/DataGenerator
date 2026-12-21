@@ -37,16 +37,19 @@ from datagen.core.config import (  # noqa: E402
     FullDuplexConfig,
     LLMEndpointConfig,
     TTSEndpointConfig,
+    _expand_env,
     load_yaml_config,
 )
 from datagen.core.task import TaskContext  # noqa: E402
 from datagen.providers.aligner import HTTPAlignerProvider, ProportionalAligner  # noqa: E402
-from datagen.providers.base import AlignerProvider, WeightedRouter  # noqa: E402
+from datagen.providers.base import AlignerProvider, TTSProvider, WeightedRouter  # noqa: E402
 from datagen.providers.llm import MockTextLLM, OpenAICompatLLM  # noqa: E402
 from datagen.providers.tts import MockTTSProvider, Qwen3TTSProvider  # noqa: E402
-from datagen.runtime.supervisor import ElasticServiceSupervisor  # noqa: E402
+from datagen.runtime.supervisor import ElasticServiceSupervisor, TTSBackendSpec  # noqa: E402
 from datagen.runtime.vram import DEFAULT_RESERVE_GB, TTS_WORKER_VRAM_GB  # noqa: E402
 from datagen.tasks.full_duplex import FullDuplexTask  # noqa: E402
+
+import yaml  # noqa: E402
 
 logger = logging.getLogger("run_elastic")
 
@@ -72,6 +75,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--llm-model", default="/lizhou/models/Qwen3-8B")
     p.add_argument("--tts-model", default="/lizhou/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
     p.add_argument("--tts-mode", default="voice_design", choices=["voice_design", "voice_clone", "custom_voice"])
+    p.add_argument(
+        "--tts-backends-config",
+        default=None,
+        help="Optional YAML file defining multiple heterogeneous TTS backends (e.g. configs/tts_backends.example.yaml) "
+        "managed jointly under elastic VRAM scheduling + optional external TTS endpoints.",
+    )
     p.add_argument("--llm-gpu", type=int, default=0)
     p.add_argument("--tts-gpus", default="0,1", help="Comma-separated GPU IDs eligible for elastic TTS workers")
     p.add_argument("--llm-port", type=int, default=8000, help="Local port for vLLM server (change if 8000 is occupied)")
@@ -99,6 +108,66 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--log-file", default=None, help="Optional log file path (writes console + file natively without `| tee`)")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return p.parse_args()
+
+
+def load_tts_backends_yaml(
+    path: str | Path,
+    default_gpus: list[int],
+    default_worker_vram_gb: float,
+    default_batch_size: int,
+    default_python: Optional[str],
+) -> tuple[list[TTSBackendSpec], list[TTSEndpointConfig]]:
+    """Load heterogeneous managed local TTS backends + optional static/external TTS providers from YAML."""
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    expanded = _expand_env(raw)
+    items = expanded.get("tts_backends", []) if isinstance(expanded, dict) else expanded
+    if not isinstance(items, list):
+        raise ValueError(f"Expected `tts_backends` list in {path}")
+
+    managed: list[TTSBackendSpec] = []
+    external: list[TTSEndpointConfig] = []
+
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        weight = float(entry.get("weight", 1.0))
+        if weight <= 0:
+            continue
+        if entry.get("endpoints"):
+            external.append(TTSEndpointConfig.model_validate(entry))
+            continue
+
+        raw_gpus = entry.get("gpus")
+        if isinstance(raw_gpus, str):
+            gpus = [int(x.strip()) for x in raw_gpus.split(",") if x.strip()]
+        elif isinstance(raw_gpus, list):
+            gpus = [int(x) for x in raw_gpus]
+        else:
+            gpus = list(default_gpus)
+
+        managed.append(
+            TTSBackendSpec(
+                name=str(entry["name"]),
+                kind=entry.get("kind", "qwen3_tts"),
+                model_path=str(entry.get("model_path", "")),
+                mode=str(entry.get("mode", "voice_clone")),
+                python_bin=entry.get("python_bin") or default_python,
+                server_script=entry.get("server_script"),
+                weight=weight,
+                worker_vram_gb=float(entry.get("worker_vram_gb", default_worker_vram_gb)),
+                batch_size=int(entry.get("batch_size", default_batch_size)),
+                api_format=entry.get("api_format", "custom"),
+                min_workers=int(entry.get("min_workers", 1)),
+                max_workers=int(entry["max_workers"]) if entry.get("max_workers") is not None else None,
+                gpus=gpus,
+                supports_emotion_instruct=entry.get("supports_emotion_instruct"),
+                requires_ref_audio=entry.get("requires_ref_audio"),
+                extra_server_args=[str(a) for a in entry.get("extra_server_args", [])],
+                extra_params=dict(entry.get("extra_params", {})),
+            )
+        )
+
+    return managed, external
 
 
 async def run_async(args: argparse.Namespace) -> None:
@@ -157,13 +226,27 @@ async def run_async(args: argparse.Namespace) -> None:
     monitor_task: asyncio.Task[None] | None = None
 
     try:
-        qwen_tts_provider: Qwen3TTSProvider | None = None
+        managed_tts_providers: dict[str, Qwen3TTSProvider] = {}
+        managed_backend_specs: list[TTSBackendSpec] | None = None
+        external_tts_cfgs: list[TTSEndpointConfig] = []
+        if args.tts_backends_config:
+            managed_backend_specs, external_tts_cfgs = load_tts_backends_yaml(
+                path=args.tts_backends_config,
+                default_gpus=tts_gpus,
+                default_worker_vram_gb=args.tts_worker_gb,
+                default_batch_size=args.tts_batch_size,
+                default_python=args.tts_python,
+            )
+            if need_tts and not managed_backend_specs and not external_tts_cfgs:
+                raise ValueError(f"No enabled TTS backends found in {args.tts_backends_config}")
+
         if args.mock:
             llm_router = WeightedRouter([(MockTextLLM(), 1.0)])
             tts_router = WeightedRouter(
                 [(MockTTSProvider(sample_rate=task_cfg.acoustic.sample_rate, cache_dir=args.tts_cache_dir), 1.0)]
             )
         else:
+            need_managed_tts = need_tts and (managed_backend_specs is None or len(managed_backend_specs) > 0)
             supervisor = ElasticServiceSupervisor(
                 root_dir=ROOT_DIR,
                 llm_model=args.llm_model,
@@ -186,8 +269,9 @@ async def run_async(args: argparse.Namespace) -> None:
                 aligner_port=args.aligner_port,
                 aligner_python=args.aligner_python,
                 tts_batch_size=args.tts_batch_size,
+                tts_backends=managed_backend_specs if managed_backend_specs else None,
             )
-            llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_tts)
+            llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_managed_tts)
 
             if need_tts and supervisor.aligner_url:
                 aligner = HTTPAlignerProvider(
@@ -215,25 +299,53 @@ async def run_async(args: argparse.Namespace) -> None:
                 llm_router = WeightedRouter([(MockTextLLM(), 1.0)])
 
             if need_tts:
-                tts_cfg = TTSEndpointConfig(
-                    name="local-qwen3-tts",
-                    kind="qwen3_tts",
-                    api_format="custom",
-                    endpoints=tts_urls,
-                    model=Path(args.tts_model).name,
-                    max_concurrency_per_endpoint=max(1, args.tts_batch_size),
-                    timeout_s=180.0,
+                router_entries: list[tuple[TTSProvider, float]] = []
+                if need_managed_tts:
+                    for spec in supervisor.tts_backends:
+                        urls = supervisor.ready_urls_by_backend.get(spec.name, [])
+                        if len(supervisor.tts_backends) == 1 and not urls:
+                            urls = tts_urls
+                        tts_cfg = TTSEndpointConfig(
+                            name=spec.name,
+                            kind=spec.kind,
+                            api_format=spec.api_format,
+                            endpoints=urls,
+                            model=Path(spec.model_path).name if spec.model_path else spec.name,
+                            mode=spec.mode,
+                            max_concurrency_per_endpoint=max(1, spec.batch_size),
+                            timeout_s=180.0,
+                            weight=spec.weight,
+                            supports_emotion_instruct=spec.supports_emotion_instruct,
+                            requires_ref_audio=spec.requires_ref_audio,
+                            extra_params=spec.extra_params,
+                        )
+                        prov = Qwen3TTSProvider(
+                            tts_cfg,
+                            cache_dir=args.tts_cache_dir,
+                            allow_empty_endpoints=(len(supervisor.tts_backends) > 1 or bool(external_tts_cfgs)),
+                        )
+                        managed_tts_providers[spec.name] = prov
+                        router_entries.append((prov, spec.weight))
+
+                for ext_cfg in external_tts_cfgs:
+                    ext_prov = Qwen3TTSProvider(ext_cfg, cache_dir=args.tts_cache_dir)
+                    router_entries.append((ext_prov, ext_cfg.weight))
+
+                tts_router = WeightedRouter(router_entries)
+                summary = ", ".join(
+                    f"{p.name}(w={w}, eps={len(getattr(p, 'active_endpoints', []))}, "
+                    f"emo={getattr(p, 'supports_emotion_instruct', False)})"
+                    for p, w in router_entries
                 )
-                qwen_tts_provider = Qwen3TTSProvider(tts_cfg, cache_dir=args.tts_cache_dir)
-                tts_router = WeightedRouter([(qwen_tts_provider, 1.0)])
+                logger.info("Active TTS router pool: %s", summary)
             else:
                 tts_router = WeightedRouter(
                     [(MockTTSProvider(sample_rate=task_cfg.acoustic.sample_rate, cache_dir=args.tts_cache_dir), 1.0)]
                 )
 
-            if need_tts:
+            if need_managed_tts and managed_tts_providers:
                 monitor_task = asyncio.create_task(
-                    supervisor.monitor_loop(tts_provider=qwen_tts_provider, stop_event=stop_event)
+                    supervisor.monitor_loop(tts_providers=managed_tts_providers, stop_event=stop_event)
                 )
 
         ctx = TaskContext(

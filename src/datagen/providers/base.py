@@ -3,7 +3,7 @@ from __future__ import annotations
 import random
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import Callable, Generic, TypeVar
 
 import numpy as np
 
@@ -58,6 +58,8 @@ class TTSProvider(ABC):
         language: str = "zh",
         style_instruct: str | None = None,
         seed: int | None = None,
+        use_cache: bool = True,
+        cache_variant: int | None = None,
     ) -> AudioBuffer:
         """Synthesize mono waveform for the given text and voice profile."""
 
@@ -119,6 +121,25 @@ class WeightedRouter(Generic[T]):
             return self._providers[0]
         r = rng or random
         return r.choices(self._providers, weights=self._weights, k=1)[0]
+
+    def pick_matching(
+        self,
+        predicate: Callable[[T], bool],
+        rng: random.Random | None = None,
+        preferred_name: str | None = None,
+    ) -> T:
+        """Pick a weighted provider satisfying `predicate`, falling back to `pick()` if none match."""
+        if preferred_name:
+            for p in self._providers:
+                if getattr(p, "name", None) == preferred_name and predicate(p):
+                    return p
+        eligible = [(p, w) for p, w in zip(self._providers, self._weights) if predicate(p)]
+        if not eligible:
+            return self.pick(rng=rng, preferred_name=preferred_name)
+        if len(eligible) == 1:
+            return eligible[0][0]
+        r = rng or random
+        return r.choices([p for p, _ in eligible], weights=[w for _, w in eligible], k=1)[0]
 
     @property
     def all_providers(self) -> list[T]:

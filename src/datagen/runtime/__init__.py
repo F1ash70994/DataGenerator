@@ -1,4 +1,4 @@
-from datagen.runtime.supervisor import ElasticServiceSupervisor
+from datagen.runtime.supervisor import ElasticServiceSupervisor, ManagedTTSWorker, TTSBackendSpec
 from datagen.runtime.vram import (
     DEFAULT_RESERVE_GB,
     TTS_WORKER_VRAM_GB,
@@ -19,6 +19,8 @@ __all__ = [
     "ElasticServiceSupervisor",
     "GPUStatus",
     "LLMPlan",
+    "ManagedTTSWorker",
+    "TTSBackendSpec",
     "TTSPlan",
     "TTSScalingDelta",
     "plan_llm",

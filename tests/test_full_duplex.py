@@ -649,6 +649,353 @@ class TestFullDuplexPipeline(unittest.TestCase):
         self.assertIn((4,), seen_turn_ids)
         self.assertIn((2, 4), seen_turn_ids)
 
+    def test_expanded_backchannel_pool_all_entries_valid_short(self) -> None:
+        from datagen.tasks.full_duplex.planner import BACKCHANNEL_POOL
+        from datagen.tasks.full_duplex.script_gen import _is_valid_short_backchannel
+
+        for lang in ("zh", "en"):
+            for role in ("user", "assistant"):
+                pool = BACKCHANNEL_POOL[lang][role]
+                self.assertGreaterEqual(len(pool), 20, f"Pool {lang}/{role} should have >=20 variants")
+                self.assertEqual(len(pool), len(set(pool)), f"Duplicate entries in {lang}/{role}")
+                for txt in pool:
+                    self.assertTrue(
+                        _is_valid_short_backchannel(txt, lang),
+                        f"Invalid short backchannel in {lang}/{role}: {txt!r}",
+                    )
+
+    def test_combine_tts_instruct_modes_and_backchannel_cache_bypass_preserves_batching(self) -> None:
+        from datagen.core.schema import VoiceProfile
+        from datagen.providers.base import AudioBuffer, TTSProvider, WeightedRouter
+        from datagen.providers.tts import combine_tts_instruct
+
+        # 1) voice_design concatenates timbre + emotion instead of clobbering timbre
+        combined_zh = combine_tts_instruct(
+            voice_instruct="65岁退休老教授，声音苍老温和",
+            style_instruct="语速偏快、略显急促赶时间的口吻",
+            language="zh",
+            kind="qwen3_tts",
+            mode="voice_design",
+        )
+        self.assertIsNotNone(combined_zh)
+        assert combined_zh is not None
+        self.assertIn("65岁退休老教授", combined_zh)
+        self.assertIn("语速偏快", combined_zh)
+
+        # 2) cosyvoice / indextts / custom_voice pass pure emotion style instruct
+        cosy_emo = combine_tts_instruct(
+            voice_instruct="28岁普通年轻男性",
+            style_instruct="语速偏快、略显急促赶时间的口吻",
+            language="zh",
+            kind="cosyvoice",
+            mode="instruct_clone",
+        )
+        self.assertEqual(cosy_emo, "语速偏快、略显急促赶时间的口吻")
+
+        # 3) qwen3_tts voice_clone returns None so cache key is not fragmented by unused instruct
+        self.assertIsNone(
+            combine_tts_instruct(
+                voice_instruct="28岁普通年轻男性",
+                style_instruct="语速偏快",
+                language="zh",
+                kind="qwen3_tts",
+                mode="voice_clone",
+            )
+        )
+
+        # 4) Backchannel synthesis bypasses cache when backchannel_cache_variants=0 WITHOUT passing seed
+        calls: list[dict[str, object]] = []
+
+        class _SpyTTS(TTSProvider):
+            def __init__(self, name: str, requires_ref_audio: bool = False, active: bool = True) -> None:
+                self.name = name
+                self.requires_ref_audio = requires_ref_audio
+                self.has_active_endpoints = active
+
+            async def synthesize(
+                self,
+                text: str,
+                voice: VoiceProfile,
+                language: str = "zh",
+                style_instruct: str | None = None,
+                seed: int | None = None,
+                use_cache: bool = True,
+                cache_variant: int | None = None,
+            ) -> AudioBuffer:
+                calls.append(
+                    {
+                        "provider": self.name,
+                        "text": text,
+                        "voice_id": voice.voice_id,
+                        "seed": seed,
+                        "use_cache": use_cache,
+                        "cache_variant": cache_variant,
+                    }
+                )
+                return AudioBuffer(samples=np.full(4000, 0.1, dtype=np.float32), sample_rate=16000)
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                tmpdir = Path(td)
+                cfg = FullDuplexConfig()
+                cfg.acoustic.backchannel_cache_variants = 0
+                ctx = self._make_ctx(tmpdir)
+                spy_a = _SpyTTS("tts-a")
+                spy_b = _SpyTTS("tts-b")
+                spy_clone_only = _SpyTTS("tts-clone-only", requires_ref_audio=True)
+                spy_dead = _SpyTTS("tts-dead", active=False)
+                router = WeightedRouter([(spy_a, 0.5), (spy_b, 0.5), (spy_clone_only, 5.0), (spy_dead, 5.0)])
+                renderer = FullDuplexRenderer(
+                    cfg=cfg,
+                    tts_router=router,
+                    aligner=ctx.aligner,
+                    voice_bank=VoiceBank.from_jsonl(None),  # default voices have ref_audio_path=None
+                )
+
+                seen_providers: set[str] = set()
+                for idx in range(16):
+                    plan = DialoguePlan(
+                        sample_id=f"multi_tts_{idx:02d}",
+                        seed=500 + idx,
+                        language="zh",
+                        pattern="user_backchannel",
+                        scenario="test",
+                        user_persona="u",
+                        assistant_persona="a",
+                        planned_events=PATTERN_EVENTS["user_backchannel"],
+                        user_emotion="hurried",
+                        user_emotion_instruct="语速偏快",
+                    )
+                    script = await generate_dialogue_script(plan, ctx.llm_router)
+                    sample = await renderer.render_sample(script, tmpdir / "audio")
+
+                    # Speaker-locked routing: all user events (turns + backchannels) must share 1 provider,
+                    # and all assistant events must share 1 provider; incompatible/dead providers never picked.
+                    user_provs = {e.tts_provider for e in sample.events if e.track == "user" and e.tts_provider}
+                    asst_provs = {e.tts_provider for e in sample.events if e.track == "assistant" and e.tts_provider}
+                    self.assertEqual(len(user_provs), 1, f"User switched TTS mid-dialogue: {user_provs}")
+                    self.assertEqual(len(asst_provs), 1, f"Assistant switched TTS mid-dialogue: {asst_provs}")
+                    self.assertNotIn("tts-clone-only", user_provs | asst_provs)
+                    self.assertNotIn("tts-dead", user_provs | asst_provs)
+                    seen_providers.update(user_provs | asst_provs)
+
+                self.assertEqual(seen_providers, {"tts-a", "tts-b"})
+                # Backchannel calls must have use_cache=False and seed=None (preserving GPU micro-batching!)
+                bc_calls = [c for c in calls if c["use_cache"] is False]
+                self.assertGreater(len(bc_calls), 0)
+                for c in bc_calls:
+                    self.assertIsNone(c["seed"])
+                    self.assertIsNone(c["cache_variant"])
+
+        asyncio.run(_run())
+
+    def test_emilia_zero_copy_voice_bank_tar_and_unpacked(self) -> None:
+        import io
+        import sys
+        import tarfile
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        from build_emilia_voice_bank import build_voice_bank
+
+        # --- Case 1: WebDataset .tar shards (zero-copy O(1) tar:// URI) ---
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "Emilia-Dataset"
+            zh_tar = root / "Emilia" / "ZH" / "ZH-B000000.tar"
+            en_tar = root / "Emilia" / "EN" / "EN-B000000.tar"
+            zh_tar.parent.mkdir(parents=True, exist_ok=True)
+            en_tar.parent.mkdir(parents=True, exist_ok=True)
+
+            def _add_tar_pair(tf: tarfile.TarFile, key: str, meta: dict, audio_bytes: bytes) -> None:
+                jb = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+                ti_j = tarfile.TarInfo(name=f"{key}.json")
+                ti_j.size = len(jb)
+                tf.addfile(ti_j, io.BytesIO(jb))
+                ti_a = tarfile.TarInfo(name=f"{key}.mp3")
+                ti_a.size = len(audio_bytes)
+                tf.addfile(ti_a, io.BytesIO(audio_bytes))
+
+            with tarfile.open(zh_tar, "w:") as tf:
+                # Valid ZH speakers (2 clips for S001 -> must deduplicate and keep higher DNSMOS)
+                _add_tar_pair(
+                    tf,
+                    "ZH_B00000_S001_W001",
+                    {
+                        "id": "ZH_B00000_S001_W001",
+                        "speaker": "ZH_B00000_S001",
+                        "language": "zh",
+                        "duration": 5.2,
+                        "dnsmos": 3.35,
+                        "text": "今天下午我们去公园散步，顺便买杯热美式咖啡回来。",
+                    },
+                    b"FAKE_MP3_ZH_S001_LOW",
+                )
+                _add_tar_pair(
+                    tf,
+                    "ZH_B00000_S001_W002",
+                    {
+                        "id": "ZH_B00000_S001_W002",
+                        "speaker": "ZH_B00000_S001",
+                        "language": "zh",
+                        "duration": 5.5,
+                        "dnsmos": 3.65,
+                        "text": "周末天气不错，可以带家里人去西湖边上好好逛一逛。",
+                    },
+                    b"FAKE_MP3_ZH_S001_BEST",
+                )
+                # Invalid clips: too short, low dnsmos, music tag
+                _add_tar_pair(
+                    tf,
+                    "ZH_B00000_S002_W001",
+                    {
+                        "id": "ZH_B00000_S002_W001",
+                        "speaker": "ZH_B00000_S002",
+                        "language": "zh",
+                        "duration": 1.8,
+                        "dnsmos": 3.6,
+                        "text": "太短了不应该被选中。",
+                    },
+                    b"TOO_SHORT",
+                )
+                _add_tar_pair(
+                    tf,
+                    "ZH_B00000_S003_W001",
+                    {
+                        "id": "ZH_B00000_S003_W001",
+                        "speaker": "ZH_B00000_S003",
+                        "language": "zh",
+                        "duration": 5.0,
+                        "dnsmos": 2.7,
+                        "text": "这条音频噪声太大，质量分数不达标应该被过滤掉。",
+                    },
+                    b"LOW_MOS",
+                )
+                _add_tar_pair(
+                    tf,
+                    "ZH_B00000_S004_W001",
+                    {
+                        "id": "ZH_B00000_S004_W001",
+                        "speaker": "ZH_B00000_S004",
+                        "language": "zh",
+                        "duration": 5.1,
+                        "dnsmos": 3.5,
+                        "text": "这句里面有 [music] 背景音乐标记，应该被自动剔除。",
+                    },
+                    b"HAS_MUSIC",
+                )
+
+            with tarfile.open(en_tar, "w:") as tf:
+                _add_tar_pair(
+                    tf,
+                    "EN_B00000_S001_W001",
+                    {
+                        "id": "EN_B00000_S001_W001",
+                        "speaker": "EN_B00000_S001",
+                        "language": "en",
+                        "duration": 5.4,
+                        "dnsmos": 3.55,
+                        "text": "Let us check the weekend forecast before we plan our road trip up north.",
+                    },
+                    b"FAKE_MP3_EN_S001_BYTES",
+                )
+
+            # Seed existing assistant manifest
+            asst_jsonl = Path(td) / "voices.local.jsonl"
+            asst_jsonl.write_text(
+                json.dumps(
+                    {
+                        "voice_id": "zh_asst_01",
+                        "language": "zh",
+                        "gender": "female",
+                        "role_hint": "assistant",
+                        "ref_audio_path": "/tmp/zh_asst_01.wav",
+                        "ref_text": "您好，请问有什么可以帮您？",
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "voice_id": "en_asst_01",
+                        "language": "en",
+                        "gender": "female",
+                        "role_hint": "assistant",
+                        "ref_audio_path": "/tmp/en_asst_01.wav",
+                        "ref_text": "Hi there, how can I help you today?",
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            out_jsonl = Path(td) / "voices.emilia.jsonl"
+            stats = build_voice_bank(
+                emilia_root=root,
+                output_jsonl=out_jsonl,
+                zh_count=5,
+                en_count=5,
+                keep_assistants_from=asst_jsonl,
+            )
+            self.assertEqual(stats["detected_layout"], "tar")
+            self.assertEqual(stats["zh_assistant"], 1)
+            self.assertEqual(stats["en_assistant"], 1)
+            self.assertEqual(stats["zh_user"], 1)
+            self.assertEqual(stats["en_user"], 1)
+
+            # Verify VoiceBank loads cleanly & tar:// byte-range URI reads exact original audio bytes
+            vb = VoiceBank.from_jsonl(out_jsonl)
+            zh_users = [v for v in vb.voices if v.language == "zh" and v.role_hint == "user"]
+            self.assertEqual(len(zh_users), 1)
+            self.assertEqual(zh_users[0].speaker_id, "ZH_B00000_S001")
+            self.assertEqual(zh_users[0].dnsmos, 3.65)
+            uri = zh_users[0].ref_audio_path or ""
+            self.assertTrue(uri.startswith("tar://"))
+            parsed = urlparse(uri)
+            qs = parse_qs(parsed.query)
+            with open(unquote(parsed.path), "rb") as fp:
+                fp.seek(int(qs["offset"][0]))
+                raw = fp.read(int(qs["size"][0]))
+            self.assertEqual(raw, b"FAKE_MP3_ZH_S001_BEST")
+
+        # --- Case 2: Unpacked audio + sidecar .json (zero-copy direct path) ---
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "Emilia-Unpacked"
+            zh_dir = root / "ZH" / "ZH_B00001"
+            zh_dir.mkdir(parents=True, exist_ok=True)
+            mp3_p = zh_dir / "ZH_B00001_S010_W001.mp3"
+            mp3_p.write_bytes(b"DIRECT_MP3_BYTES")
+            (zh_dir / "ZH_B00001_S010_W001.json").write_text(
+                json.dumps(
+                    {
+                        "id": "ZH_B00001_S010_W001",
+                        "speaker": "ZH_B00001_S010",
+                        "language": "zh",
+                        "duration": 5.0,
+                        "dnsmos": 3.5,
+                        "text": "明天上午九点半的会议记得提前把方案发到群里。",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            out_jsonl = Path(td) / "voices.unpacked.jsonl"
+            stats2 = build_voice_bank(
+                emilia_root=root,
+                output_jsonl=out_jsonl,
+                zh_count=2,
+                en_count=0,
+                keep_assistants_from=None,
+                assistants_per_lang=0,
+            )
+            self.assertEqual(stats2["detected_layout"], "unpacked")
+            self.assertEqual(stats2["zero_copy_storage_modes"], ["direct_path"])
+            vb2 = VoiceBank.from_jsonl(out_jsonl)
+            self.assertEqual(len(vb2.voices), 1)
+            self.assertEqual(vb2.voices[0].ref_audio_path, str(mp3_p.resolve()))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,90 @@
+# 四模型 SOTA 多 TTS 异构并发池配置模板（用于 scripts/run_elastic.py --tts-backends-config）
+#
+# 四大互补底层架构：
+#   1) Qwen3-TTS-12Hz-1.7B-Base        (12Hz 离散 Codec, voice_clone, batch=6 高吞吐)
+#   2) Fun-CosyVoice3-0.5B-2512        (25Hz FSQ + Flow Matching, 克隆 + 情绪/语速/方言 instruct)
+#   3) IndexTTS-2.5                    (25Hz Zipformer + GRPO RL, 克隆 + emo_text 强情绪解耦)
+#   4) Qwen3-TTS-12Hz-1.7B-CustomVoice (12Hz 离散 Codec, 零新增环境 + 情绪 instruct)
+#
+# 使用方式：
+#   cp configs/tts_backends.example.yaml configs/tts_backends.local.yaml
+#   # 暂未下载/未建环境的模型先将 weight 设为 0，即可自动跳过；下完一个启用一个！
+
+tts_backends:
+  # ---------------------------------------------------------------------------
+  # 1) Qwen3-TTS Base (voice_clone) — 高保真 50/千人音色克隆主力，支持 batch=6
+  # ---------------------------------------------------------------------------
+  - name: qwen3-clone
+    kind: qwen3_tts
+    mode: voice_clone
+    model_path: /mnt/yanshuchang/lizhou/models/Qwen3-TTS-12Hz-1.7B-Base
+    python_bin: /mnt/yanshuchang/lizhou/framework/DataGenerator/envs/datagen/bin/python
+    weight: 0.30
+    worker_vram_gb: 7.0
+    batch_size: 6
+    min_workers: 1
+    gpus: [2, 3]
+
+  # ---------------------------------------------------------------------------
+  # 2) Fun-CosyVoice3-0.5B-2512 (instruct_clone) — 音色克隆 + 情绪/语速/方言 instruct 同时生效
+  # ---------------------------------------------------------------------------
+  - name: cosyvoice3-instruct
+    kind: cosyvoice
+    mode: instruct_clone
+    model_path: /mnt/yanshuchang/lizhou/models/Fun-CosyVoice3-0.5B-2512
+    python_bin: /mnt/yanshuchang/lizhou/framework/DataGenerator/envs/cosyvoice/bin/python
+    weight: 0.30
+    worker_vram_gb: 5.5
+    batch_size: 2
+    min_workers: 1
+    gpus: [2, 3]
+    extra_server_args:
+      - --cosyvoice-repo
+      - /mnt/yanshuchang/lizhou/repos/CosyVoice
+
+  # ---------------------------------------------------------------------------
+  # 3) IndexTTS-2.5 (instruct_clone) — 音色克隆 + emo_text 强情绪解耦控制（H200 自动启用 bf16）
+  # ---------------------------------------------------------------------------
+  - name: indextts25-emo
+    kind: indextts
+    mode: instruct_clone
+    model_path: /mnt/yanshuchang/lizhou/models/IndexTTS-2.5
+    python_bin: /mnt/yanshuchang/lizhou/framework/DataGenerator/envs/indextts/bin/python
+    weight: 0.25
+    worker_vram_gb: 8.0
+    batch_size: 1
+    min_workers: 1
+    gpus: [2, 3]
+    extra_server_args:
+      - --indextts-repo
+      - /mnt/yanshuchang/lizhou/repos/index-tts
+      - --emo-alpha
+      - "0.75"
+
+  # ---------------------------------------------------------------------------
+  # 4) Qwen3-TTS CustomVoice (custom_voice) — 零新增虚拟环境，支持情绪 instruct
+  #    serve_qwen3_tts.py 会按 (voice_id, gender, language) 自动映射内置音色，直接兼容 voices.local.jsonl
+  # ---------------------------------------------------------------------------
+  - name: qwen3-custom-emo
+    kind: qwen3_tts
+    mode: custom_voice
+    model_path: /mnt/yanshuchang/lizhou/models/Qwen3-TTS-12Hz-1.7B-CustomVoice
+    python_bin: /mnt/yanshuchang/lizhou/framework/DataGenerator/envs/datagen/bin/python
+    weight: 0.15
+    worker_vram_gb: 7.0
+    batch_size: 6
+    min_workers: 1
+    gpus: [2, 3]
+
+  # ---------------------------------------------------------------------------
+  # 5) （可选）外部或已常驻的 HTTP/OpenAI TTS 接口（配置 endpoints 后不占用本地弹性显存）
+  # ---------------------------------------------------------------------------
+  # - name: external-openai-tts
+  #   kind: openai_speech
+  #   api_format: openai
+  #   endpoints:
+  #     - https://api.openai.com
+  #   api_key: ${OPENAI_API_KEY}
+  #   model: gpt-4o-mini-tts
+  #   max_concurrency_per_endpoint: 8
+  #   weight: 0.10

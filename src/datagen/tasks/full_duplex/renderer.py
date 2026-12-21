@@ -118,6 +118,26 @@ class FullDuplexRenderer:
         self.aligner = aligner
         self.voice_bank = voice_bank
 
+    def _pick_provider_for_voice(
+        self,
+        voice: VoiceProfile,
+        rng: random.Random,
+    ) -> TTSProvider:
+        """Select one compatible, healthy TTS provider for a speaker role (locked for the whole dialogue)."""
+
+        def _is_compatible(prov: TTSProvider) -> bool:
+            if not getattr(prov, "has_active_endpoints", True):
+                return False
+            if getattr(prov, "requires_ref_audio", False) and not voice.ref_audio_path:
+                return False
+            return True
+
+        return self.tts_router.pick_matching(
+            predicate=_is_compatible,
+            rng=rng,
+            preferred_name=voice.tts_provider,
+        )
+
     async def _synth_clip(
         self,
         text: str,
@@ -125,19 +145,24 @@ class FullDuplexRenderer:
         language: str,
         rng: random.Random,
         style_instruct: str | None = None,
+        provider: TTSProvider | None = None,
+        use_cache: bool = True,
+        cache_variant: int | None = None,
     ) -> tuple[AudioBuffer, str]:
-        provider = self.tts_router.pick(rng=rng, preferred_name=voice.tts_provider)
-        raw = await provider.synthesize(
+        chosen_provider = provider or self._pick_provider_for_voice(voice=voice, rng=rng)
+        raw = await chosen_provider.synthesize(
             text=text,
             voice=voice,
             language=language,
             style_instruct=style_instruct,
+            use_cache=use_cache,
+            cache_variant=cache_variant,
         )
         sr = self.cfg.acoustic.sample_rate
         wav = resample(raw.samples, raw.sample_rate, sr)
         wav = trim_silence(wav, sr, threshold=0.006, pad_ms=25)
         wav = normalize_rms(wav, target_dbfs=self.cfg.acoustic.speech_target_dbfs)
-        return AudioBuffer(samples=wav, sample_rate=sr), provider.name
+        return AudioBuffer(samples=wav, sample_rate=sr), chosen_provider.name
 
     async def render_sample(
         self,
@@ -160,36 +185,57 @@ class FullDuplexRenderer:
             rng=rng,
         )
 
+        # Lock one TTS engine per speaker role for the entire dialogue so intra-dialogue timbre stays consistent,
+        # while still allowing user, assistant, and bystanders to draw from heterogeneous TTS engines.
+        user_provider = self._pick_provider_for_voice(user_voice, rng)
+        asst_provider = self._pick_provider_for_voice(asst_voice, rng)
+        bystander_providers = [self._pick_provider_for_voice(v, rng) for v in bystander_voices]
+
         # ---- Stage 2: Synthesize all turns, backchannels & bystander speeches concurrently ----
         synth_tasks: dict[str, Any] = {}
+        bc_variants = max(0, int(ac.backchannel_cache_variants))
         for turn in script.turns:
             voice = user_voice if turn.speaker == "user" else asst_voice
+            role_provider = user_provider if turn.speaker == "user" else asst_provider
             turn_style = turn.style_instruct or (script.user_emotion_instruct if turn.speaker == "user" else None)
             if turn.event_type == "user_hesitation" and turn.hesitation_parts and len(turn.hesitation_parts) >= 2:
                 for p_idx, part in enumerate(turn.hesitation_parts):
                     key = f"turn_{turn.turn_id}_part_{p_idx}"
                     synth_tasks[key] = self._synth_clip(
-                        part, voice, script.language, rng, turn_style
+                        part, voice, script.language, rng, turn_style, provider=role_provider
                     )
             else:
                 key = f"turn_{turn.turn_id}"
                 synth_tasks[key] = self._synth_clip(
-                    turn.text, voice, script.language, rng, turn_style
+                    turn.text, voice, script.language, rng, turn_style, provider=role_provider
                 )
 
             for bc_idx, bc in enumerate(turn.backchannels):
                 bc_voice = user_voice if bc.speaker == "user" else asst_voice
+                bc_provider = user_provider if bc.speaker == "user" else asst_provider
+                bc_style = script.user_emotion_instruct if bc.speaker == "user" else None
+                bc_use_cache = bc_variants > 0
+                bc_variant = rng.randint(0, bc_variants - 1) if bc_use_cache else None
                 bc_key = f"turn_{turn.turn_id}_bc_{bc_idx}"
                 synth_tasks[bc_key] = self._synth_clip(
-                    bc.text, bc_voice, script.language, rng
+                    bc.text,
+                    bc_voice,
+                    script.language,
+                    rng,
+                    bc_style,
+                    provider=bc_provider,
+                    use_cache=bc_use_cache,
+                    cache_variant=bc_variant,
                 )
 
             for bg_idx, bg in enumerate(turn.background_speeches):
-                bg_voice = bystander_voices[(bg.speaker_idx - 1) % len(bystander_voices)]
+                spk_slot = (bg.speaker_idx - 1) % len(bystander_voices)
+                bg_voice = bystander_voices[spk_slot]
+                bg_provider = bystander_providers[spk_slot]
                 bg_key = f"turn_{turn.turn_id}_bg_{bg_idx}"
                 bg_style = bg.style_instruct or script.bystander_emotion_instruct
                 synth_tasks[bg_key] = self._synth_clip(
-                    bg.text, bg_voice, script.language, rng, bg_style
+                    bg.text, bg_voice, script.language, rng, bg_style, provider=bg_provider
                 )
 
         keys = list(synth_tasks.keys())

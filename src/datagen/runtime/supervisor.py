@@ -11,9 +11,9 @@ import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Literal, Optional
 
 import httpx
 
@@ -32,12 +32,36 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class TTSBackendSpec:
+    """Configuration for one managed local TTS backend inside ElasticServiceSupervisor."""
+
+    name: str
+    kind: Literal["qwen3_tts", "cosyvoice", "indextts", "openai_speech", "generic_http"] = "qwen3_tts"
+    model_path: str = ""
+    mode: str = "voice_clone"
+    python_bin: Optional[str] = None
+    server_script: Optional[str] = None
+    weight: float = 1.0
+    worker_vram_gb: float = TTS_WORKER_VRAM_GB
+    batch_size: int = 6
+    api_format: Literal["custom", "openai"] = "custom"
+    min_workers: int = 1
+    max_workers: Optional[int] = None
+    gpus: Optional[list[int]] = None
+    supports_emotion_instruct: Optional[bool] = None
+    requires_ref_audio: Optional[bool] = None
+    extra_server_args: list[str] = field(default_factory=list)
+    extra_params: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class ManagedTTSWorker:
     gpu_id: int
     port: int
     url: str
     proc: subprocess.Popen[bytes]
     log_fp: Optional[object] = None
+    backend_name: str = "local-qwen3-tts"
 
 
 class ElasticServiceSupervisor:
@@ -79,6 +103,7 @@ class ElasticServiceSupervisor:
         aligner_port: int = 9100,
         aligner_python: str | None = None,
         tts_batch_size: int = 6,
+        tts_backends: Optional[list[TTSBackendSpec]] = None,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.llm_model = llm_model
@@ -127,6 +152,55 @@ class ElasticServiceSupervisor:
         self._warned_busy_ports: set[int] = set()
         self._log_files: list[object] = []
         self._cleaned_up = False
+        self.ready_urls_by_backend: dict[str, list[str]] = {}
+
+        if tts_backends:
+            active_specs: list[TTSBackendSpec] = []
+            for spec in tts_backends:
+                if spec.weight <= 0:
+                    continue
+                resolved_gpus = list(spec.gpus) if spec.gpus is not None else list(self.tts_gpus)
+                active_specs.append(
+                    TTSBackendSpec(
+                        name=spec.name,
+                        kind=spec.kind,
+                        model_path=spec.model_path,
+                        mode=spec.mode,
+                        python_bin=spec.python_bin or self.tts_python,
+                        server_script=spec.server_script,
+                        weight=float(spec.weight),
+                        worker_vram_gb=max(0.5, float(spec.worker_vram_gb)),
+                        batch_size=max(1, int(spec.batch_size)),
+                        api_format=spec.api_format,
+                        min_workers=max(0, int(spec.min_workers)),
+                        max_workers=spec.max_workers,
+                        gpus=resolved_gpus,
+                        supports_emotion_instruct=spec.supports_emotion_instruct,
+                        requires_ref_audio=spec.requires_ref_audio,
+                        extra_server_args=list(spec.extra_server_args),
+                        extra_params=dict(spec.extra_params),
+                    )
+                )
+            if not active_specs:
+                raise ValueError("`tts_backends` must include at least one backend with weight > 0.")
+            self.tts_backends = active_specs
+            all_backend_gpus = sorted(set(self.tts_gpus) | {g for b in self.tts_backends for g in (b.gpus or [])})
+            self.tts_gpus = all_backend_gpus
+        else:
+            self.tts_backends = [
+                TTSBackendSpec(
+                    name="local-qwen3-tts",
+                    kind="qwen3_tts",
+                    model_path=self.tts_model,
+                    mode=self.tts_mode,
+                    python_bin=self.tts_python,
+                    weight=1.0,
+                    worker_vram_gb=self.worker_vram_gb,
+                    batch_size=self.tts_batch_size,
+                    gpus=list(self.tts_gpus),
+                )
+            ]
+        self._backend_map: dict[str, TTSBackendSpec] = {b.name: b for b in self.tts_backends}
         atexit.register(self.shutdown_all)
 
     @staticmethod
@@ -312,27 +386,46 @@ class ElasticServiceSupervisor:
             preexec_fn=self._make_child_preexec(),
         )
 
-    def _spawn_tts_worker(self, gpu_id: int) -> ManagedTTSWorker:
-        port = self._allocate_free_tts_port()
-        log_fp = (self.log_dir / f"tts_{port}.log").open("ab")
-        self._log_files.append(log_fp)
-
+    def _build_tts_worker_cmd(self, backend: TTSBackendSpec, port: int) -> list[str]:
+        py_bin = backend.python_bin or self.tts_python
+        default_scripts = {
+            "qwen3_tts": "scripts/serve_qwen3_tts.py",
+            "cosyvoice": "scripts/serve_cosyvoice.py",
+            "indextts": "scripts/serve_indextts.py",
+        }
+        script = backend.server_script or default_scripts.get(backend.kind, "scripts/serve_qwen3_tts.py")
         cmd = [
-            self.tts_python,
-            "scripts/serve_qwen3_tts.py",
+            py_bin,
+            script,
             "--model-path",
-            self.tts_model,
+            backend.model_path,
             "--mode",
-            self.tts_mode,
+            backend.mode,
             "--device",
             "cuda:0",
             "--host",
             "127.0.0.1",
             "--port",
             str(port),
-            "--max-batch-size",
-            str(self.tts_batch_size),
         ]
+        if backend.kind == "qwen3_tts" and not backend.server_script:
+            cmd.extend(["--max-batch-size", str(backend.batch_size)])
+        if backend.extra_server_args:
+            cmd.extend(backend.extra_server_args)
+        return cmd
+
+    def _spawn_tts_worker(
+        self,
+        gpu_id: int,
+        backend: Optional[TTSBackendSpec] = None,
+    ) -> ManagedTTSWorker:
+        spec = backend or self.tts_backends[0]
+        port = self._allocate_free_tts_port()
+        log_name = f"tts_{port}.log" if len(self.tts_backends) == 1 else f"tts_{spec.name}_{port}.log"
+        log_fp = (self.log_dir / log_name).open("ab")
+        self._log_files.append(log_fp)
+
+        cmd = self._build_tts_worker_cmd(spec, port)
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
         self._cleaned_up = False
@@ -350,9 +443,18 @@ class ElasticServiceSupervisor:
             url=f"http://127.0.0.1:{port}",
             proc=proc,
             log_fp=log_fp,
+            backend_name=spec.name,
         )
         self._tts_workers.append(worker)
-        logger.info("Spawned Qwen3-TTS worker on GPU %d port %d (pid=%d)", gpu_id, port, proc.pid)
+        logger.info(
+            "Spawned TTS worker [%s] (kind=%s, mode=%s) on GPU %d port %d (pid=%d)",
+            spec.name,
+            spec.kind,
+            spec.mode,
+            gpu_id,
+            port,
+            proc.pid,
+        )
         return worker
 
     async def _wait_for_health(self, url: str, proc: subprocess.Popen[bytes], timeout_s: float = 180.0) -> bool:
@@ -407,33 +509,76 @@ class ElasticServiceSupervisor:
 
             # Re-query GPUs after vLLM / Aligner claimed memory so remaining free VRAM is accurate
             statuses = query_gpu_statuses(all_gpus)
-            candidate_statuses = [
-                statuses[gid]
-                for gid in self.tts_gpus
-                if statuses[gid].free_gb >= self.reserve_gb + self.worker_vram_gb
-            ]
-            if not candidate_statuses:
-                # Try planning across all tts_gpus anyway to raise an informative diagnostic error
-                candidate_statuses = [statuses[gid] for gid in self.tts_gpus]
+            if len(self.tts_backends) == 1:
+                only_spec = self.tts_backends[0]
+                eff_vram = only_spec.worker_vram_gb
+                candidate_gpus = only_spec.gpus if only_spec.gpus is not None else self.tts_gpus
+                candidate_statuses = [
+                    statuses[gid]
+                    for gid in candidate_gpus
+                    if statuses[gid].free_gb >= self.reserve_gb + eff_vram
+                ]
+                if not candidate_statuses:
+                    # Try planning across all tts_gpus anyway to raise an informative diagnostic error
+                    candidate_statuses = [statuses[gid] for gid in candidate_gpus]
 
-            tts_plan = plan_tts(
-                candidate_statuses,
-                reserve_gb=self.reserve_gb,
-                worker_vram_gb=self.worker_vram_gb,
-                max_workers_per_gpu=self.max_tts_per_gpu,
-                explicit_total_workers=min(self.max_total_tts, self.max_tts_per_gpu * len(candidate_statuses)),
-            )
-            spawned = [self._spawn_tts_worker(slot.gpu_id) for slot in tts_plan.workers]
+                max_total = self.max_total_tts
+                if only_spec.max_workers is not None:
+                    max_total = min(max_total, only_spec.max_workers)
+                tts_plan = plan_tts(
+                    candidate_statuses,
+                    reserve_gb=self.reserve_gb,
+                    worker_vram_gb=eff_vram,
+                    max_workers_per_gpu=self.max_tts_per_gpu,
+                    explicit_total_workers=min(max_total, self.max_tts_per_gpu * len(candidate_statuses)),
+                )
+                spawned = [self._spawn_tts_worker(slot.gpu_id, backend=only_spec) for slot in tts_plan.workers]
+            else:
+                planned_slots = self._plan_initial_multi_backend_slots(statuses)
+                if not planned_slots:
+                    detail = "; ".join(
+                        f"GPU {gid}: free={statuses[gid].free_gb:.1f}GiB, reserve={self.reserve_gb:.1f}GiB"
+                        for gid in self.tts_gpus
+                    )
+                    raise RuntimeError(
+                        f"留出 {self.reserve_gb:.1f}GiB 防 OOM 缓冲后，剩余可用显存不足以启动任何 TTS worker。\n"
+                        f"当前显存详情：{detail}"
+                    )
+                spawned = [self._spawn_tts_worker(gid, backend=spec) for gid, spec in planned_slots]
+
             health_results = await asyncio.gather(
                 *[
                     self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=self.startup_timeout_s)
                     for w in spawned
                 ]
             )
-            ready_urls = [w.url for w, ok in zip(spawned, health_results) if ok]
+            ready_workers = [w for w, ok in zip(spawned, health_results) if ok]
+            for w, ok in zip(spawned, health_results):
+                if not ok:
+                    self._stop_proc(w.proc)
+                    self._close_worker_log(w)
+                    if w in self._tts_workers:
+                        self._tts_workers.remove(w)
+
+            ready_urls = [w.url for w in ready_workers]
+            self.ready_urls_by_backend = {b.name: [] for b in self.tts_backends}
+            for w in ready_workers:
+                self.ready_urls_by_backend.setdefault(w.backend_name, []).append(w.url)
+
             if not ready_urls:
-                raise RuntimeError(f"No Qwen3-TTS workers became healthy. Check logs in {self.log_dir}")
-            logger.info("Initial Qwen3-TTS pool ready with %d worker(s): %s", len(ready_urls), ready_urls)
+                raise RuntimeError(f"No TTS workers became healthy. Check logs in {self.log_dir}")
+            if len(self.tts_backends) == 1:
+                logger.info("Initial Qwen3-TTS pool ready with %d worker(s): %s", len(ready_urls), ready_urls)
+            else:
+                summary = ", ".join(
+                    f"{name}={len(urls)}" for name, urls in self.ready_urls_by_backend.items()
+                )
+                logger.info(
+                    "Initial multi-TTS pool ready with %d worker(s) (%s): %s",
+                    len(ready_urls),
+                    summary,
+                    ready_urls,
+                )
             return llm_plan, ready_urls
 
         return llm_plan, []
@@ -445,6 +590,151 @@ class ElasticServiceSupervisor:
                 counts[w.gpu_id] = counts.get(w.gpu_id, 0) + 1
         return counts
 
+    def _active_counts_by_backend(self) -> dict[str, int]:
+        counts = {b.name: 0 for b in self.tts_backends}
+        for w in self._tts_workers:
+            if w.proc.poll() is None:
+                counts[w.backend_name] = counts.get(w.backend_name, 0) + 1
+        return counts
+
+    def _urls_by_backend(self) -> dict[str, list[str]]:
+        by_backend: dict[str, list[str]] = {b.name: [] for b in self.tts_backends}
+        for w in self._tts_workers:
+            if w.proc.poll() is None:
+                by_backend.setdefault(w.backend_name, []).append(w.url)
+        return by_backend
+
+    def _choose_backend_for_gpu(
+        self,
+        gpu_id: int,
+        free_headroom_gb: Optional[float] = None,
+        pending_counts: Optional[dict[str, int]] = None,
+    ) -> Optional[TTSBackendSpec]:
+        """Choose the next TTS backend to spawn on `gpu_id`, honoring min_workers, weights, max_workers & VRAM."""
+        base_counts = self._active_counts_by_backend()
+        effective_counts = {
+            b.name: base_counts.get(b.name, 0) + (pending_counts.get(b.name, 0) if pending_counts else 0)
+            for b in self.tts_backends
+        }
+
+        eligible: list[TTSBackendSpec] = []
+        for b in self.tts_backends:
+            if b.gpus is not None and gpu_id not in b.gpus:
+                continue
+            cur = effective_counts.get(b.name, 0)
+            if b.max_workers is not None and cur >= b.max_workers:
+                continue
+            if free_headroom_gb is not None and b.worker_vram_gb > free_headroom_gb + 1e-6:
+                continue
+            eligible.append(b)
+
+        if not eligible:
+            return None
+
+        # Phase 1: Guarantee minimum coverage (`min_workers`) for every configured backend first
+        under_min = [b for b in eligible if effective_counts.get(b.name, 0) < b.min_workers]
+        if under_min:
+            return min(under_min, key=lambda b: (effective_counts.get(b.name, 0), -b.weight, b.name))
+
+        # Phase 2: Balance remaining capacity proportionally to configured `weight`
+        return min(
+            eligible,
+            key=lambda b: (
+                effective_counts.get(b.name, 0) / max(b.weight, 1e-6),
+                effective_counts.get(b.name, 0),
+                -b.weight,
+                b.name,
+            ),
+        )
+
+    def _plan_initial_multi_backend_slots(
+        self,
+        statuses: dict[int, Any],
+    ) -> list[tuple[int, TTSBackendSpec]]:
+        """Plan initial heterogeneous TTS workers across GPUs while strictly respecting `reserve_gb`."""
+        remaining_vram: dict[int, float] = {
+            gid: max(0.0, round(statuses[gid].free_gb - self.reserve_gb, 2))
+            for gid in self.tts_gpus
+            if gid in statuses
+        }
+        gpu_counts: dict[int, int] = {gid: 0 for gid in remaining_vram}
+        pending_backend_counts: dict[str, int] = {b.name: 0 for b in self.tts_backends}
+        planned: list[tuple[int, TTSBackendSpec]] = []
+
+        while len(planned) < self.max_total_tts:
+            # Prefer GPUs with the most remaining usable VRAM (tie-break by fewest assigned workers)
+            candidate_gpus = sorted(
+                (gid for gid in remaining_vram if gpu_counts[gid] < self.max_tts_per_gpu),
+                key=lambda g: (-remaining_vram[g], gpu_counts[g], g),
+            )
+            picked_slot: Optional[tuple[int, TTSBackendSpec]] = None
+            for gid in candidate_gpus:
+                spec = self._choose_backend_for_gpu(
+                    gpu_id=gid,
+                    free_headroom_gb=remaining_vram[gid],
+                    pending_counts=pending_backend_counts,
+                )
+                if spec is not None:
+                    picked_slot = (gid, spec)
+                    break
+            if picked_slot is None:
+                break
+            gid, spec = picked_slot
+            planned.append((gid, spec))
+            gpu_counts[gid] += 1
+            remaining_vram[gid] = max(0.0, round(remaining_vram[gid] - spec.worker_vram_gb, 2))
+            pending_backend_counts[spec.name] = pending_backend_counts.get(spec.name, 0) + 1
+
+        return planned
+
+    def _select_scale_down_victims(self, gpu_id: int, n_rem: int) -> list[ManagedTTSWorker]:
+        """Select `n_rem` workers on `gpu_id` to drain, protecting each backend's last worker when possible."""
+        on_gpu = [w for w in self._tts_workers if w.gpu_id == gpu_id and w.proc.poll() is None]
+        if not on_gpu or n_rem <= 0:
+            return []
+        if len(self.tts_backends) == 1:
+            return on_gpu[-n_rem:]
+
+        global_counts = self._active_counts_by_backend()
+        victims: list[ManagedTTSWorker] = []
+        remaining = list(on_gpu)
+
+        for _ in range(min(n_rem, len(remaining))):
+            # Prefer shedding from backends currently above their `min_workers`, most over-represented first
+            def _victim_priority(idx_and_w: tuple[int, ManagedTTSWorker]) -> tuple[int, float, int]:
+                idx, w = idx_and_w
+                spec = self._backend_map.get(w.backend_name)
+                min_w = spec.min_workers if spec is not None else 1
+                weight = spec.weight if spec is not None else 1.0
+                g_cnt = global_counts.get(w.backend_name, 1)
+                above_min = 1 if g_cnt > min_w else 0
+                ratio = g_cnt / max(weight, 1e-6)
+                return (above_min, ratio, idx)
+
+            best_idx, victim = max(enumerate(remaining), key=_victim_priority)
+            victims.append(victim)
+            remaining.pop(best_idx)
+            global_counts[victim.backend_name] = max(0, global_counts.get(victim.backend_name, 1) - 1)
+
+        return victims
+
+    def _sync_providers(self, provider_map: dict[str, Qwen3TTSProvider]) -> None:
+        by_backend = self._urls_by_backend()
+        if len(provider_map) == 1:
+            only_name, only_prov = next(iter(provider_map.items()))
+            all_urls = [w.url for w in self._tts_workers if w.proc.poll() is None]
+            if all_urls:
+                only_prov.set_endpoints(all_urls)
+            return
+
+        any_active = any(urls for urls in by_backend.values())
+        for bname, prov in provider_map.items():
+            urls = by_backend.get(bname, [])
+            if urls:
+                prov.set_endpoints(urls)
+            elif any_active:
+                prov.set_endpoints([], allow_empty=True)
+
     async def _terminate_worker_gracefully(self, worker: ManagedTTSWorker, tts_provider: Qwen3TTSProvider) -> None:
         # Wait up to 30s for in-flight synthesis request to finish before terminating
         deadline = time.monotonic() + 30.0
@@ -454,17 +744,26 @@ class ElasticServiceSupervisor:
         self._close_worker_log(worker)
         if worker in self._tts_workers:
             self._tts_workers.remove(worker)
-        logger.info("Drained and stopped TTS worker on GPU %d port %d", worker.gpu_id, worker.port)
+        logger.info("Drained and stopped TTS worker [%s] on GPU %d port %d", worker.backend_name, worker.gpu_id, worker.port)
 
     async def monitor_loop(
         self,
-        tts_provider: Optional[Qwen3TTSProvider],
-        stop_event: asyncio.Event,
+        tts_provider: Optional[Qwen3TTSProvider] = None,
+        stop_event: Optional[asyncio.Event] = None,
+        tts_providers: Optional[dict[str, Qwen3TTSProvider]] = None,
     ) -> None:
         """Periodically check VRAM; scale TTS workers up when VRAM frees or down to prevent OOM."""
-        if tts_provider is None:
+        if stop_event is None:
+            return
+        provider_map: dict[str, Qwen3TTSProvider] = {}
+        if tts_providers:
+            provider_map.update(tts_providers)
+        elif tts_provider is not None:
+            provider_map[self.tts_backends[0].name] = tts_provider
+        if not provider_map:
             return
 
+        min_backend_vram = min(b.worker_vram_gb for b in self.tts_backends)
         low_vram_strikes: dict[int, int] = {}
         last_vram_log_t = 0.0
         last_logged_counts: dict[int, int] | None = None
@@ -484,12 +783,16 @@ class ElasticServiceSupervisor:
                     if w.proc.poll() is None:
                         alive.append(w)
                     else:
-                        logger.warning("TTS worker port %d exited unexpectedly (code=%s)", w.port, w.proc.returncode)
+                        logger.warning(
+                            "TTS worker [%s] port %d exited unexpectedly (code=%s)",
+                            w.backend_name,
+                            w.port,
+                            w.proc.returncode,
+                        )
                         self._close_worker_log(w)
                 if len(alive) != len(self._tts_workers):
                     self._tts_workers = alive
-                    if alive:
-                        tts_provider.set_endpoints([w.url for w in alive])
+                    self._sync_providers(provider_map)
 
                 statuses = query_gpu_statuses(self.tts_gpus)
                 counts = self._active_counts_by_gpu()
@@ -497,7 +800,7 @@ class ElasticServiceSupervisor:
                     statuses=statuses,
                     active_counts_by_gpu=counts,
                     reserve_gb=self.reserve_gb,
-                    worker_vram_gb=self.worker_vram_gb,
+                    worker_vram_gb=min_backend_vram if len(self.tts_backends) > 1 else self.worker_vram_gb,
                     max_workers_per_gpu=self.max_tts_per_gpu,
                     max_total_workers=self.max_total_tts,
                 )
@@ -513,7 +816,12 @@ class ElasticServiceSupervisor:
                         f"GPU{gid}: free={statuses[gid].free_gb:.1f}GiB/{statuses[gid].total_gb:.0f}GiB (tts={counts.get(gid, 0)})"
                         for gid in self.tts_gpus
                     )
-                    logger.info("[VRAM Monitor] %s", vram_summary)
+                    if len(self.tts_backends) > 1:
+                        b_counts = self._active_counts_by_backend()
+                        b_summary = ", ".join(f"{k}={v}" for k, v in b_counts.items())
+                        logger.info("[VRAM Monitor] %s | backends: %s", vram_summary, b_summary)
+                    else:
+                        logger.info("[VRAM Monitor] %s", vram_summary)
                     last_vram_log_t = now
                     last_logged_counts = dict(counts)
                     last_logged_free = {gid: statuses[gid].free_gb for gid in self.tts_gpus}
@@ -525,47 +833,112 @@ class ElasticServiceSupervisor:
                         low_vram_strikes[gid] = low_vram_strikes.get(gid, 0) + 1
                         critical = statuses[gid].free_gb < max(8.0, self.reserve_gb - 5.0)
                         if critical or low_vram_strikes[gid] >= 2:
-                            on_gpu = [w for w in self._tts_workers if w.gpu_id == gid]
-                            victims.extend(on_gpu[-n_rem:])
+                            victims.extend(self._select_scale_down_victims(gid, n_rem))
                     if victims:
                         victim_urls = {v.url for v in victims}
-                        keep_urls = [w.url for w in self._tts_workers if w.url not in victim_urls]
-                        if keep_urls:
-                            tts_provider.set_endpoints(keep_urls)
-                        await asyncio.gather(*[self._terminate_worker_gracefully(v, tts_provider) for v in victims])
+                        if len(provider_map) == 1:
+                            only_prov = next(iter(provider_map.values()))
+                            keep_urls = [w.url for w in self._tts_workers if w.url not in victim_urls]
+                            if keep_urls:
+                                only_prov.set_endpoints(keep_urls)
+                            await asyncio.gather(*[self._terminate_worker_gracefully(v, only_prov) for v in victims])
+                        else:
+                            # Remove victims from active routing before draining each against its own provider
+                            keep_by_backend: dict[str, list[str]] = {b.name: [] for b in self.tts_backends}
+                            for w in self._tts_workers:
+                                if w.proc.poll() is None and w.url not in victim_urls:
+                                    keep_by_backend.setdefault(w.backend_name, []).append(w.url)
+                            any_keep = any(urls for urls in keep_by_backend.values())
+                            for bname, prov in provider_map.items():
+                                urls = keep_by_backend.get(bname, [])
+                                if urls:
+                                    prov.set_endpoints(urls)
+                                elif any_keep:
+                                    prov.set_endpoints([], allow_empty=True)
+                            await asyncio.gather(
+                                *[
+                                    self._terminate_worker_gracefully(
+                                        v,
+                                        provider_map.get(v.backend_name, next(iter(provider_map.values()))),
+                                    )
+                                    for v in victims
+                                ]
+                            )
                     continue
                 else:
                     low_vram_strikes.clear()
 
                 # 2. Scale UP if external training freed significant VRAM (e.g. 100GB released)
                 if delta.add_gpus:
-                    logger.info(
-                        "[Elastic Scale-Up] Detected newly freed VRAM! Spawning %d additional TTS worker(s) on GPUs %s...",
-                        len(delta.add_gpus),
-                        delta.add_gpus,
-                    )
-                    new_workers = [self._spawn_tts_worker(gid) for gid in delta.add_gpus]
-                    health = await asyncio.gather(
-                        *[
-                            self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=self.startup_timeout_s)
-                            for w in new_workers
-                        ]
-                    )
-                    healthy_new = [w for w, ok in zip(new_workers, health) if ok]
-                    for w, ok in zip(new_workers, health):
-                        if not ok:
-                            self._stop_proc(w.proc)
-                            self._close_worker_log(w)
-                            if w in self._tts_workers:
-                                self._tts_workers.remove(w)
-                    if healthy_new:
-                        all_urls = [w.url for w in self._tts_workers if w.proc.poll() is None]
-                        tts_provider.set_endpoints(all_urls)
+                    spawn_plan: list[tuple[int, TTSBackendSpec]] = []
+                    if len(self.tts_backends) == 1:
+                        only_spec = self.tts_backends[0]
+                        cur_total = sum(counts.values())
+                        cap = only_spec.max_workers if only_spec.max_workers is not None else self.max_total_tts
+                        for gid in delta.add_gpus:
+                            if only_spec.gpus is not None and gid not in only_spec.gpus:
+                                continue
+                            if cur_total + len(spawn_plan) >= cap:
+                                break
+                            spawn_plan.append((gid, only_spec))
+                    else:
+                        headroom_by_gpu = {
+                            gid: max(0.0, statuses[gid].free_gb - self.reserve_gb)
+                            for gid in self.tts_gpus
+                        }
+                        gpu_planned = dict(counts)
+                        total_cur = sum(counts.values())
+                        pending_b: dict[str, int] = {b.name: 0 for b in self.tts_backends}
+                        ordered_gids = sorted(self.tts_gpus, key=lambda g: headroom_by_gpu[g], reverse=True)
+                        while total_cur + len(spawn_plan) < self.max_total_tts:
+                            added = False
+                            for gid in ordered_gids:
+                                if total_cur + len(spawn_plan) >= self.max_total_tts:
+                                    break
+                                if gpu_planned.get(gid, 0) >= self.max_tts_per_gpu:
+                                    continue
+                                spec = self._choose_backend_for_gpu(
+                                    gpu_id=gid,
+                                    free_headroom_gb=headroom_by_gpu[gid],
+                                    pending_counts=pending_b,
+                                )
+                                if spec is not None:
+                                    spawn_plan.append((gid, spec))
+                                    gpu_planned[gid] = gpu_planned.get(gid, 0) + 1
+                                    headroom_by_gpu[gid] = max(0.0, headroom_by_gpu[gid] - spec.worker_vram_gb)
+                                    pending_b[spec.name] = pending_b.get(spec.name, 0) + 1
+                                    added = True
+                            if not added:
+                                break
+
+                    if spawn_plan:
                         logger.info(
-                            "[Elastic Scale-Up] Hot-added %d worker(s)! Active TTS pool size is now %d.",
-                            len(healthy_new),
-                            len(all_urls),
+                            "[Elastic Scale-Up] Detected newly freed VRAM! Spawning %d additional TTS worker(s): %s...",
+                            len(spawn_plan),
+                            [(gid, spec.name) for gid, spec in spawn_plan],
                         )
+                        new_workers = [self._spawn_tts_worker(gid, backend=spec) for gid, spec in spawn_plan]
+                        health = await asyncio.gather(
+                            *[
+                                self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=self.startup_timeout_s)
+                                for w in new_workers
+                            ]
+                        )
+                        healthy_new = [w for w, ok in zip(new_workers, health) if ok]
+                        for w, ok in zip(new_workers, health):
+                            if not ok:
+                                self._stop_proc(w.proc)
+                                self._close_worker_log(w)
+                                if w in self._tts_workers:
+                                    self._tts_workers.remove(w)
+                        if healthy_new:
+                            self._sync_providers(provider_map)
+                            total_alive = sum(1 for w in self._tts_workers if w.proc.poll() is None)
+                            logger.info(
+                                "[Elastic Scale-Up] Hot-added %d worker(s)! Active TTS pool size is now %d.",
+                                len(healthy_new),
+                                total_alive,
+                            )
             except Exception as exc:
                 logger.warning("[VRAM Monitor] Check failed: %s", exc)
 

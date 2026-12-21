@@ -117,12 +117,32 @@ EN_CONTEXT_HINTS = [
 
 BACKCHANNEL_POOL: dict[str, dict[str, list[str]]] = {
     "zh": {
-        "user": ["嗯", "嗯嗯", "对", "明白", "好的", "哦哦", "有道理", "了解", "行", "对对"],
-        "assistant": ["嗯", "嗯嗯", "好的", "明白", "了解", "收到", "哦哦", "对", "懂了", "行"],
+        "user": [
+            "嗯", "嗯嗯", "对", "对对", "对对对", "明白", "好的", "好呀", "好嘞",
+            "哦", "哦哦", "有道理", "了解", "行", "行行", "是吗", "是的", "确实",
+            "没错", "原来", "懂了", "收到", "可以", "真的吗", "这样啊", "怪不得",
+            "难怪", "没问题", "挺好的", "挺不错",
+        ],
+        "assistant": [
+            "嗯", "嗯嗯", "好的", "明白", "了解", "收到", "哦哦", "对", "懂了",
+            "行", "是的", "没错", "确实", "好呀", "记下了", "没问题", "原来",
+            "这样啊", "有道理", "挺好的", "清楚了", "可以", "在听呢", "嗯好的",
+        ],
     },
     "en": {
-        "user": ["uh-huh", "yeah", "right", "got it", "mm-hmm", "okay", "makes sense", "sure"],
-        "assistant": ["mm-hmm", "uh-huh", "got it", "sure", "right", "okay", "I see", "yeah"],
+        "user": [
+            "uh-huh", "yeah", "right", "got it", "mm-hmm", "okay", "makes sense",
+            "sure", "I see", "gotcha", "true", "oh really", "fair enough",
+            "sounds good", "exactly", "yep", "alright", "totally", "interesting",
+            "for sure", "of course", "really", "nice", "good point", "oh okay",
+            "right right",
+        ],
+        "assistant": [
+            "mm-hmm", "uh-huh", "got it", "sure", "right", "okay", "I see",
+            "yeah", "gotcha", "understood", "noted", "alright", "makes sense",
+            "of course", "yep", "certainly", "fair enough", "sounds good",
+            "true", "oh okay", "yes", "totally",
+        ],
     },
 }
 

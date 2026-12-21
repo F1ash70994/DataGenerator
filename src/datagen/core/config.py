@@ -44,16 +44,21 @@ class LLMEndpointConfig(BaseModel):
 
 class TTSEndpointConfig(BaseModel):
     name: str
-    kind: Literal["qwen3_tts", "openai_speech", "generic_http", "mock"] = "qwen3_tts"
+    kind: Literal["qwen3_tts", "cosyvoice", "indextts", "openai_speech", "generic_http", "mock"] = "qwen3_tts"
     endpoints: list[str] = Field(default_factory=list)
     api_key: str = "EMPTY"
     model: str = "qwen3-tts"
-    # API wire format for qwen3_tts: "openai" (/v1/audio/speech) or "custom" (/tts JSON POST)
+    # Optional synthesis mode hint (e.g. voice_clone | voice_design | custom_voice | instruct_clone | zero_shot)
+    mode: Optional[str] = None
+    # API wire format: "openai" (/v1/audio/speech) or "custom" (/tts JSON POST)
     api_format: Literal["openai", "custom"] = "openai"
     max_concurrency_per_endpoint: int = 8
     timeout_s: float = 60.0
     weight: float = 1.0
     default_sample_rate: int = 24000
+    # Optional explicit capability overrides (auto-inferred from kind/mode when None)
+    supports_emotion_instruct: Optional[bool] = None
+    requires_ref_audio: Optional[bool] = None
     extra_params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -128,6 +133,11 @@ class AcousticParams(BaseModel):
     aec_echo_delay_ms: tuple[int, int] = (20, 60)
     # Target speech loudness (dBFS RMS)
     speech_target_dbfs: float = -20.0
+    # Backchannel TTS cache strategy:
+    #   0  = bypass disk cache so every backchannel clip is freshly synthesized (zero waveform repetition,
+    #        while keeping server-side GPU micro-batching enabled because no fixed seed is sent)
+    #   >0 = rotate across N cached prosody variants per (voice, text)
+    backchannel_cache_variants: int = 0
 
 
 class QCParams(BaseModel):

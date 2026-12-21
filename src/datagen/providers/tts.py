@@ -66,16 +66,21 @@ class _EndpointSlot:
 class _LeastInflightPool:
     """Elastic least-inflight pool supporting live endpoint add & graceful drain."""
 
-    def __init__(self, endpoints: list[str], max_concurrency_per_endpoint: int) -> None:
-        if not endpoints:
+    def __init__(
+        self,
+        endpoints: list[str],
+        max_concurrency_per_endpoint: int,
+        allow_empty: bool = False,
+    ) -> None:
+        if not endpoints and not allow_empty:
             raise ValueError("TTS provider requires at least one endpoint URL.")
         self._max_conc = max(1, max_concurrency_per_endpoint)
         self._slots: dict[str, _EndpointSlot] = {}
-        self.set_endpoints(endpoints)
+        self.set_endpoints(endpoints, allow_empty=allow_empty)
 
-    def set_endpoints(self, endpoints: list[str]) -> None:
+    def set_endpoints(self, endpoints: list[str], allow_empty: bool = False) -> None:
         normalized = [u.rstrip("/") for u in endpoints if u.strip()]
-        if not normalized:
+        if not normalized and not allow_empty:
             raise ValueError("Cannot set empty TTS endpoint list.")
         target_set = set(normalized)
 
@@ -112,16 +117,98 @@ class _LeastInflightPool:
         return min(active, key=lambda s: s.inflight)
 
 
+_QWEN3_CUSTOM_VOICE_SPEAKERS: dict[str, dict[str, list[str]]] = {
+    "Chinese": {
+        "female": ["Vivian", "Serena"],
+        "male": ["Uncle_Fu", "Dylan", "Eric", "Ryan"],
+    },
+    "English": {
+        "female": ["Vivian", "Serena", "Ono_Anna", "Sohee"],
+        "male": ["Ryan", "Aiden", "Dylan", "Eric"],
+    },
+}
+_ALL_QWEN3_CUSTOM_VOICE_SPEAKERS = {
+    spk for by_gender in _QWEN3_CUSTOM_VOICE_SPEAKERS.values() for spks in by_gender.values() for spk in spks
+}
+
+
+def resolve_qwen3_custom_voice_speaker(
+    speaker: str | None = None,
+    voice_id: str | None = None,
+    gender: str | None = None,
+    language: str = "Chinese",
+) -> str:
+    """Resolve a valid built-in Qwen3-TTS CustomVoice speaker deterministically from voice metadata."""
+    if speaker and speaker in _ALL_QWEN3_CUSTOM_VOICE_SPEAKERS:
+        return speaker
+    lang_key = "English" if language.strip().lower() in ("en", "english") else "Chinese"
+    lang_map = _QWEN3_CUSTOM_VOICE_SPEAKERS.get(lang_key, _QWEN3_CUSTOM_VOICE_SPEAKERS["Chinese"])
+    g = (gender or "").strip().lower()
+    pool = lang_map.get(g) or (lang_map["female"] + lang_map["male"])
+    key = voice_id or speaker or "default"
+    idx = sum(ord(ch) * (i + 1) for i, ch in enumerate(key)) % len(pool)
+    return pool[idx]
+
+
+def combine_tts_instruct(
+    voice_instruct: str | None,
+    style_instruct: str | None,
+    language: str = "zh",
+    kind: str = "qwen3_tts",
+    mode: str | None = None,
+) -> str | None:
+    """Resolve effective TTS style/emotion instruct without clobbering speaker timbre in voice_design mode."""
+    v = (voice_instruct or "").strip()
+    s = (style_instruct or "").strip()
+    mode_low = (mode or "").strip().lower()
+
+    # Qwen3-TTS Base voice_clone ignores text instruct (style comes from ref_audio)
+    if kind == "qwen3_tts" and mode_low == "voice_clone":
+        return None
+
+    # For reference-audio cloning backends with emotion instruct (CosyVoice3 / IndexTTS-2.5),
+    # timbre is already locked by `ref_audio`. Only pass explicit `style_instruct` (emotion/pace);
+    # when `style_instruct` is empty (e.g. neutral assistant turns), return None so the server uses
+    # clean zero-shot cloning (`ref_audio` + `ref_text`) instead of feeding a bio into emotion parsing.
+    if kind in ("cosyvoice", "indextts") or mode_low in ("instruct_clone", "zero_shot", "cross_lingual"):
+        return s or None
+
+    # For built-in speaker backends (Qwen3 CustomVoice / OpenAI speech) without `ref_audio`,
+    # prefer `style_instruct`, falling back to `voice.instruct` to shape assistant persona.
+    if kind == "openai_speech" or mode_low == "custom_voice":
+        return s or v or None
+
+    # For voice_design / generic_http where `voice.instruct` defines timbre (age/gender/voice quality),
+    # concatenate both so emotion never overwrites speaker identity.
+    if v and s:
+        if s in v:
+            return v
+        if v in s:
+            return s
+        sep = "；当前说话情绪与语气：" if language == "zh" else ". Current emotion and speaking style: "
+        return f"{v}{sep}{s}"
+    return s or v or None
+
+
 class Qwen3TTSProvider(TTSProvider):
-    """Multi-endpoint async client for locally deployed Qwen3-TTS (and OpenAI-speech compat servers).
+    """Multi-endpoint async HTTP TTS client supporting Qwen3-TTS, CosyVoice, IndexTTS, and OpenAI speech APIs.
 
     Supports live endpoint hot-reload via `set_endpoints()` for elastic multi-GPU scaling.
     """
 
-    def __init__(self, cfg: TTSEndpointConfig, cache_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        cfg: TTSEndpointConfig,
+        cache_dir: str | Path | None = None,
+        allow_empty_endpoints: bool = False,
+    ) -> None:
         self.cfg = cfg
         self.name = cfg.name
-        self._pool = _LeastInflightPool(cfg.endpoints, cfg.max_concurrency_per_endpoint)
+        self._pool = _LeastInflightPool(
+            cfg.endpoints,
+            cfg.max_concurrency_per_endpoint,
+            allow_empty=allow_empty_endpoints,
+        )
         self._cache = _TTSDiskCache(cache_dir)
         headers: dict[str, str] = {}
         if cfg.api_key and cfg.api_key != "EMPTY":
@@ -132,9 +219,39 @@ class Qwen3TTSProvider(TTSProvider):
             limits=httpx.Limits(max_connections=256, max_keepalive_connections=64),
         )
 
-    def set_endpoints(self, endpoints: list[str]) -> None:
+    @property
+    def mode(self) -> str | None:
+        return self.cfg.mode
+
+    @property
+    def supports_emotion_instruct(self) -> bool:
+        if self.cfg.supports_emotion_instruct is not None:
+            return self.cfg.supports_emotion_instruct
+        mode_low = (self.cfg.mode or "").strip().lower()
+        if self.cfg.kind == "qwen3_tts":
+            return mode_low != "voice_clone"
+        if self.cfg.kind in ("cosyvoice", "indextts", "openai_speech", "generic_http"):
+            return mode_low not in ("zero_shot", "voice_clone")
+        return False
+
+    @property
+    def requires_ref_audio(self) -> bool:
+        if self.cfg.requires_ref_audio is not None:
+            return self.cfg.requires_ref_audio
+        mode_low = (self.cfg.mode or "").strip().lower()
+        if self.cfg.kind in ("cosyvoice", "indextts"):
+            return True
+        if self.cfg.kind == "qwen3_tts" and mode_low == "voice_clone":
+            return True
+        return False
+
+    @property
+    def has_active_endpoints(self) -> bool:
+        return len(self._pool.active_endpoints) > 0
+
+    def set_endpoints(self, endpoints: list[str], allow_empty: bool = False) -> None:
         """Hot-update active TTS worker URLs; removed URLs stop receiving new requests and drain cleanly."""
-        self._pool.set_endpoints(endpoints)
+        self._pool.set_endpoints(endpoints, allow_empty=allow_empty)
 
     @property
     def active_endpoints(self) -> list[str]:
@@ -150,11 +267,21 @@ class Qwen3TTSProvider(TTSProvider):
         language: str = "zh",
         style_instruct: str | None = None,
         seed: int | None = None,
+        use_cache: bool = True,
+        cache_variant: int | None = None,
     ) -> AudioBuffer:
-        instruct = style_instruct or voice.instruct
+        instruct = combine_tts_instruct(
+            voice_instruct=voice.instruct,
+            style_instruct=style_instruct,
+            language=language,
+            kind=self.cfg.kind,
+            mode=self.cfg.mode,
+        )
         cache_key = (
             self.name,
+            self.cfg.kind,
             self.cfg.model,
+            self.cfg.mode,
             self.cfg.api_format,
             voice.voice_id,
             voice.speaker_name,
@@ -163,10 +290,12 @@ class Qwen3TTSProvider(TTSProvider):
             instruct,
             text,
             seed,
+            cache_variant,
         )
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return cached
+        if use_cache:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                return cached
 
         tried: set[str] = set()
         last_err: Exception | None = None
@@ -184,7 +313,8 @@ class Qwen3TTSProvider(TTSProvider):
                         instruct=instruct,
                         seed=seed,
                     )
-                self._cache.put(cache_key, audio)
+                if use_cache:
+                    self._cache.put(cache_key, audio)
                 return audio
             except Exception as exc:
                 last_err = exc
@@ -208,6 +338,13 @@ class Qwen3TTSProvider(TTSProvider):
     ) -> AudioBuffer:
         speaker = voice.speaker_name or voice.voice_id
         lang_name = "Chinese" if language == "zh" else "English"
+        if self.cfg.kind == "qwen3_tts" and (self.cfg.mode or "").strip().lower() == "custom_voice":
+            speaker = resolve_qwen3_custom_voice_speaker(
+                speaker=voice.speaker_name,
+                voice_id=voice.voice_id,
+                gender=voice.gender,
+                language=lang_name,
+            )
 
         if self.cfg.api_format == "openai" or self.cfg.kind == "openai_speech":
             url = f"{endpoint}/v1/audio/speech"
@@ -227,8 +364,12 @@ class Qwen3TTSProvider(TTSProvider):
                 "model": self.cfg.model,
                 "text": text,
                 "speaker": speaker,
+                "voice_id": voice.voice_id,
+                "gender": voice.gender,
                 "language": lang_name,
             }
+            if self.cfg.mode:
+                payload["mode"] = self.cfg.mode
             if instruct:
                 payload["instruct"] = instruct
             if voice.ref_audio_path:
@@ -259,6 +400,10 @@ class Qwen3TTSProvider(TTSProvider):
         await self._client.aclose()
 
 
+# Backwards-compatible alias emphasizing heterogeneous multi-TTS HTTP support
+HTTPMultiEndpointTTSProvider = Qwen3TTSProvider
+
+
 class MockTTSProvider(TTSProvider):
     """Fast local Mock TTS that synthesizes distinct harmonic speech-like waveforms per voice.
 
@@ -279,11 +424,14 @@ class MockTTSProvider(TTSProvider):
         language: str = "zh",
         style_instruct: str | None = None,
         seed: int | None = None,
+        use_cache: bool = True,
+        cache_variant: int | None = None,
     ) -> AudioBuffer:
-        cache_key = (self.name, voice.voice_id, language, text, self.sample_rate)
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return cached
+        cache_key = (self.name, voice.voice_id, language, text, self.sample_rate, cache_variant)
+        if use_cache:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                return cached
 
         # Realistic speech duration heuristic: ~210ms per CJK char, ~340ms per EN word
         cjk_count = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
@@ -296,6 +444,13 @@ class MockTTSProvider(TTSProvider):
         # Deterministic fundamental frequency per voice (female higher, male lower)
         h = int(hashlib.md5(voice.voice_id.encode("utf-8")).hexdigest()[:8], 16)
         base_f0 = 215.0 + (h % 45) if voice.gender == "female" else 125.0 + (h % 40)
+
+        # Subtle natural variation across cache_variant / uncached calls so tests can verify prosody diversity
+        if not use_cache:
+            var_salt = int(hashlib.md5(f"{voice.voice_id}:{text}:{id(t)}".encode("utf-8")).hexdigest()[:6], 16) % 17
+            base_f0 += (var_salt - 8) * 1.1
+        elif cache_variant is not None:
+            base_f0 += ((cache_variant % 11) - 5) * 1.3
 
         # Syllable-like amplitude envelope (4.5 Hz modulation) + gentle pitch vibrato
         env = 0.55 + 0.45 * np.sin(2.0 * math.pi * 4.5 * t)
@@ -315,5 +470,6 @@ class MockTTSProvider(TTSProvider):
 
         wav = (wav * 0.25).astype(np.float32)
         audio = AudioBuffer(samples=wav, sample_rate=self.sample_rate)
-        self._cache.put(cache_key, audio)
+        if use_cache:
+            self._cache.put(cache_key, audio)
         return audio

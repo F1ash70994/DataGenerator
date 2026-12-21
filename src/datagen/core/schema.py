@@ -14,7 +14,7 @@ class WordTimestamp(BaseModel):
 
 
 class VoiceProfile(BaseModel):
-    """Speaker voice metadata used by TTS providers (e.g. Qwen3-TTS / CosyVoice / external API)."""
+    """Speaker voice metadata used by TTS providers (e.g. Qwen3-TTS / CosyVoice / IndexTTS / external API)."""
 
     voice_id: str
     language: Literal["zh", "en", "bilingual"] = "zh"
@@ -26,6 +26,11 @@ class VoiceProfile(BaseModel):
     ref_text: Optional[str] = None
     instruct: Optional[str] = None
     tts_provider: Optional[str] = None
+    # Optional structured provenance & quality metadata (populated by real-dataset voice bank builders)
+    source: Optional[str] = None
+    speaker_id: Optional[str] = None
+    duration_s: Optional[float] = None
+    dnsmos: Optional[float] = None
 
 
 class AudioMeta(BaseModel):
