@@ -130,6 +130,15 @@ class FullDuplexRenderer:
                 return False
             if getattr(prov, "requires_ref_audio", False) and not voice.ref_audio_path:
                 return False
+            # Never silently replace a reference-audio voice (e.g. zh_asst_05.wav or emilia_*)
+            # with a built-in speaker backend (e.g. Qwen3 CustomVoice) that ignores `ref_audio_path`.
+            if (
+                getattr(prov, "ignores_ref_audio", False)
+                and voice.ref_audio_path
+                and not voice.speaker_name
+                and voice.tts_provider != getattr(prov, "name", None)
+            ):
+                return False
             return True
 
         return self.tts_router.pick_matching(

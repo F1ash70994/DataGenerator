@@ -246,6 +246,12 @@ class Qwen3TTSProvider(TTSProvider):
         return False
 
     @property
+    def ignores_ref_audio(self) -> bool:
+        """True for built-in speaker backends (e.g. Qwen3 CustomVoice) that ignore `ref_audio_path`."""
+        mode_low = (self.cfg.mode or "").strip().lower()
+        return self.cfg.kind == "qwen3_tts" and mode_low == "custom_voice"
+
+    @property
     def has_active_endpoints(self) -> bool:
         return len(self._pool.active_endpoints) > 0
 

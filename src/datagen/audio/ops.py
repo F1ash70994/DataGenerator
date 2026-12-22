@@ -217,6 +217,18 @@ def get_noise_pools(
     if noise_dir:
         root = Path(noise_dir)
         if root.is_dir():
+            # Unwrap single-child wrapper directories (e.g. `/data/musan/musan/{noise,music,speech}`)
+            while root.is_dir():
+                children = [p for p in sorted(root.iterdir()) if not p.name.startswith(".")]
+                child_dirs = [p for p in children if p.is_dir()]
+                child_files = [p for p in children if p.is_file() and p.suffix.lower() in _AUDIO_EXTS]
+                if len(child_dirs) == 1 and not child_files and child_dirs[0].name.lower() not in (
+                    _SOUND_SUBDIR_NAMES | _MUSIC_SUBDIR_NAMES | _EXCLUDED_SUBDIR_NAMES
+                ):
+                    root = child_dirs[0]
+                    continue
+                break
+
             subdirs = [p for p in sorted(root.iterdir()) if p.is_dir() and not p.name.startswith(".")]
             matched_structured = False
             for sd in subdirs:
@@ -231,7 +243,12 @@ def get_noise_pools(
                     matched_structured = True
                     musics.extend(_scan_audio_files_recursive(sd, exclude_dirs=_EXCLUDED_SUBDIR_NAMES))
             if not matched_structured:
-                sounds.extend(_scan_audio_files_recursive(root, exclude_dirs=_EXCLUDED_SUBDIR_NAMES))
+                for p in _scan_audio_files_recursive(root, exclude_dirs=_EXCLUDED_SUBDIR_NAMES):
+                    parts_low = {part.lower() for part in p.parts}
+                    if parts_low & _MUSIC_SUBDIR_NAMES:
+                        musics.append(p)
+                    else:
+                        sounds.append(p)
 
     # Deduplicate preserving order
     sounds = list(dict.fromkeys(sounds))

@@ -394,6 +394,12 @@ class TestFullDuplexPipeline(unittest.TestCase):
             self.assertEqual([p.name for p in tr_sounds], ["door_knock.wav"])
             self.assertEqual([p.name for p in musics], ["jazz_01.wav"])
 
+            # Verify nested wrapper dir (e.g. /data/musan/musan/{noise,music,speech}) also splits sound vs music
+            amb2, tr2, mus2 = get_categorized_noise_pools(noise_dir=str(Path(td)))
+            self.assertEqual([p.name for p in amb2], ["cafe_01.wav"])
+            self.assertEqual([p.name for p in tr2], ["door_knock.wav"])
+            self.assertEqual([p.name for p in mus2], ["jazz_01.wav"])
+
             # Verify 100% zero_floor_prob produces exact digital zero
             z_wav, z_lbl = generate_room_floor(sr * 2, sr, (-60.0, -35.0), zero_floor_prob=1.0, rng=random.Random(1))
             self.assertEqual(z_lbl, "zero_floor")
@@ -707,9 +713,16 @@ class TestFullDuplexPipeline(unittest.TestCase):
         calls: list[dict[str, object]] = []
 
         class _SpyTTS(TTSProvider):
-            def __init__(self, name: str, requires_ref_audio: bool = False, active: bool = True) -> None:
+            def __init__(
+                self,
+                name: str,
+                requires_ref_audio: bool = False,
+                ignores_ref_audio: bool = False,
+                active: bool = True,
+            ) -> None:
                 self.name = name
                 self.requires_ref_audio = requires_ref_audio
+                self.ignores_ref_audio = ignores_ref_audio
                 self.has_active_endpoints = active
 
             async def synthesize(
@@ -786,6 +799,48 @@ class TestFullDuplexPipeline(unittest.TestCase):
                 for c in bc_calls:
                     self.assertIsNone(c["seed"])
                     self.assertIsNone(c["cache_variant"])
+
+                # Verify a ref_audio voice (without speaker_name) is NEVER hijacked by an ignores_ref_audio backend
+                ref_voices = VoiceBank(
+                    [
+                        VoiceProfile(
+                            voice_id="zh_asst_05",
+                            language="zh",
+                            gender="male",
+                            role_hint="assistant",
+                            ref_audio_path="/tmp/zh_asst_05.wav",
+                            ref_text="收到。",
+                        ),
+                        VoiceProfile(
+                            voice_id="emilia_zh_user_0001",
+                            language="zh",
+                            gender="female",
+                            role_hint="user",
+                            ref_audio_path="/tmp/emilia_0001.mp3",
+                            ref_text="你好。",
+                        ),
+                    ]
+                )
+                spy_clone = _SpyTTS("qwen3-clone", requires_ref_audio=True)
+                spy_custom = _SpyTTS("qwen3-custom-emo", ignores_ref_audio=True)
+                router_ref = WeightedRouter([(spy_clone, 0.2), (spy_custom, 0.8)])
+                renderer_ref = FullDuplexRenderer(
+                    cfg=cfg, tts_router=router_ref, aligner=ctx.aligner, voice_bank=ref_voices
+                )
+                plan_ref = DialoguePlan(
+                    sample_id="ref_guard_01",
+                    seed=999,
+                    language="zh",
+                    pattern="low_latency_turn",
+                    scenario="test",
+                    user_persona="u",
+                    assistant_persona="a",
+                    planned_events=PATTERN_EVENTS["low_latency_turn"],
+                )
+                script_ref = await generate_dialogue_script(plan_ref, ctx.llm_router)
+                sample_ref = await renderer_ref.render_sample(script_ref, tmpdir / "audio")
+                used_ref_provs = {e.tts_provider for e in sample_ref.events if e.tts_provider}
+                self.assertEqual(used_ref_provs, {"qwen3-clone"})
 
         asyncio.run(_run())
 
