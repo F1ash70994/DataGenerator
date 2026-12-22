@@ -104,6 +104,8 @@ class ElasticServiceSupervisor:
         aligner_python: str | None = None,
         tts_batch_size: int = 6,
         tts_backends: Optional[list[TTSBackendSpec]] = None,
+        llm_max_gb: Optional[float] = None,
+        llm_enforce_eager: Optional[bool] = None,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.llm_model = llm_model
@@ -123,6 +125,8 @@ class ElasticServiceSupervisor:
         self.aligner_gpu = aligner_gpu if aligner_gpu is not None else (self.tts_gpus[0] if self.tts_gpus else self.llm_gpu)
         self.aligner_port = aligner_port
         self.tts_batch_size = max(1, tts_batch_size)
+        self.llm_max_gb = llm_max_gb
+        self.llm_enforce_eager = llm_enforce_eager
         self.vllm_bin = self._resolve_bin(
             vllm_bin,
             [self.root_dir / "envs/vllm/bin/vllm"],
@@ -481,7 +485,15 @@ class ElasticServiceSupervisor:
 
         llm_plan: Optional[LLMPlan] = None
         if need_llm:
-            llm_plan = plan_llm(statuses[self.llm_gpu], self.llm_model, self.reserve_gb)
+            llm_shared_with_tts = bool(need_tts and self.llm_gpu in self.tts_gpus)
+            llm_plan = plan_llm(
+                statuses[self.llm_gpu],
+                self.llm_model,
+                self.reserve_gb,
+                max_vram_gb=self.llm_max_gb,
+                shared_with_tts=llm_shared_with_tts,
+                enforce_eager=self.llm_enforce_eager,
+            )
             self._spawn_vllm(llm_plan)
             assert self._llm_proc is not None
             ok = await self._wait_for_health(

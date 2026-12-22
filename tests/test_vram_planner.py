@@ -58,6 +58,29 @@ class TestVRAMPlanner(unittest.TestCase):
                 ["http://127.0.0.1:9001", "http://127.0.0.1:9002", "http://127.0.0.1:9003"],
             )
 
+    def test_shared_gpu_caps_8b_llm_so_tts_workers_still_fit(self) -> None:
+        # Empty 140.4 GiB GPU 3 shared between Qwen3-8B and TTS workers
+        st3 = vp.GPUStatus(gpu_id=3, total_gb=140.4, used_gb=17.9, free_gb=122.5)
+
+        # Without shared_with_tts: takes full 107.5 GiB
+        dedicated = vp.plan_llm(st3, "/models/Qwen3-8B", reserve_gb=15.0, shared_with_tts=False)
+        self.assertAlmostEqual(dedicated.usable_gb, 107.5)
+
+        # With shared_with_tts=True: auto-caps 8B to 30.0 GiB (~0.214 util), leaving ~77.5 GiB for TTS!
+        shared = vp.plan_llm(st3, "/models/Qwen3-8B", reserve_gb=15.0, shared_with_tts=True)
+        self.assertAlmostEqual(shared.usable_gb, 30.0)
+        self.assertAlmostEqual(shared.gpu_memory_utilization, round(30.0 / 140.4, 3))
+        self.assertEqual(shared.max_model_len, 8192)
+        self.assertEqual(shared.max_concurrency, 32)
+        self.assertFalse(shared.enforce_eager)
+
+        # Explicit max_vram_gb + enforce_eager override
+        custom = vp.plan_llm(
+            st3, "/models/Qwen3-8B", reserve_gb=15.0, max_vram_gb=24.0, shared_with_tts=True, enforce_eager=True
+        )
+        self.assertAlmostEqual(custom.usable_gb, 24.0)
+        self.assertTrue(custom.enforce_eager)
+
 
 if __name__ == "__main__":
     unittest.main()

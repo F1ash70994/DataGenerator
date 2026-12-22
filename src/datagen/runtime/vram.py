@@ -119,25 +119,58 @@ def estimate_llm_min_gb(model_path: str) -> float:
         return 30.0
     if "32b" in name:
         return 66.0
+    if "70b" in name or "72b" in name:
+        return 110.0
     return 17.0
 
 
-def plan_llm(status: GPUStatus, model_path: str, reserve_gb: float) -> LLMPlan:
-    usable_gb = max(0.0, round(status.free_gb - reserve_gb, 2))
+def estimate_llm_shared_cap_gb(model_path: str) -> float:
+    """Recommended VRAM cap when LLM shares a GPU with TTS workers (avoids starving TTS on empty 140GiB GPUs)."""
+    name = model_path.lower()
+    if "1.7b" in name or "1_7b" in name or "0.6b" in name or "1.5b" in name:
+        return 10.0
+    if "3b" in name or "4b" in name:
+        return 16.0
+    if "14b" in name:
+        return 42.0
+    if "32b" in name:
+        return 78.0
+    if "70b" in name or "72b" in name:
+        return 120.0
+    return 30.0
+
+
+def plan_llm(
+    status: GPUStatus,
+    model_path: str,
+    reserve_gb: float,
+    max_vram_gb: Optional[float] = None,
+    shared_with_tts: bool = False,
+    enforce_eager: Optional[bool] = None,
+) -> LLMPlan:
+    raw_usable_gb = max(0.0, round(status.free_gb - reserve_gb, 2))
     min_req = estimate_llm_min_gb(model_path)
-    if usable_gb < min_req:
+    if raw_usable_gb < min_req:
         hint = (
             f"可用显存不足！GPU {status.gpu_id}: total={status.total_gb:.1f}GiB, "
             f"used={status.used_gb:.1f}GiB, free={status.free_gb:.1f}GiB, "
-            f"额外预留={reserve_gb:.1f}GiB -> 剩余可用仅 {usable_gb:.1f}GiB (< {model_path} 最低需求 {min_req:.1f}GiB)。\n"
+            f"额外预留={reserve_gb:.1f}GiB -> 剩余可用仅 {raw_usable_gb:.1f}GiB (< {model_path} 最低需求 {min_req:.1f}GiB)。\n"
             f"建议：\n"
             f"  1) 若剩余可用 >= 5.0GiB，可改用轻量化模型：LLM_MODEL=/lizhou/models/Qwen3_1_7B\n"
             f"  2) 或释放 GPU {status.gpu_id} 上的其他占用进程，或将 RESERVE_VRAM_GB 下调至 15（当前 {reserve_gb:.1f}）"
         )
         raise RuntimeError(hint)
 
+    cap_gb: Optional[float] = None
+    if max_vram_gb is not None:
+        cap_gb = max(min_req, float(max_vram_gb))
+    elif shared_with_tts:
+        cap_gb = estimate_llm_shared_cap_gb(model_path)
+
+    usable_gb = round(min(raw_usable_gb, cap_gb), 2) if cap_gb is not None else raw_usable_gb
     util = min(0.88, round(usable_gb / max(status.total_gb, 1.0), 3))
     low_budget = usable_gb < 28.0
+    eff_eager = low_budget if enforce_eager is None else bool(enforce_eager)
     return LLMPlan(
         gpu_id=status.gpu_id,
         total_gb=status.total_gb,
@@ -147,7 +180,7 @@ def plan_llm(status: GPUStatus, model_path: str, reserve_gb: float) -> LLMPlan:
         usable_gb=usable_gb,
         gpu_memory_utilization=max(0.05, util),
         max_model_len=4096 if low_budget else 8192,
-        enforce_eager=low_budget,
+        enforce_eager=eff_eager,
         max_concurrency=16 if low_budget else 32,
     )
 

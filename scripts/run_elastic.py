@@ -82,6 +82,17 @@ def parse_args() -> argparse.Namespace:
         "managed jointly under elastic VRAM scheduling + optional external TTS endpoints.",
     )
     p.add_argument("--llm-gpu", type=int, default=0)
+    p.add_argument(
+        "--llm-max-gb",
+        type=float,
+        default=None,
+        help="Optional VRAM cap (GiB) for vLLM (when --llm-gpu is shared with --tts-gpus, defaults automatically to ~30GiB for 8B)",
+    )
+    p.add_argument(
+        "--llm-enforce-eager",
+        action="store_true",
+        help="Pass --enforce-eager to vLLM to skip CUDA graph capture (faster startup for smoke tests)",
+    )
     p.add_argument("--tts-gpus", default="0,1", help="Comma-separated GPU IDs eligible for elastic TTS workers")
     p.add_argument("--llm-port", type=int, default=8000, help="Local port for vLLM server (change if 8000 is occupied)")
     p.add_argument("--tts-base-port", type=int, default=9001, help="Starting local port for Qwen3-TTS workers")
@@ -270,6 +281,8 @@ async def run_async(args: argparse.Namespace) -> None:
                 aligner_python=args.aligner_python,
                 tts_batch_size=args.tts_batch_size,
                 tts_backends=managed_backend_specs if managed_backend_specs else None,
+                llm_max_gb=args.llm_max_gb,
+                llm_enforce_eager=True if args.llm_enforce_eager else None,
             )
             llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_managed_tts)
 
