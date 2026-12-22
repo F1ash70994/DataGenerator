@@ -110,6 +110,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-tts-per-gpu", type=int, default=6)
     p.add_argument("--max-total-tts", type=int, default=12)
     p.add_argument("--poll-interval", type=float, default=15.0, help="VRAM monitor interval in seconds")
+    p.add_argument(
+        "--no-fast-start",
+        action="store_true",
+        help="Wait for ALL initial TTS workers before starting pipeline (by default fast-start launches 1 seed worker per backend in parallel with LLM/Aligner and ramps up the rest in background)",
+    )
     p.add_argument("--startup-timeout", type=float, default=600.0, help="Max seconds to wait for vLLM/TTS startup")
     p.add_argument("--vllm-bin", default=None, help="Optional path to vllm binary (defaults to envs/vllm/bin/vllm)")
     p.add_argument("--tts-python", default=None, help="Optional path to datagen/TTS python (defaults to current python)")
@@ -283,6 +288,7 @@ async def run_async(args: argparse.Namespace) -> None:
                 tts_backends=managed_backend_specs if managed_backend_specs else None,
                 llm_max_gb=args.llm_max_gb,
                 llm_enforce_eager=True if args.llm_enforce_eager else None,
+                fast_start=not args.no_fast_start,
             )
             llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_managed_tts)
 

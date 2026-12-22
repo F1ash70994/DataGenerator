@@ -439,6 +439,50 @@ class TestElasticRuntime(unittest.TestCase):
         self.assertIn(spk_m, {"Uncle_Fu", "Dylan", "Eric", "Ryan"})
         self.assertIn(spk_f, {"Vivian", "Serena"})
 
+    def test_parallel_projection_and_fast_start_seed_planning(self) -> None:
+        from datagen.runtime.supervisor import ALIGNER_VRAM_GB, TTSBackendSpec
+        from datagen.runtime.vram import plan_llm
+
+        backends = [
+            TTSBackendSpec(name="qwen3-clone", kind="qwen3_tts", model_path="/m/q", weight=0.35, worker_vram_gb=28.0, min_workers=1, gpus=[2, 3]),
+            TTSBackendSpec(name="cosyvoice3", kind="cosyvoice", model_path="/m/c", weight=0.35, worker_vram_gb=12.0, min_workers=1, gpus=[2, 3]),
+            TTSBackendSpec(name="indextts25", kind="indextts", model_path="/m/i", weight=0.30, worker_vram_gb=14.0, min_workers=1, gpus=[2, 3]),
+        ]
+        raw_statuses = {
+            2: GPUStatus(gpu_id=2, total_gb=140.4, used_gb=0.0, free_gb=140.4),
+            3: GPUStatus(gpu_id=3, total_gb=140.4, used_gb=0.0, free_gb=140.4),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            sup = ElasticServiceSupervisor(
+                root_dir=Path(td),
+                llm_model="/models/Qwen3-8B",
+                tts_model="/m/q",
+                llm_gpu=3,
+                tts_gpus=[2, 3],
+                aligner_model="/models/Qwen3-ForcedAligner-0.6B",
+                aligner_gpu=2,
+                reserve_gb=12.0,
+                max_tts_per_gpu=8,
+                max_total_tts=14,
+                tts_backends=backends,
+                fast_start=True,
+            )
+            llm_plan = plan_llm(raw_statuses[3], "/models/Qwen3-8B", reserve_gb=12.0, shared_with_tts=True)
+            proj = sup._project_post_launch_statuses(raw_statuses, llm_plan=llm_plan, need_aligner=True)
+            self.assertAlmostEqual(proj[3].free_gb, 140.4 - llm_plan.usable_gb, places=1)
+            self.assertAlmostEqual(proj[2].free_gb, 140.4 - ALIGNER_VRAM_GB, places=1)
+
+            # Fast-start picks exactly 1 seed worker per backend (3 total instead of 11 slamming NFS at once)
+            seeds = sup._plan_seed_tts_slots(proj)
+            self.assertEqual(len(seeds), 3)
+            self.assertEqual({spec.name for _, spec in seeds}, {"qwen3-clone", "cosyvoice3", "indextts25"})
+
+            # With fast_start=False, plans full initial capacity
+            sup.fast_start = False
+            full = sup._plan_seed_tts_slots(proj)
+            self.assertGreater(len(full), 6)
+            sup.shutdown_all()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,8 @@ from datagen.runtime.vram import (
 
 logger = logging.getLogger(__name__)
 
+ALIGNER_VRAM_GB = 11.0  # Real measured footprint of Qwen3-ForcedAligner-0.6B on H200/L20X (~10.4 GiB)
+
 
 @dataclass
 class TTSBackendSpec:
@@ -106,6 +108,8 @@ class ElasticServiceSupervisor:
         tts_backends: Optional[list[TTSBackendSpec]] = None,
         llm_max_gb: Optional[float] = None,
         llm_enforce_eager: Optional[bool] = None,
+        fast_start: bool = True,
+        scale_up_batch_limit: int = 4,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.llm_model = llm_model
@@ -127,6 +131,8 @@ class ElasticServiceSupervisor:
         self.tts_batch_size = max(1, tts_batch_size)
         self.llm_max_gb = llm_max_gb
         self.llm_enforce_eager = llm_enforce_eager
+        self.fast_start = bool(fast_start)
+        self.scale_up_batch_limit = max(1, int(scale_up_batch_limit))
         self.vllm_bin = self._resolve_bin(
             vllm_bin,
             [self.root_dir / "envs/vllm/bin/vllm"],
@@ -478,11 +484,71 @@ class ElasticServiceSupervisor:
         logger.error("Timed out waiting for %s", url)
         return False
 
+    def _project_post_launch_statuses(
+        self,
+        statuses: dict[int, Any],
+        llm_plan: Optional[LLMPlan],
+        need_aligner: bool,
+    ) -> dict[int, Any]:
+        """Return a projected copy of GPU statuses deducting upfront LLM & Aligner VRAM so all 3 launch in parallel."""
+        from datagen.runtime.vram import GPUStatus
+
+        projected: dict[int, GPUStatus] = {}
+        for gid, st in statuses.items():
+            deduct = 0.0
+            if llm_plan is not None and gid == llm_plan.gpu_id:
+                deduct += llm_plan.usable_gb
+            if need_aligner and gid == self.aligner_gpu:
+                deduct += ALIGNER_VRAM_GB
+            new_used = min(st.total_gb, round(st.used_gb + deduct, 2))
+            new_free = max(0.0, round(st.free_gb - deduct, 2))
+            projected[gid] = GPUStatus(
+                gpu_id=gid,
+                total_gb=st.total_gb,
+                used_gb=new_used,
+                free_gb=new_free,
+            )
+        return projected
+
+    def _plan_seed_tts_slots(
+        self,
+        projected_statuses: dict[int, Any],
+    ) -> list[tuple[int, TTSBackendSpec]]:
+        """Plan minimal fast-start seed workers (1 per backend / up to 2 for single-backend) to avoid NFS I/O storms."""
+        full_slots = self._plan_initial_multi_backend_slots(projected_statuses)
+        if not full_slots or not self.fast_start:
+            return full_slots
+
+        if len(self.tts_backends) == 1:
+            # Start with up to 1 worker per eligible GPU (capped at 2) so pipeline begins immediately
+            target_seed = min(len(full_slots), max(1, min(2, len(self.tts_gpus))))
+            return full_slots[:target_seed]
+
+        # Multi-backend: guarantee each backend gets its `min_workers` (at least 1) right away;
+        # monitor_loop ramps up the rest in staggered background waves while data is already streaming!
+        seed_need = {b.name: max(1, b.min_workers) for b in self.tts_backends}
+        picked: list[tuple[int, TTSBackendSpec]] = []
+        picked_counts: dict[str, int] = {b.name: 0 for b in self.tts_backends}
+        for gid, spec in full_slots:
+            if picked_counts.get(spec.name, 0) < seed_need.get(spec.name, 1):
+                picked.append((gid, spec))
+                picked_counts[spec.name] = picked_counts.get(spec.name, 0) + 1
+        return picked or full_slots[:1]
+
     async def start_initial(self, need_llm: bool = True, need_tts: bool = True) -> tuple[Optional[LLMPlan], list[str]]:
-        """Inspect live GPUs, start initial LLM + TTS services respecting `reserve_gb`, and wait until ready."""
-        all_gpus = sorted(set(([self.llm_gpu] if need_llm else []) + (self.tts_gpus if need_tts else [])))
+        """Inspect live GPUs and launch LLM + Aligner + initial TTS workers IN PARALLEL respecting `reserve_gb`."""
+        t0 = time.monotonic()
+        need_aligner = bool(need_tts and self.aligner_model)
+        all_gpus = sorted(
+            set(
+                ([self.llm_gpu] if need_llm else [])
+                + (self.tts_gpus if need_tts else [])
+                + ([self.aligner_gpu] if need_aligner else [])
+            )
+        )
         statuses = query_gpu_statuses(all_gpus)
 
+        # 1. Plan all 3 upfront using projected post-launch VRAM so we don't wait serially between stages
         llm_plan: Optional[LLMPlan] = None
         if need_llm:
             llm_shared_with_tts = bool(need_tts and self.llm_gpu in self.tts_gpus)
@@ -494,46 +560,26 @@ class ElasticServiceSupervisor:
                 shared_with_tts=llm_shared_with_tts,
                 enforce_eager=self.llm_enforce_eager,
             )
-            self._spawn_vllm(llm_plan)
-            assert self._llm_proc is not None
-            ok = await self._wait_for_health(
-                f"{self.llm_base_url}/models", self._llm_proc, timeout_s=self.startup_timeout_s
-            )
-            if not ok:
-                raise RuntimeError(
-                    f"vLLM failed to become ready. Check {self.log_dir / f'vllm_{self.llm_port}.log'}"
-                )
-            logger.info("vLLM is ready on %s", self.llm_base_url)
 
+        projected_statuses = self._project_post_launch_statuses(
+            statuses=statuses,
+            llm_plan=llm_plan,
+            need_aligner=need_aligner,
+        )
+
+        planned_tts_slots: list[tuple[int, TTSBackendSpec]] = []
         if need_tts:
-            # Start forced aligner first (~1.5-2 GiB) so subsequent TTS planning accounts for its VRAM
-            if self.aligner_model:
-                self._spawn_aligner()
-                assert self._aligner_proc is not None and self.aligner_url is not None
-                ok = await self._wait_for_health(
-                    f"{self.aligner_url}/health", self._aligner_proc, timeout_s=self.startup_timeout_s
-                )
-                if not ok:
-                    raise RuntimeError(
-                        f"ForcedAligner failed to become ready. Check {self.log_dir / f'aligner_{self.aligner_port}.log'}"
-                    )
-                logger.info("Qwen3-ForcedAligner is ready on %s", self.aligner_url)
-
-            # Re-query GPUs after vLLM / Aligner claimed memory so remaining free VRAM is accurate
-            statuses = query_gpu_statuses(all_gpus)
-            if len(self.tts_backends) == 1:
+            if len(self.tts_backends) == 1 and not self.fast_start:
                 only_spec = self.tts_backends[0]
                 eff_vram = only_spec.worker_vram_gb
                 candidate_gpus = only_spec.gpus if only_spec.gpus is not None else self.tts_gpus
                 candidate_statuses = [
-                    statuses[gid]
+                    projected_statuses[gid]
                     for gid in candidate_gpus
-                    if statuses[gid].free_gb >= self.reserve_gb + eff_vram
+                    if projected_statuses[gid].free_gb >= self.reserve_gb + eff_vram
                 ]
                 if not candidate_statuses:
-                    # Try planning across all tts_gpus anyway to raise an informative diagnostic error
-                    candidate_statuses = [statuses[gid] for gid in candidate_gpus]
-
+                    candidate_statuses = [projected_statuses[gid] for gid in candidate_gpus]
                 max_total = self.max_total_tts
                 if only_spec.max_workers is not None:
                     max_total = min(max_total, only_spec.max_workers)
@@ -544,28 +590,77 @@ class ElasticServiceSupervisor:
                     max_workers_per_gpu=self.max_tts_per_gpu,
                     explicit_total_workers=min(max_total, self.max_tts_per_gpu * len(candidate_statuses)),
                 )
-                spawned = [self._spawn_tts_worker(slot.gpu_id, backend=only_spec) for slot in tts_plan.workers]
+                planned_tts_slots = [(slot.gpu_id, only_spec) for slot in tts_plan.workers]
             else:
-                planned_slots = self._plan_initial_multi_backend_slots(statuses)
-                if not planned_slots:
+                planned_tts_slots = self._plan_seed_tts_slots(projected_statuses)
+                if not planned_tts_slots:
                     detail = "; ".join(
-                        f"GPU {gid}: free={statuses[gid].free_gb:.1f}GiB, reserve={self.reserve_gb:.1f}GiB"
+                        f"GPU {gid}: projected_free={projected_statuses[gid].free_gb:.1f}GiB, reserve={self.reserve_gb:.1f}GiB"
                         for gid in self.tts_gpus
                     )
                     raise RuntimeError(
-                        f"留出 {self.reserve_gb:.1f}GiB 防 OOM 缓冲后，剩余可用显存不足以启动任何 TTS worker。\n"
+                        f"留出 {self.reserve_gb:.1f}GiB 防 OOM 缓冲（及 LLM/Aligner 显存）后，剩余可用显存不足以启动任何 TTS worker。\n"
                         f"当前显存详情：{detail}"
                     )
-                spawned = [self._spawn_tts_worker(gid, backend=spec) for gid, spec in planned_slots]
 
-            health_results = await asyncio.gather(
-                *[
-                    self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=self.startup_timeout_s)
-                    for w in spawned
-                ]
+        # 2. Spawn vLLM + Aligner + initial TTS workers concurrently in the same second!
+        health_tasks: list[Any] = []
+        health_labels: list[str] = []
+
+        if need_llm:
+            assert llm_plan is not None
+            self._spawn_vllm(llm_plan)
+            assert self._llm_proc is not None
+            health_tasks.append(
+                self._wait_for_health(f"{self.llm_base_url}/models", self._llm_proc, timeout_s=self.startup_timeout_s)
             )
-            ready_workers = [w for w, ok in zip(spawned, health_results) if ok]
-            for w, ok in zip(spawned, health_results):
+            health_labels.append("llm")
+
+        if need_aligner:
+            self._spawn_aligner()
+            assert self._aligner_proc is not None and self.aligner_url is not None
+            health_tasks.append(
+                self._wait_for_health(f"{self.aligner_url}/health", self._aligner_proc, timeout_s=self.startup_timeout_s)
+            )
+            health_labels.append("aligner")
+
+        spawned_tts: list[ManagedTTSWorker] = []
+        if need_tts:
+            if self.fast_start:
+                logger.info(
+                    "[Fast-Start] Launching %d seed TTS worker(s) in parallel with LLM/Aligner (remaining workers will ramp up in background): %s",
+                    len(planned_tts_slots),
+                    [(gid, spec.name) for gid, spec in planned_tts_slots],
+                )
+            spawned_tts = [self._spawn_tts_worker(gid, backend=spec) for gid, spec in planned_tts_slots]
+            for idx, w in enumerate(spawned_tts):
+                health_tasks.append(
+                    self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=self.startup_timeout_s)
+                )
+                health_labels.append(f"tts:{idx}")
+
+        # 3. Wait for all health checks simultaneously
+        results = await asyncio.gather(*health_tasks) if health_tasks else []
+        res_map = dict(zip(health_labels, results))
+
+        if need_llm:
+            if not res_map.get("llm"):
+                raise RuntimeError(
+                    f"vLLM failed to become ready. Check {self.log_dir / f'vllm_{self.llm_port}.log'}"
+                )
+            logger.info("vLLM is ready on %s", self.llm_base_url)
+
+        if need_aligner:
+            if not res_map.get("aligner"):
+                raise RuntimeError(
+                    f"ForcedAligner failed to become ready. Check {self.log_dir / f'aligner_{self.aligner_port}.log'}"
+                )
+            logger.info("Qwen3-ForcedAligner is ready on %s", self.aligner_url)
+
+        if need_tts:
+            tts_ok_flags = [bool(res_map.get(f"tts:{idx}")) for idx in range(len(spawned_tts))]
+            ready_workers = [w for w, ok in zip(spawned_tts, tts_ok_flags) if ok]
+            for w, ok in zip(spawned_tts, tts_ok_flags):
                 if not ok:
                     self._stop_proc(w.proc)
                     self._close_worker_log(w)
@@ -579,14 +674,21 @@ class ElasticServiceSupervisor:
 
             if not ready_urls:
                 raise RuntimeError(f"No TTS workers became healthy. Check logs in {self.log_dir}")
+            elapsed = time.monotonic() - t0
             if len(self.tts_backends) == 1:
-                logger.info("Initial Qwen3-TTS pool ready with %d worker(s): %s", len(ready_urls), ready_urls)
+                logger.info(
+                    "Initial Qwen3-TTS pool ready in %.1fs with %d worker(s): %s",
+                    elapsed,
+                    len(ready_urls),
+                    ready_urls,
+                )
             else:
                 summary = ", ".join(
                     f"{name}={len(urls)}" for name, urls in self.ready_urls_by_backend.items()
                 )
                 logger.info(
-                    "Initial multi-TTS pool ready with %d worker(s) (%s): %s",
+                    "Initial multi-TTS pool ready in %.1fs with %d worker(s) (%s): %s",
+                    elapsed,
                     len(ready_urls),
                     summary,
                     ready_urls,
@@ -781,12 +883,14 @@ class ElasticServiceSupervisor:
         last_logged_counts: dict[int, int] | None = None
         last_logged_free: dict[int, float] = {}
         vram_heartbeat_s = 300.0
+        next_sleep_s = min(3.0, self.poll_interval_s) if self.fast_start else self.poll_interval_s
         while not stop_event.is_set():
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=self.poll_interval_s)
+                await asyncio.wait_for(stop_event.wait(), timeout=next_sleep_s)
                 break
             except asyncio.TimeoutError:
                 pass
+            next_sleep_s = self.poll_interval_s
 
             try:
                 # Reap any crashed workers
@@ -924,12 +1028,16 @@ class ElasticServiceSupervisor:
                                 break
 
                     if spawn_plan:
+                        # Stagger background scale-up in waves (`scale_up_batch_limit`) to avoid NFS disk I/O storms
+                        has_more_waves = len(spawn_plan) > self.scale_up_batch_limit
+                        wave_plan = spawn_plan[: self.scale_up_batch_limit]
                         logger.info(
-                            "[Elastic Scale-Up] Detected newly freed VRAM! Spawning %d additional TTS worker(s): %s...",
+                            "[Elastic Scale-Up] Detected free VRAM! Spawning wave of %d/%d additional TTS worker(s): %s...",
+                            len(wave_plan),
                             len(spawn_plan),
-                            [(gid, spec.name) for gid, spec in spawn_plan],
+                            [(gid, spec.name) for gid, spec in wave_plan],
                         )
-                        new_workers = [self._spawn_tts_worker(gid, backend=spec) for gid, spec in spawn_plan]
+                        new_workers = [self._spawn_tts_worker(gid, backend=spec) for gid, spec in wave_plan]
                         health = await asyncio.gather(
                             *[
                                 self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=self.startup_timeout_s)
@@ -951,6 +1059,8 @@ class ElasticServiceSupervisor:
                                 len(healthy_new),
                                 total_alive,
                             )
+                            if has_more_waves:
+                                next_sleep_s = min(3.0, self.poll_interval_s)
             except Exception as exc:
                 logger.warning("[VRAM Monitor] Check failed: %s", exc)
 
