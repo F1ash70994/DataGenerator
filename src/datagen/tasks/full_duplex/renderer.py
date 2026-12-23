@@ -177,10 +177,14 @@ class FullDuplexRenderer:
                 use_cache=eff_use_cache,
                 cache_variant=cache_variant if eff_use_cache else None,
             )
-            wav = resample(raw.samples, raw.sample_rate, sr)
-            wav = trim_silence(wav, sr, threshold=0.006, pad_ms=25)
-            wav = normalize_rms(wav, target_dbfs=self.cfg.acoustic.speech_target_dbfs)
-            buf = AudioBuffer(samples=wav, sample_rate=sr)
+
+            def _postprocess() -> AudioBuffer:
+                wav = resample(raw.samples, raw.sample_rate, sr)
+                wav = trim_silence(wav, sr, threshold=0.006, pad_ms=25)
+                wav = normalize_rms(wav, target_dbfs=self.cfg.acoustic.speech_target_dbfs)
+                return AudioBuffer(samples=wav, sample_rate=sr)
+
+            buf = await asyncio.to_thread(_postprocess)
             last_buf = buf
 
             anomaly = check_tts_duration_anomaly(buf.duration_ms, text)
@@ -631,101 +635,114 @@ class FullDuplexRenderer:
             cursor_ms = t1 + rng.randint(*ac.normal_turn_gap_ms)
             i += 1
 
-        # ---- Render Dual-Channel Stereo: Ch0 = User, Ch1 = Assistant ----
-        stereo = timeline.render_tracks(["user", "assistant"], tail_ms=300)
-        user_ch = stereo[:, 0]
-        asst_ch = stereo[:, 1]
+        # ---- Render Dual-Channel Stereo + MUSAN/AEC + Disk Write off the asyncio event loop ----
+        def _finalize_mix_and_save() -> tuple[str, int, AudioMeta | None, bool, float | None, str]:
+            stereo = timeline.render_tracks(["user", "assistant"], tail_ms=300)
+            user_ch = stereo[:, 0]
+            asst_ch = stereo[:, 1]
 
-        # 1. Base room-tone floor on User channel (random wide range -60..-35 dBFS, plus ~1% exact digital zero)
-        room_floor, room_label = generate_room_floor(
-            len(user_ch),
-            sr,
-            dbfs_range=ac.ambient_noise_dbfs,
-            zero_floor_prob=ac.zero_floor_prob,
-            rng=rng,
-        )
-        total_bg = room_floor.copy()
-        ambient_scene = room_label
-
-        # 2. Independent real MUSAN noise/music overlay (coexists with room floor & recorded on dedicated Noise track).
-        # On `noise_interference` samples, keep ambient sparser & 6 dB quieter + disjoint from burst files for crisp contrast.
-        has_transient = bool(used_transient_files) or any(t.inject_noise for t in script.turns)
-        eff_musan_prob = min(0.25, ac.musan_ambient_prob) if has_transient else ac.musan_ambient_prob
-        eff_attenuation_db = 6.0 if has_transient else 0.0
-        if rng.random() < eff_musan_prob:
-            musan_wav, musan_events, musan_label = generate_musan_overlay(
-                n_samples=len(user_ch),
-                sample_rate=sr,
-                real_noise_dbfs_range=ac.real_noise_dbfs,
-                music_noise_dbfs_range=ac.music_noise_dbfs,
+            # 1. Base room-tone floor on User channel (random wide range -60..-35 dBFS, plus ~1% exact digital zero)
+            room_floor, room_label = generate_room_floor(
+                len(user_ch),
+                sr,
+                dbfs_range=ac.ambient_noise_dbfs,
+                zero_floor_prob=ac.zero_floor_prob,
                 rng=rng,
-                noise_dir=ac.noise_dir,
-                sound_dirs=ac.sound_dirs,
-                music_dirs=ac.music_dirs,
-                weights=ac.musan_ambient_weights,
-                exclude_names=used_transient_files,
-                attenuation_db=eff_attenuation_db,
             )
-            if musan_events:
-                total_bg = soft_limit(total_bg + musan_wav, ceiling=0.45)
-                ambient_scene = f"{room_label}+{musan_label}"
-                for mev in musan_events:
-                    events.append(
-                        RenderedEvent(
-                            turn_id=None,
-                            track="noise",
-                            event_type=str(mev["event_type"]),
-                            start_ms=int(mev["start_ms"]),
-                            end_ms=int(mev["end_ms"]),
-                            actual_spoken_text=str(mev["label"]),
+            total_bg = room_floor.copy()
+            ambient_scene_local = room_label
+
+            # 2. Independent real MUSAN noise/music overlay (coexists with room floor & recorded on dedicated Noise track).
+            # On `noise_interference` samples, keep ambient sparser & 6 dB quieter + disjoint from burst files for crisp contrast.
+            has_transient = bool(used_transient_files) or any(t.inject_noise for t in script.turns)
+            eff_musan_prob = min(0.25, ac.musan_ambient_prob) if has_transient else ac.musan_ambient_prob
+            eff_attenuation_db = 6.0 if has_transient else 0.0
+            if rng.random() < eff_musan_prob:
+                musan_wav, musan_events, musan_label = generate_musan_overlay(
+                    n_samples=len(user_ch),
+                    sample_rate=sr,
+                    real_noise_dbfs_range=ac.real_noise_dbfs,
+                    music_noise_dbfs_range=ac.music_noise_dbfs,
+                    rng=rng,
+                    noise_dir=ac.noise_dir,
+                    sound_dirs=ac.sound_dirs,
+                    music_dirs=ac.music_dirs,
+                    weights=ac.musan_ambient_weights,
+                    exclude_names=used_transient_files,
+                    attenuation_db=eff_attenuation_db,
+                )
+                if musan_events:
+                    total_bg = soft_limit(total_bg + musan_wav, ceiling=0.45)
+                    ambient_scene_local = f"{room_label}+{musan_label}"
+                    for mev in musan_events:
+                        events.append(
+                            RenderedEvent(
+                                turn_id=None,
+                                track="noise",
+                                event_type=str(mev["event_type"]),
+                                start_ms=int(mev["start_ms"]),
+                                end_ms=int(mev["end_ms"]),
+                                actual_spoken_text=str(mev["label"]),
+                            )
                         )
-                    )
 
-        ambient_db = round(rms_dbfs(total_bg), 2) if np.any(total_bg != 0) else None
-        user_ch = user_ch + total_bg
+            ambient_db_local = round(rms_dbfs(total_bg), 2) if np.any(total_bg != 0) else None
+            user_ch = user_ch + total_bg
 
-        # 2. Optionally simulate speakerphone AEC residual echo from Assistant -> User
-        has_aec = rng.random() < ac.aec_echo_prob
-        if has_aec:
-            att_db = rng.uniform(*ac.aec_echo_attenuation_db)
-            delay_ms = rng.randint(*ac.aec_echo_delay_ms)
-            user_ch = apply_aec_echo_leakage(
-                user_ch, asst_ch, sr, attenuation_db=att_db, delay_ms=delay_ms
-            )
+            # 3. Optionally simulate speakerphone AEC residual echo from Assistant -> User
+            has_aec_local = rng.random() < ac.aec_echo_prob
+            if has_aec_local:
+                att_db = rng.uniform(*ac.aec_echo_attenuation_db)
+                delay_ms = rng.randint(*ac.aec_echo_delay_ms)
+                user_ch = apply_aec_echo_leakage(
+                    user_ch, asst_ch, sr, attenuation_db=att_db, delay_ms=delay_ms
+                )
 
-        user_ch = soft_limit(user_ch, ceiling=0.98)
-        asst_ch = soft_limit(asst_ch, ceiling=0.98)
-        final_stereo = np.stack([user_ch, asst_ch], axis=1).astype(np.float32)
+            user_ch = soft_limit(user_ch, ceiling=0.98)
+            asst_ch = soft_limit(asst_ch, ceiling=0.98)
+            final_stereo = np.stack([user_ch, asst_ch], axis=1).astype(np.float32)
 
-        audio_dir.mkdir(parents=True, exist_ok=True)
-        stereo_path = audio_dir / f"{script.sample_id}_stereo.wav"
-        save_wav(stereo_path, final_stereo, sr)
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            stereo_path = audio_dir / f"{script.sample_id}_stereo.wav"
+            save_wav(stereo_path, final_stereo, sr)
 
-        # Store portable relative paths (e.g. "audio/fd_000000_stereo.wav") so datasets can move across servers
-        base_dir = audio_dir.parent
-        try:
-            stereo_rel = stereo_path.relative_to(base_dir).as_posix()
-        except ValueError:
-            stereo_rel = stereo_path.as_posix()
-
-        duration_ms = int(round(len(final_stereo) * 1000.0 / sr))
-        mono_meta: AudioMeta | None = None
-        if ac.export_mono_mix:
-            mono = soft_limit(0.5 * (user_ch + asst_ch), ceiling=0.98)
-            mono_path = audio_dir / f"{script.sample_id}_mono.wav"
-            save_wav(mono_path, mono, sr)
+            # Store portable relative paths (e.g. "audio/fd_000000_stereo.wav") so datasets can move across servers
+            base_dir = audio_dir.parent
             try:
-                mono_rel = mono_path.relative_to(base_dir).as_posix()
+                stereo_rel_local = stereo_path.relative_to(base_dir).as_posix()
             except ValueError:
-                mono_rel = mono_path.as_posix()
-            mono_meta = AudioMeta(
-                path=mono_rel,
-                sample_rate=sr,
-                channels=1,
-                duration_ms=duration_ms,
+                stereo_rel_local = stereo_path.as_posix()
+
+            duration_ms_local = int(round(len(final_stereo) * 1000.0 / sr))
+            mono_meta_local: AudioMeta | None = None
+            if ac.export_mono_mix:
+                mono = soft_limit(0.5 * (user_ch + asst_ch), ceiling=0.98)
+                mono_path = audio_dir / f"{script.sample_id}_mono.wav"
+                save_wav(mono_path, mono, sr)
+                try:
+                    mono_rel = mono_path.relative_to(base_dir).as_posix()
+                except ValueError:
+                    mono_rel = mono_path.as_posix()
+                mono_meta_local = AudioMeta(
+                    path=mono_rel,
+                    sample_rate=sr,
+                    channels=1,
+                    duration_ms=duration_ms_local,
+                )
+
+            events.sort(key=lambda e: (e.start_ms, e.end_ms))
+            return (
+                stereo_rel_local,
+                duration_ms_local,
+                mono_meta_local,
+                has_aec_local,
+                ambient_db_local,
+                ambient_scene_local,
             )
 
-        events.sort(key=lambda e: (e.start_ms, e.end_ms))
+        stereo_rel, duration_ms, mono_meta, has_aec, ambient_db, ambient_scene = await asyncio.to_thread(
+            _finalize_mix_and_save
+        )
 
         return DuplexSample(
             sample_id=script.sample_id,

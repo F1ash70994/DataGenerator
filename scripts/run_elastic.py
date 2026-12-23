@@ -165,6 +165,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Start isolated per-GPU NVIDIA MPS daemons for --tts-gpus so co-located TTS workers run CUDA kernels in true parallel (higher GPU power & throughput; zero impact on other GPUs)",
     )
+    p.add_argument(
+        "--mps-thread-pct",
+        type=int,
+        default=None,
+        help="Optional CUDA_MPS_ACTIVE_THREAD_PERCENTAGE (5~100) per MPS worker to smooth SM bursts & sustain high GPU-Util (defaults to 35 when --enable-mps is set)",
+    )
     p.add_argument("--startup-timeout", type=float, default=600.0, help="Max seconds to wait for vLLM/TTS startup")
     p.add_argument("--vllm-bin", default=None, help="Optional path to vllm binary (defaults to envs/vllm/bin/vllm)")
     p.add_argument("--tts-python", default=None, help="Optional path to datagen/TTS python (defaults to current python)")
@@ -549,6 +555,7 @@ async def run_async(args: argparse.Namespace) -> None:
                     llm_enforce_eager=True if args.llm_enforce_eager else None,
                     fast_start=not args.no_fast_start,
                     enable_mps=args.enable_mps,
+                    mps_thread_pct=(args.mps_thread_pct if args.mps_thread_pct is not None else (35 if args.enable_mps else None)),
                 )
                 llm_plan, tts_urls = await supervisor.start_initial(
                     need_llm=need_managed_llm,
@@ -627,7 +634,9 @@ async def run_async(args: argparse.Namespace) -> None:
                             endpoints=urls,
                             model=Path(spec.model_path).name if spec.model_path else spec.name,
                             mode=spec.mode,
-                            max_concurrency_per_endpoint=max(1, spec.batch_size),
+                            # Keep >=2 requests in-flight per worker so the next utterance pre-materializes
+                            # reference audio while the GPU executes the current utterance (zero I/O bubble).
+                            max_concurrency_per_endpoint=max(2, spec.batch_size * 2),
                             timeout_s=180.0,
                             weight=spec.weight,
                             supports_emotion_instruct=spec.supports_emotion_instruct,
@@ -679,7 +688,7 @@ async def run_async(args: argparse.Namespace) -> None:
         if args.stage in ("scripts", "qc"):
             pipeline_concurrency = max(task_cfg.concurrency, total_llm_concurrency)
         else:
-            pipeline_concurrency = max(task_cfg.concurrency, args.max_total_tts * max(3, args.tts_batch_size // 2))
+            pipeline_concurrency = max(task_cfg.concurrency, args.max_total_tts * max(4, args.tts_batch_size))
         script_conc = max(16, min(max(total_llm_concurrency, args.llm_concurrency), pipeline_concurrency))
         qc_conc = max(16, min(max(total_llm_concurrency, args.llm_concurrency), pipeline_concurrency))
         script_buf_size = max(64, pipeline_concurrency * 2)

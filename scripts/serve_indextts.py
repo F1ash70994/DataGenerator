@@ -215,49 +215,51 @@ def _build_app(
         eff_mode = (req.mode or mode).strip().lower()
         instruct = (req.instruct or "").strip()
 
-        with infer_lock:
-            tmp_path: Optional[Path] = None
-            try:
-                if req.seed is not None:
-                    torch.manual_seed(req.seed)
-                    if torch.cuda.is_available():
-                        torch.cuda.manual_seed_all(req.seed)
+        shm_dir = "/dev/shm" if Path("/dev/shm").is_dir() else None
+        tmp_path: Optional[Path] = None
+        try:
+            # Materialize reference audio & allocate RAM output path OUTSIDE infer_lock so the next
+            # queued request finishes all I/O while the GPU is busy, keeping GPU utilization continuous.
+            with tempfile.NamedTemporaryFile(suffix=".wav", dir=shm_dir, delete=False) as tf:
+                tmp_path = Path(tf.name)
 
-                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-                    tmp_path = Path(tf.name)
+            with _materialize_ref_audio(req.ref_audio) as local_ref:
+                kwargs: dict[str, Any] = {"text": text, "output_path": str(tmp_path)}
+                if "spk_audio_prompt" in infer_params:
+                    kwargs["spk_audio_prompt"] = local_ref
+                elif "audio_prompt" in infer_params:
+                    kwargs["audio_prompt"] = local_ref
+                if "lang" in infer_params:
+                    kwargs["lang"] = "EN" if req.language.strip().lower() in ("en", "english") else "ZH"
 
-                with _materialize_ref_audio(req.ref_audio) as local_ref:
-                    kwargs: dict[str, Any] = {"text": text, "output_path": str(tmp_path)}
-                    if "spk_audio_prompt" in infer_params:
-                        kwargs["spk_audio_prompt"] = local_ref
-                    elif "audio_prompt" in infer_params:
-                        kwargs["audio_prompt"] = local_ref
-                    if "lang" in infer_params:
-                        kwargs["lang"] = "EN" if req.language.strip().lower() in ("en", "english") else "ZH"
+                if is_v2 and eff_mode == "instruct_clone" and instruct:
+                    if "use_emo_text" in infer_params:
+                        kwargs["use_emo_text"] = True
+                    if "emo_text" in infer_params:
+                        kwargs["emo_text"] = instruct
+                    if "emo_alpha" in infer_params:
+                        kwargs["emo_alpha"] = emo_alpha
+                    if "duration_factor" in infer_params:
+                        dur_factor = _infer_duration_factor(instruct)
+                        if dur_factor != 1.0:
+                            kwargs["duration_factor"] = dur_factor
 
-                    if is_v2 and eff_mode == "instruct_clone" and instruct:
-                        if "use_emo_text" in infer_params:
-                            kwargs["use_emo_text"] = True
-                        if "emo_text" in infer_params:
-                            kwargs["emo_text"] = instruct
-                        if "emo_alpha" in infer_params:
-                            kwargs["emo_alpha"] = emo_alpha
-                        if "duration_factor" in infer_params:
-                            dur_factor = _infer_duration_factor(instruct)
-                            if dur_factor != 1.0:
-                                kwargs["duration_factor"] = dur_factor
-
+                with infer_lock:
+                    if req.seed is not None:
+                        torch.manual_seed(req.seed)
+                        if torch.cuda.is_available():
+                            torch.cuda.manual_seed_all(req.seed)
                     with torch.inference_mode():
                         model.infer(**kwargs)
 
-                wav_bytes = tmp_path.read_bytes()
-            except HTTPException:
-                raise
-            except Exception as exc:
-                raise HTTPException(status_code=500, detail=f"IndexTTS inference failed: {exc}") from exc
-            finally:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
+            wav_bytes = tmp_path.read_bytes()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"IndexTTS inference failed: {exc}") from exc
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
         return Response(content=wav_bytes, media_type="audio/wav")
 

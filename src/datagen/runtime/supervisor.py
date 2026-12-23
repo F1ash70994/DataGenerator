@@ -111,6 +111,7 @@ class ElasticServiceSupervisor:
         fast_start: bool = True,
         scale_up_batch_limit: int = 4,
         enable_mps: bool = False,
+        mps_thread_pct: Optional[int] = None,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.llm_model = llm_model
@@ -135,6 +136,7 @@ class ElasticServiceSupervisor:
         self.fast_start = bool(fast_start)
         self.scale_up_batch_limit = max(1, int(scale_up_batch_limit))
         self.enable_mps = bool(enable_mps)
+        self.mps_thread_pct = max(5, min(100, int(mps_thread_pct))) if mps_thread_pct is not None else None
         self.vllm_bin = self._resolve_bin(
             vllm_bin,
             [self.root_dir / "envs/vllm/bin/vllm"],
@@ -368,6 +370,8 @@ class ElasticServiceSupervisor:
             # Inside a per-GPU MPS daemon launched with CUDA_VISIBLE_DEVICES=<gpu_id>,
             # that sole physical GPU is re-indexed to logical ordinal 0.
             env["CUDA_VISIBLE_DEVICES"] = "0"
+            if self.mps_thread_pct is not None:
+                env["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = str(self.mps_thread_pct)
         else:
             env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 

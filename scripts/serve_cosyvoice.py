@@ -368,37 +368,39 @@ def _build_app(
         eff_mode = (req.mode or mode).strip().lower()
         instruct = (req.instruct or "").strip()
 
-        with infer_lock:
-            def _run_once(
-                cur_text: str,
-                cur_mode: str,
-                cur_instruct: str,
-                cur_seed: Optional[int],
-                prompt_in: Any,
-            ) -> np.ndarray:
-                if cur_seed is not None:
-                    torch.manual_seed(cur_seed)
-                    if torch.cuda.is_available():
-                        torch.cuda.manual_seed_all(cur_seed)
-                with torch.inference_mode():
-                    if cur_mode == "cross_lingual":
-                        tts_in = _format_v3_prompt_text(cur_text) if is_v3 else cur_text
-                        out_iter = model.inference_cross_lingual(tts_in, prompt_in, stream=False)
-                    elif cur_mode == "instruct_clone" and cur_instruct and hasattr(model, "inference_instruct2"):
-                        inst_in = _format_v3_instruct(cur_instruct) if is_v3 else cur_instruct
-                        out_iter = model.inference_instruct2(cur_text, inst_in, prompt_in, stream=False)
-                    elif req.ref_text and hasattr(model, "inference_zero_shot"):
-                        ref_txt_in = _format_v3_prompt_text(req.ref_text) if is_v3 else req.ref_text
-                        out_iter = model.inference_zero_shot(cur_text, ref_txt_in, prompt_in, stream=False)
-                    elif hasattr(model, "inference_cross_lingual"):
-                        tts_in = _format_v3_prompt_text(cur_text) if is_v3 else cur_text
-                        out_iter = model.inference_cross_lingual(tts_in, prompt_in, stream=False)
-                    else:
-                        raise RuntimeError("Loaded CosyVoice model exposes no compatible inference method.")
-                    return _collect_audio(out_iter)
+        def _run_once(
+            cur_text: str,
+            cur_mode: str,
+            cur_instruct: str,
+            cur_seed: Optional[int],
+            prompt_in: Any,
+        ) -> np.ndarray:
+            if cur_seed is not None:
+                torch.manual_seed(cur_seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(cur_seed)
+            with torch.inference_mode():
+                if cur_mode == "cross_lingual":
+                    tts_in = _format_v3_prompt_text(cur_text) if is_v3 else cur_text
+                    out_iter = model.inference_cross_lingual(tts_in, prompt_in, stream=False)
+                elif cur_mode == "instruct_clone" and cur_instruct and hasattr(model, "inference_instruct2"):
+                    inst_in = _format_v3_instruct(cur_instruct) if is_v3 else cur_instruct
+                    out_iter = model.inference_instruct2(cur_text, inst_in, prompt_in, stream=False)
+                elif req.ref_text and hasattr(model, "inference_zero_shot"):
+                    ref_txt_in = _format_v3_prompt_text(req.ref_text) if is_v3 else req.ref_text
+                    out_iter = model.inference_zero_shot(cur_text, ref_txt_in, prompt_in, stream=False)
+                elif hasattr(model, "inference_cross_lingual"):
+                    tts_in = _format_v3_prompt_text(cur_text) if is_v3 else cur_text
+                    out_iter = model.inference_cross_lingual(tts_in, prompt_in, stream=False)
+                else:
+                    raise RuntimeError("Loaded CosyVoice model exposes no compatible inference method.")
+                return _collect_audio(out_iter)
 
-            try:
-                with (_materialize_ref_audio(req.ref_audio) if is_v3 else contextlib.nullcontext(None)) as v3_path:
+        try:
+            # Materialize reference audio from NFS/tar OUTSIDE infer_lock so the next queued request
+            # finishes disk I/O in parallel while the GPU is busy with the current utterance.
+            with (_materialize_ref_audio(req.ref_audio) if is_v3 else contextlib.nullcontext(None)) as v3_path:
+                with infer_lock:
                     prompt_in = v3_path if is_v3 else _get_prompt_tensor(req.ref_audio)
                     try:
                         wav = _run_once(text, eff_mode, instruct, req.seed, prompt_in)
@@ -433,18 +435,18 @@ def _build_app(
                                 last_exc = fb_exc
                         if wav is None:
                             raise last_exc
-            except HTTPException:
-                raise
-            except Exception as exc:
-                print(
-                    f"[serve_cosyvoice] ERROR (mode={eff_mode}, voice={req.voice_id}, text={text[:48]!r}): {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"CosyVoice inference failed (mode={eff_mode}, text={text[:32]!r}): {exc}",
-                ) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            print(
+                f"[serve_cosyvoice] ERROR (mode={eff_mode}, voice={req.voice_id}, text={text[:48]!r}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail=f"CosyVoice inference failed (mode={eff_mode}, text={text[:32]!r}): {exc}",
+            ) from exc
 
         return Response(content=_encode_wav_pcm16(wav, sample_rate), media_type="audio/wav")
 
