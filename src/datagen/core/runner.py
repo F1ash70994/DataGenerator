@@ -616,7 +616,13 @@ class AsyncBatchRunner:
                 for t in all_tasks:
                     if not t.done():
                         t.cancel()
-                await asyncio.gather(*all_tasks, return_exceptions=True)
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*all_tasks, return_exceptions=True),
+                        timeout=3.0,
+                    )
+                except asyncio.TimeoutError:
+                    pass
 
             if stop_event is not None and stop_event.is_set():
                 stats.interrupted = True

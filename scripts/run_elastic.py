@@ -354,10 +354,13 @@ async def run_async(args: argparse.Namespace) -> None:
     stop_event = asyncio.Event()
     ctrl_c_count = 0
     active_task: asyncio.Task[Any] | None = None
+    startup_task: asyncio.Task[Any] | None = None
     drain_watchdog: asyncio.Task[None] | None = None
+    monitor_task: asyncio.Task[None] | None = None
+    supervisor: ElasticServiceSupervisor | None = None
     loop = asyncio.get_running_loop()
 
-    async def _drain_timeout(timeout_s: float = 20.0) -> None:
+    async def _drain_timeout(timeout_s: float = 8.0) -> None:
         await asyncio.sleep(timeout_s)
         if active_task is not None and not active_task.done():
             logger.warning(
@@ -369,23 +372,38 @@ async def run_async(args: argparse.Namespace) -> None:
     def _handle_stop_signal(signum: int) -> None:
         nonlocal ctrl_c_count, drain_watchdog
         ctrl_c_count += 1
+        stop_event.set()
+        # Immediately halt elastic scale-up monitor on the very first Ctrl+C so no new workers spawn
+        if monitor_task is not None and not monitor_task.done():
+            monitor_task.cancel()
+
         if ctrl_c_count == 1:
+            if startup_task is not None and not startup_task.done():
+                logger.warning("[停机中] 启动阶段收到信号 %s，正在取消启动并回收已拉起的 GPU 进程...", signum)
+                startup_task.cancel()
+                return
             logger.warning(
-                "[停机中] 收到信号 %s：不再派发新任务，等待手头在跑样本写盘（最多等 20s；再按一次 Ctrl+C 立即停止并回收全部 GPU 服务）...",
+                "[停机中] 收到信号 %s：停止派发新任务与后台扩容，等待手头样本写盘（最多 8s；再按一次 Ctrl+C 立即强退）...",
                 signum,
             )
-            stop_event.set()
             if active_task is not None and not active_task.done() and drain_watchdog is None:
-                drain_watchdog = asyncio.create_task(_drain_timeout(20.0))
+                drain_watchdog = asyncio.create_task(_drain_timeout(8.0))
         elif ctrl_c_count == 2:
-            logger.warning("[强退中] 正在立即取消在途任务并回收 vLLM / Aligner / TTS 所有 GPU 进程，请稍候几秒...")
-            stop_event.set()
+            logger.warning("[强退中] 正在立即取消全部在途任务并回收所有 GPU 进程，请稍候 1~3 秒...")
+            if startup_task is not None and not startup_task.done():
+                startup_task.cancel()
             if active_task is not None and not active_task.done():
                 active_task.cancel()
-            else:
+            elif startup_task is None or startup_task.done():
                 raise KeyboardInterrupt
         else:
-            logger.warning("[强退中] 正在清理 GPU 进程，请等待几秒完成后自动返回命令行...")
+            logger.warning("[紧急强退] 强制清理全部受管 GPU 进程并立即返回命令行...")
+            if supervisor is not None and not supervisor._cleaned_up:
+                try:
+                    supervisor.shutdown_all()
+                except BaseException:
+                    pass
+            os._exit(130)
 
     for sig in (signal.SIGINT, signal.SIGTERM, *( [signal.SIGHUP] if hasattr(signal, "SIGHUP") else [] )):
         try:
@@ -393,13 +411,11 @@ async def run_async(args: argparse.Namespace) -> None:
         except NotImplementedError:
             signal.signal(sig, lambda s, _f: _handle_stop_signal(int(s)))
 
-    supervisor: ElasticServiceSupervisor | None = None
     llm_router = None
     qc_llm_router = None
     all_llm_providers: list[TextLLMProvider] = []
     tts_router = None
     aligner: AlignerProvider = ProportionalAligner()
-    monitor_task: asyncio.Task[None] | None = None
     total_llm_concurrency = 0
 
     try:
@@ -557,10 +573,19 @@ async def run_async(args: argparse.Namespace) -> None:
                     enable_mps=args.enable_mps,
                     mps_thread_pct=args.mps_thread_pct,
                 )
-                llm_plan, tts_urls = await supervisor.start_initial(
-                    need_llm=need_managed_llm,
-                    need_tts=need_managed_tts,
+                startup_task = asyncio.create_task(
+                    supervisor.start_initial(
+                        need_llm=need_managed_llm,
+                        need_tts=need_managed_tts,
+                    )
                 )
+                try:
+                    llm_plan, tts_urls = await startup_task
+                except asyncio.CancelledError:
+                    logger.warning("[停机中] 服务启动已取消，正在回收 GPU 进程...")
+                    return
+                finally:
+                    startup_task = None
             else:
                 logger.info(
                     "Running in 0-GPU local mode (external LLM only, no local TTS/vLLM services required)."
