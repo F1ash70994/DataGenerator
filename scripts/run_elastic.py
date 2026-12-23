@@ -169,7 +169,7 @@ def parse_args() -> argparse.Namespace:
         "--mps-thread-pct",
         type=int,
         default=None,
-        help="Optional CUDA_MPS_ACTIVE_THREAD_PERCENTAGE (5~100) per MPS worker to smooth SM bursts & sustain high GPU-Util (defaults to 35 when --enable-mps is set)",
+        help="Optional CUDA_MPS_ACTIVE_THREAD_PERCENTAGE (5~100) per MPS worker (leave unset by default; some CUDA 13 / Triton / ONNX kernels assert if SM count is restricted)",
     )
     p.add_argument("--startup-timeout", type=float, default=600.0, help="Max seconds to wait for vLLM/TTS startup")
     p.add_argument("--vllm-bin", default=None, help="Optional path to vllm binary (defaults to envs/vllm/bin/vllm)")
@@ -555,7 +555,7 @@ async def run_async(args: argparse.Namespace) -> None:
                     llm_enforce_eager=True if args.llm_enforce_eager else None,
                     fast_start=not args.no_fast_start,
                     enable_mps=args.enable_mps,
-                    mps_thread_pct=(args.mps_thread_pct if args.mps_thread_pct is not None else (35 if args.enable_mps else None)),
+                    mps_thread_pct=args.mps_thread_pct,
                 )
                 llm_plan, tts_urls = await supervisor.start_initial(
                     need_llm=need_managed_llm,
