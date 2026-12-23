@@ -45,6 +45,22 @@ from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel
 
 
+_STICKY_CUDA_MARKERS = (
+    "device-side assert",
+    "cuda_error_assert",
+    "sticky error",
+    "illegal memory access",
+    "unspecified launch failure",
+    "ecc error",
+    "cublas_status_execution_failed",
+)
+
+
+def _is_sticky_cuda_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(m in msg for m in _STICKY_CUDA_MARKERS)
+
+
 class TTSRequest(BaseModel):
     text: str
     language: str = "Chinese"
@@ -443,6 +459,13 @@ def _build_app(
                 file=sys.stderr,
                 flush=True,
             )
+            if _is_sticky_cuda_error(exc):
+                print(
+                    "[serve_cosyvoice] FATAL sticky CUDA error detected; exiting so supervisor auto-respawns.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                threading.Timer(0.15, os._exit, args=(1,)).start()
             raise HTTPException(
                 status_code=500,
                 detail=f"CosyVoice inference failed (mode={eff_mode}, text={text[:32]!r}): {exc}",

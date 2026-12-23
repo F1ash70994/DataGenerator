@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import inspect
+import os
 import sys
 import tarfile
 import tempfile
@@ -35,6 +36,22 @@ import torch
 import uvicorn
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel
+
+
+_STICKY_CUDA_MARKERS = (
+    "device-side assert",
+    "cuda_error_assert",
+    "sticky error",
+    "illegal memory access",
+    "unspecified launch failure",
+    "ecc error",
+    "cublas_status_execution_failed",
+)
+
+
+def _is_sticky_cuda_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(m in msg for m in _STICKY_CUDA_MARKERS)
 
 
 class TTSRequest(BaseModel):
@@ -256,6 +273,13 @@ def _build_app(
         except HTTPException:
             raise
         except Exception as exc:
+            if _is_sticky_cuda_error(exc):
+                print(
+                    f"[serve_indextts] FATAL sticky CUDA error detected ({exc}); exiting so supervisor auto-respawns.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                threading.Timer(0.15, os._exit, args=(1,)).start()
             raise HTTPException(status_code=500, detail=f"IndexTTS inference failed: {exc}") from exc
         finally:
             if tmp_path is not None:

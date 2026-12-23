@@ -26,6 +26,8 @@ import asyncio
 import contextlib
 import io
 import logging
+import os
+import sys
 import tarfile
 import tempfile
 import threading
@@ -44,6 +46,31 @@ from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel
 
 logger = logging.getLogger("serve_qwen3_tts")
+
+_STICKY_CUDA_MARKERS = (
+    "device-side assert",
+    "cuda_error_assert",
+    "sticky error",
+    "illegal memory access",
+    "unspecified launch failure",
+    "ecc error",
+    "cublas_status_execution_failed",
+)
+
+
+def _is_sticky_cuda_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(m in msg for m in _STICKY_CUDA_MARKERS)
+
+
+def _schedule_fatal_exit(reason: BaseException) -> None:
+    print(
+        f"[serve_qwen3_tts] FATAL sticky CUDA error detected ({reason}); "
+        "exiting process so supervisor auto-respawns a healthy worker.",
+        file=sys.stderr,
+        flush=True,
+    )
+    threading.Timer(0.15, os._exit, args=(1,)).start()
 
 
 _CUSTOM_VOICE_SPEAKERS: dict[str, dict[str, list[str]]] = {
@@ -445,6 +472,8 @@ def _build_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
+            if _is_sticky_cuda_error(exc):
+                _schedule_fatal_exit(exc)
             raise HTTPException(status_code=500, detail=f"TTS inference failed: {exc}") from exc
 
         return Response(content=wav_bytes, media_type="audio/wav")
