@@ -43,17 +43,97 @@ def check_tts_duration_anomaly(duration_ms: int, text: str) -> str | None:
     dur_s = duration_ms / 1000.0
     units = estimate_spoken_units(stripped)
 
-    # Upper bound catches EOS-collapse / infinite babbling loops (e.g. 20 chars -> 22.8s, 6 chars -> 7.3s)
-    # while comfortably allowing slow/tired speech and long digit strings.
-    max_allowed_s = max(4.2, units * 0.58 + 2.6)
+    # Upper bound catches EOS-collapse / infinite babbling loops (e.g. 20 chars -> 22.8s, 6 chars -> 7.3s,
+    # 55 chars -> >26s) while comfortably allowing slow/tired speech and long digit strings.
+    max_allowed_s = max(4.0, units * 0.42 + 2.6)
     if dur_s > max_allowed_s:
         return f"too_long({dur_s:.2f}s>{max_allowed_s:.2f}s,units={units:.1f})"
 
     # Lower bound catches dropped/truncated synthesis on substantial sentences
     if units >= 10.0:
-        min_allowed_s = max(0.55, units * 0.065)
+        min_allowed_s = max(0.55, units * 0.08)
         if dur_s < min_allowed_s:
             return f"too_short({dur_s:.2f}s<{min_allowed_s:.2f}s,units={units:.1f})"
+
+    return None
+
+
+def check_tts_audio_anomaly(
+    samples: np.ndarray,
+    sample_rate: int,
+    text: str,
+    *,
+    check_duration: bool = True,
+    max_internal_silence_ms: int = 1500,
+    min_speech_density: float = 0.45,
+) -> str | None:
+    """Detect AR TTS duration anomalies, mid-sentence dead-silence dropouts, and silence+gibberish collapses.
+
+    Inspects 20ms frame RMS energy between the first and last active speech frames (ignoring normal
+    leading/trailing silence). A continuous internal silence gap >= `max_internal_silence_ms` (e.g.
+    1.5s+ dead silence inside a single non-hesitation utterance) or abnormally low active-speech density
+    is a hallmark of AR TTS attention collapse followed by hallucinated gibberish.
+    """
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr.mean(axis=1)
+    if arr.size == 0 or sample_rate <= 0:
+        return "empty_audio"
+
+    dur_ms = int(round(len(arr) * 1000.0 / float(sample_rate)))
+    if check_duration:
+        dur_err = check_tts_duration_anomaly(dur_ms, text)
+        if dur_err is not None:
+            return dur_err
+
+    # Short clips (e.g. backchannels or early-interrupted stubs) cannot meaningfully have a 1.5s internal hole
+    if dur_ms < max(2000, max_internal_silence_ms + 400):
+        return None
+
+    frame_ms = 20
+    frame_len = max(1, int(round(sample_rate * frame_ms / 1000.0)))
+    n_frames = len(arr) // frame_len
+    if n_frames < 10:
+        return None
+
+    trimmed = arr[: n_frames * frame_len].reshape(n_frames, frame_len)
+    frame_rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
+    p90 = float(np.percentile(frame_rms, 90))
+    if p90 < 1e-4:
+        return "all_silent"
+
+    # Relative threshold (~-27 dB below speaker's 90th-percentile speech level) + absolute -50 dBFS floor
+    silence_thresh = max(0.003, p90 * 0.045)
+    active = frame_rms >= silence_thresh
+    active_idx = np.flatnonzero(active)
+    if active_idx.size == 0:
+        return "all_silent"
+
+    inner = active[int(active_idx[0]) : int(active_idx[-1]) + 1]
+    if inner.size < 10:
+        return None
+
+    # Find longest contiguous run of silent frames strictly between speech onset and speech offset
+    max_silent_run = 0
+    cur_run = 0
+    for is_act in inner:
+        if is_act:
+            cur_run = 0
+        else:
+            cur_run += 1
+            if cur_run > max_silent_run:
+                max_silent_run = cur_run
+
+    max_gap_ms = max_silent_run * frame_ms
+    if max_gap_ms >= max_internal_silence_ms:
+        return f"internal_silence_gap({max_gap_ms}ms>={max_internal_silence_ms}ms,dur={dur_ms / 1000.0:.2f}s)"
+
+    # Also catch fragmented speech with excessive silence overall on longer utterances
+    stripped = text.strip()
+    if dur_ms >= 3500 and stripped and estimate_spoken_units(stripped) >= 10.0:
+        density = float(np.mean(inner))
+        if density < min_speech_density:
+            return f"low_speech_density(ratio={density:.2f}<{min_speech_density:.2f},dur={dur_ms / 1000.0:.2f}s)"
 
     return None
 
@@ -360,8 +440,8 @@ class Qwen3TTSProvider(TTSProvider):
                         seed=attempt_seed,
                     )
                 if use_cache:
-                    # Never poison disk cache with AR TTS hallucination / babbling-loop audio
-                    anomaly = check_tts_duration_anomaly(audio.duration_ms, text)
+                    # Never poison disk cache with AR TTS hallucination / internal-silence collapse audio
+                    anomaly = check_tts_audio_anomaly(audio.samples, audio.sample_rate, text)
                     if anomaly is None:
                         self._cache.put(cache_key, audio)
                     else:

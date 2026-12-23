@@ -38,7 +38,7 @@ from datagen.providers.aligner import (
     snap_cutoff_to_word_boundary,
 )
 from datagen.providers.base import AlignerProvider, AudioBuffer, TTSProvider, WeightedRouter
-from datagen.providers.tts import check_tts_duration_anomaly
+from datagen.providers.tts import check_tts_audio_anomaly
 
 logger = logging.getLogger(__name__)
 _BARGE_IN_TYPES = {"barge_in_modify", "barge_in_correction", "barge_in_pivot", "barge_in_stop"}
@@ -167,32 +167,38 @@ class FullDuplexRenderer:
         last_buf: AudioBuffer | None = None
 
         for attempt in range(max_hallucination_retries + 1):
-            # On retry after a hallucinated clip, always bypass disk cache so a poisoned cached clip is not replayed
+            # On retry after an anomalous clip (babbling loop / mid-sentence silence dropout), always bypass
+            # disk cache and re-seed non-batched backends so the AR decoder samples a fresh trajectory.
             eff_use_cache = use_cache if attempt == 0 else False
+            retry_seed: int | None = None
+            if attempt > 0 and getattr(getattr(chosen_provider, "cfg", None), "kind", None) != "qwen3_tts":
+                retry_seed = rng.randint(1, 2_000_000_000)
             raw = await chosen_provider.synthesize(
                 text=text,
                 voice=voice,
                 language=language,
                 style_instruct=style_instruct,
+                seed=retry_seed,
                 use_cache=eff_use_cache,
                 cache_variant=cache_variant if eff_use_cache else None,
             )
 
-            def _postprocess() -> AudioBuffer:
+            def _postprocess() -> tuple[AudioBuffer, str | None]:
                 wav = resample(raw.samples, raw.sample_rate, sr)
                 wav = trim_silence(wav, sr, threshold=0.006, pad_ms=25)
                 wav = normalize_rms(wav, target_dbfs=self.cfg.acoustic.speech_target_dbfs)
-                return AudioBuffer(samples=wav, sample_rate=sr)
+                out_buf = AudioBuffer(samples=wav, sample_rate=sr)
+                err = check_tts_audio_anomaly(out_buf.samples, out_buf.sample_rate, text)
+                return out_buf, err
 
-            buf = await asyncio.to_thread(_postprocess)
+            buf, anomaly = await asyncio.to_thread(_postprocess)
             last_buf = buf
 
-            anomaly = check_tts_duration_anomaly(buf.duration_ms, text)
             if anomaly is None:
                 return buf, chosen_provider.name
 
             logger.warning(
-                "TTS duration anomaly on attempt %d/%d [%s/%s] %s: %r",
+                "TTS audio anomaly on attempt %d/%d [%s/%s] %s: %r",
                 attempt + 1,
                 max_hallucination_retries + 1,
                 chosen_provider.name,

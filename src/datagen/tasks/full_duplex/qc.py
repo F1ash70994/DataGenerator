@@ -13,7 +13,7 @@ from datagen.audio.ops import load_wav, rms_dbfs
 from datagen.core.config import QCParams
 from datagen.core.schema import DuplexSample, QCResult, RenderedEvent
 from datagen.providers.base import AudioLLMProvider, TextLLMProvider
-from datagen.providers.tts import check_tts_duration_anomaly
+from datagen.providers.tts import check_tts_audio_anomaly, check_tts_duration_anomaly
 from datagen.tasks.full_duplex.script_gen import _extract_json_object
 
 logger = logging.getLogger(__name__)
@@ -267,7 +267,8 @@ async def evaluate_sample(
     if asst_rms < qc_cfg.min_speech_rms_dbfs:
         reasons.append(f"assistant_channel_too_quiet:{asst_rms:.1f}dBFS")
 
-    # Sanity check interrupted events & detect AR TTS hallucination / babbling loops per turn
+    # Sanity check interrupted events & detect AR TTS duration / internal-silence / gibberish collapses per turn
+    has_musan_overlay = bool(sample.ambient_noise_scene and "+" in sample.ambient_noise_scene)
     for ev in sample.events:
         if ev.interrupted and ev.interrupt_anchor_ms is not None:
             if ev.end_ms < ev.interrupt_anchor_ms:
@@ -280,8 +281,46 @@ async def evaluate_sample(
             anomaly = check_tts_duration_anomaly(ev_dur_ms, ev.actual_spoken_text)
             if anomaly is not None:
                 if ev.interrupted and anomaly.startswith("too_short"):
-                    continue
-                reasons.append(f"tts_duration_anomaly:{ev.track}:turn_{ev.turn_id}:{anomaly}")
+                    pass
+                else:
+                    reasons.append(f"tts_duration_anomaly:{ev.track}:turn_{ev.turn_id}:{anomaly}")
+
+            # Waveform internal-silence / dropout check directly on the rendered stereo WAV:
+            # - Assistant channel (Ch1) is 100% pure (zero noise/bystander), so always audit every turn!
+            # - User channel (Ch0) is audited on non-hesitation turns when no MUSAN/bystander/noise overlaps.
+            s0 = max(0, int(round(ev.start_ms * sr / 1000.0)))
+            s1 = min(len(asst_ch), int(round(ev.end_ms * sr / 1000.0)))
+            if s1 > s0:
+                if ev.track == "assistant":
+                    wf_err = check_tts_audio_anomaly(
+                        asst_ch[s0:s1],
+                        sr,
+                        ev.actual_spoken_text,
+                        check_duration=False,
+                        max_internal_silence_ms=1500,
+                    )
+                    if wf_err is not None:
+                        reasons.append(f"tts_waveform_anomaly:assistant:turn_{ev.turn_id}:{wf_err}")
+                elif (
+                    ev.track == "user"
+                    and ev.event_type != "user_hesitation"
+                    and not has_musan_overlay
+                    and not any(
+                        other.track in ("bystander", "noise")
+                        and other.start_ms < ev.end_ms
+                        and other.end_ms > ev.start_ms
+                        for other in sample.events
+                    )
+                ):
+                    wf_err = check_tts_audio_anomaly(
+                        user_ch[s0:s1],
+                        sr,
+                        ev.actual_spoken_text,
+                        check_duration=False,
+                        max_internal_silence_ms=1700,
+                    )
+                    if wf_err is not None:
+                        reasons.append(f"tts_waveform_anomaly:user:turn_{ev.turn_id}:{wf_err}")
 
     # Causal consistency audit on barge-in turns (actual_spoken_text vs unspoken_part)
     if not reasons and qc_cfg.causal_qc_enabled:

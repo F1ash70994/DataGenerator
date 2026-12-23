@@ -1381,6 +1381,148 @@ class TestFullDuplexPipeline(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_internal_silence_hole_and_gibberish_collapse_retry_and_qc_rejection(self) -> None:
+        """Reproduce the real-world AR TTS collapse: 6.5s normal speech + 11.5s dead silence + 3.5s gibberish."""
+        import random
+
+        import numpy as np
+
+        from datagen.audio.ops import save_wav
+        from datagen.core.schema import AudioMeta, DialogueScript, DuplexSample, RenderedEvent, TurnSpec
+        from datagen.providers.aligner import ProportionalAligner
+        from datagen.providers.base import AudioBuffer, TTSProvider, WeightedRouter
+        from datagen.providers.tts import check_tts_audio_anomaly
+        from datagen.tasks.full_duplex.qc import evaluate_sample
+        from datagen.tasks.full_duplex.renderer import FullDuplexRenderer, VoiceBank
+
+        sr = 16000
+        long_zh = "套数指的是标准餐具的组合数量，一套通常包含碗碟杯勺等，八套大约能满足三口之家一顿饭的清洗需求，十套以上适合聚餐频繁的家庭。"
+
+        def _tone(dur_s: float, freq: float = 240.0, amp: float = 0.2) -> np.ndarray:
+            t = np.arange(int(sr * dur_s), dtype=np.float32) / float(sr)
+            return (amp * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+        # 1) Corrupted clip: 6.5s speech + 11.5s dead silence + 3.5s trailing gibberish (total 21.5s)
+        corrupted = np.concatenate([_tone(6.5), np.zeros(int(sr * 11.5), dtype=np.float32), _tone(3.5, 310.0)])
+        err = check_tts_audio_anomaly(corrupted, sr, long_zh)
+        self.assertIsNotNone(err)
+        self.assertIn("internal_silence_gap", err or "")
+
+        # Normal continuous 12s speech with brief 0.4s natural comma pauses MUST pass
+        normal_speech = np.concatenate(
+            [_tone(3.5), np.zeros(int(sr * 0.4), dtype=np.float32), _tone(4.0), np.zeros(int(sr * 0.4), dtype=np.float32), _tone(3.7)]
+        )
+        self.assertIsNone(check_tts_audio_anomaly(normal_speech, sr, long_zh))
+
+        # 2) Renderer _synth_clip retries and recovers cleanly when attempt 1 has a mid-sentence silence hole
+        class _DropoutOnceTTS(TTSProvider):
+            name = "dropout-once-tts"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def synthesize(
+                self,
+                text: str,
+                voice,
+                language: str = "zh",
+                style_instruct=None,
+                seed=None,
+                use_cache: bool = True,
+                cache_variant=None,
+            ) -> AudioBuffer:
+                self.calls += 1
+                if self.calls == 1:
+                    return AudioBuffer(samples=corrupted, sample_rate=sr)
+                return AudioBuffer(samples=normal_speech, sample_rate=sr)
+
+        async def _run() -> None:
+            cfg = FullDuplexConfig()
+            flaky = _DropoutOnceTTS()
+            vb = VoiceBank.from_jsonl(None)
+            renderer = FullDuplexRenderer(
+                cfg=cfg,
+                tts_router=WeightedRouter([(flaky, 1.0)]),
+                aligner=ProportionalAligner(),
+                voice_bank=vb,
+            )
+            asst_voice = vb.pick_pair("zh", random.Random(1))[1]
+            buf, prov_name = await renderer._synth_clip(
+                text=long_zh,
+                voice=asst_voice,
+                language="zh",
+                rng=random.Random(1),
+                provider=flaky,
+            )
+            self.assertEqual(prov_name, "dropout-once-tts")
+            self.assertEqual(flaky.calls, 2)
+            self.assertIsNone(check_tts_audio_anomaly(buf.samples, buf.sample_rate, long_zh))
+
+            # 3) Stage 4 QC rejects a pre-rendered stereo WAV with the corrupted assistant segment
+            with tempfile.TemporaryDirectory() as td:
+                tmpdir = Path(td)
+                wav_rel = "audio/corrupted_asst.wav"
+                total_len = int(sr * 32.0)
+                user_ch = np.zeros(total_len, dtype=np.float32)
+                asst_ch = np.zeros(total_len, dtype=np.float32)
+                # Turn 1 user: 0.3s .. 5.3s
+                user_ch[int(sr * 0.3) : int(sr * 5.3)] = _tone(5.0, 180.0)
+                # Turn 2 assistant: 8.3s .. 29.8s (corrupted 21.5s clip with 11.5s dead silence!)
+                asst_ch[int(sr * 8.3) : int(sr * 8.3) + len(corrupted)] = corrupted
+                # Bystander on user_ch during assistant silence hole
+                user_ch[int(sr * 14.8) : int(sr * 20.8)] = _tone(6.0, 260.0, 0.12)
+                stereo = np.stack([user_ch, asst_ch], axis=1)
+                save_wav(tmpdir / wav_rel, stereo, sr)
+
+                bad_sample = DuplexSample(
+                    sample_id="corrupted_asst_01",
+                    pattern="bystander_during_assistant",
+                    language="zh",
+                    scenario="家电选购",
+                    user_voice_id="u1",
+                    assistant_voice_id="zh_asst_01",
+                    stereo_audio=AudioMeta(path=wav_rel, sample_rate=sr, channels=2, duration_ms=32000),
+                    duration_ms=32000,
+                    events=[
+                        RenderedEvent(
+                            turn_id=1,
+                            track="user",
+                            event_type="normal",
+                            start_ms=300,
+                            end_ms=5300,
+                            full_text="哎，我最近想换个洗碗机，套数怎么算的啊？",
+                            actual_spoken_text="哎，我最近想换个洗碗机，套数怎么算的啊？",
+                        ),
+                        RenderedEvent(
+                            turn_id=2,
+                            track="assistant",
+                            event_type="bystander_during_assistant",
+                            start_ms=8300,
+                            end_ms=29800,
+                            full_text=long_zh,
+                            actual_spoken_text=long_zh,
+                        ),
+                    ],
+                    script=DialogueScript(
+                        sample_id="corrupted_asst_01",
+                        pattern="bystander_during_assistant",
+                        language="zh",
+                        scenario="家电选购",
+                        user_persona="u",
+                        assistant_persona="a",
+                        planned_events=["normal", "bystander_during_assistant"],
+                        turns=[TurnSpec(turn_id=1, speaker="user", text="hi")],
+                    ),
+                )
+                qc_res = await evaluate_sample(bad_sample, cfg.qc, base_dir=tmpdir, text_llm=None)
+                self.assertFalse(qc_res.passed)
+                self.assertTrue(
+                    any("tts_waveform_anomaly:assistant:turn_2:internal_silence_gap" in r for r in qc_res.reasons),
+                    f"Expected internal_silence_gap rejection, got: {qc_res.reasons}",
+                )
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

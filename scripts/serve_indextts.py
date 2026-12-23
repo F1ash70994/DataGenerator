@@ -195,6 +195,8 @@ def _build_app(
     fp16: bool,
     device: str,
     emo_alpha: float,
+    max_text_tokens_per_segment: int = 38,
+    interval_silence: int = 180,
 ) -> FastAPI:
     print(f"[serve_indextts] Loading {model_path} (mode={mode}, fp16={fp16}) on {device} ...")
     model, is_v2 = _load_indextts_model(
@@ -206,7 +208,10 @@ def _build_app(
         use_qwen_emo=(mode == "instruct_clone"),
     )
     infer_params = set(inspect.signature(model.infer).parameters.keys())
-    print(f"[serve_indextts] Model ready (v2={is_v2}, mode={mode}).")
+    print(
+        f"[serve_indextts] Model ready (v2={is_v2}, mode={mode}, "
+        f"max_text_tokens_per_segment={max_text_tokens_per_segment}, interval_silence={interval_silence}ms)."
+    )
 
     infer_lock = threading.Lock()
     app = FastAPI(title="IndexTTS Local Worker")
@@ -248,6 +253,12 @@ def _build_app(
                     kwargs["audio_prompt"] = local_ref
                 if "lang" in infer_params:
                     kwargs["lang"] = "EN" if req.language.strip().lower() in ("en", "english") else "ZH"
+                # Prevent long single-segment GPT attention collapse (mid-sentence dead silence + gibberish)
+                # by segmenting long 40~90 char replies at natural punctuation via IndexTTS's native segmenter.
+                if "max_text_tokens_per_segment" in infer_params and max_text_tokens_per_segment > 0:
+                    kwargs["max_text_tokens_per_segment"] = max_text_tokens_per_segment
+                if "interval_silence" in infer_params and interval_silence >= 0:
+                    kwargs["interval_silence"] = interval_silence
 
                 if is_v2 and eff_mode == "instruct_clone" and instruct:
                     if "use_emo_text" in infer_params:
@@ -305,6 +316,18 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9030)
     parser.add_argument("--emo-alpha", type=float, default=0.75, help="Emotion strength (0.0~1.0) for IndexTTS2")
+    parser.add_argument(
+        "--max-text-tokens-per-segment",
+        type=int,
+        default=38,
+        help="Max BPE text tokens per IndexTTS segment (default 38, prevents long-sentence silence/gibberish collapse)",
+    )
+    parser.add_argument(
+        "--interval-silence",
+        type=int,
+        default=180,
+        help="Inter-segment silence in ms when IndexTTS splits a long utterance (default 180)",
+    )
     parser.add_argument("--fp16", action="store_true", default=True)
     parser.add_argument("--no-fp16", dest="fp16", action="store_false")
     args = parser.parse_args()
@@ -317,6 +340,8 @@ def main() -> None:
         fp16=args.fp16,
         device=args.device,
         emo_alpha=args.emo_alpha,
+        max_text_tokens_per_segment=args.max_text_tokens_per_segment,
+        interval_silence=args.interval_silence,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
