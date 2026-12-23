@@ -45,6 +45,7 @@ class AudioMeta(BaseModel):
 EventType = Literal[
     "normal",
     "user_hesitation",
+    "barge_in_modify",
     "barge_in_correction",
     "barge_in_pivot",
     "barge_in_stop",
@@ -59,6 +60,7 @@ EventType = Literal[
 PatternType = Literal[
     "low_latency_turn",
     "user_hesitation_hold",
+    "barge_in_modify",
     "barge_in_correction",
     "barge_in_pivot",
     "barge_in_stop",

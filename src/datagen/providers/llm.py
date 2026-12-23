@@ -82,12 +82,29 @@ class MockTextLLM(TextLLMProvider):
         max_tokens: int = 2048,
     ) -> str:
         prompt = "\n".join(m.get("content", "") for m in messages)
+        if "STAGE: causal_qc" in prompt:
+            return json.dumps(
+                {
+                    "passed": True,
+                    "user_leakage": False,
+                    "assistant_hallucination": False,
+                    "reason": "Mock causal check passed.",
+                },
+                ensure_ascii=False,
+            )
+
         lang = "en" if "LANGUAGE: en" in prompt else "zh"
 
         m = re.search(r"PATTERN:\s*([a-z_]+)", prompt)
         pattern = m.group(1) if m else "low_latency_turn"
 
         turns = self._build_mock_turns(pattern=pattern, lang=lang)
+        if "STAGE: barge_in_pass1" in prompt:
+            cut_idx = 4 if pattern == "multi_turn_mixed" else 2
+            return json.dumps({"turns": turns[:cut_idx]}, ensure_ascii=False)
+        if "STAGE: barge_in_pass2" in prompt:
+            cut_idx = 4 if pattern == "multi_turn_mixed" else 2
+            return json.dumps({"turns": turns[cut_idx:]}, ensure_ascii=False)
         return json.dumps({"turns": turns}, ensure_ascii=False)
 
     def _build_mock_turns(self, pattern: str, lang: str) -> list[dict[str, Any]]:
@@ -122,6 +139,36 @@ class MockTextLLM(TextLLMProvider):
                     "speaker": "assistant",
                     "event_type": "normal",
                     "text": "明白，下午两点半有一班复兴号，二等座还有余票，需要为您预订吗？",
+                },
+            ]
+
+        if pattern == "barge_in_modify":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "帮我查一下明天中午北京到上海的高铁票。",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "好的，我帮您查一下明天北京到上海的高铁票。目前中午十二点左右有G一二三次和G一二五次复兴号，二等座都有余票。",
+                    "spoken_prefix": "好的，我帮您查一下明天北京到上海的高铁票",
+                    "unspoken_suffix": "。目前中午十二点左右有G一二三次和G一二五次复兴号，二等座都有余票。",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "barge_in_modify",
+                    "text": "哎改一下，我不要中午的了，帮我查明天晚上六点以后出发的商务座。",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "明白，马上帮您换成明天晚上六点以后北京到上海的商务座车次，六点半和七点十分各有一班有余票。",
                 },
             ]
 
@@ -520,6 +567,36 @@ class MockTextLLM(TextLLMProvider):
                     "speaker": "assistant",
                     "event_type": "normal",
                     "text": "Sure thing, holding a window seat on the three twenty flight to Denver.",
+                },
+            ]
+
+        if pattern == "barge_in_modify":
+            return [
+                {
+                    "turn_id": 1,
+                    "speaker": "user",
+                    "event_type": "normal",
+                    "text": "Can you check nonstop flights to Seattle tomorrow afternoon?",
+                },
+                {
+                    "turn_id": 2,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Sure, let me check tomorrow's flights to Seattle. There is a two fifteen nonstop for two hundred forty dollars and a four thirty flight with extra legroom.",
+                    "spoken_prefix": "Sure, let me check tomorrow's flights to Seattle",
+                    "unspoken_suffix": ". There is a two fifteen nonstop for two hundred forty dollars and a four thirty flight with extra legroom.",
+                },
+                {
+                    "turn_id": 3,
+                    "speaker": "user",
+                    "event_type": "barge_in_modify",
+                    "text": "Actually make that Friday morning instead, and I need a window seat.",
+                },
+                {
+                    "turn_id": 4,
+                    "speaker": "assistant",
+                    "event_type": "normal",
+                    "text": "Got it, switching to Friday morning flights to Seattle with window seats available.",
                 },
             ]
 

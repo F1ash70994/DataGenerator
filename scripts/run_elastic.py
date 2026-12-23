@@ -72,6 +72,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("-o", "--output-dir", required=True, help="Output directory")
     p.add_argument("--id-prefix", default="fd", help="Sample ID prefix")
     p.add_argument("--stage", default="run", choices=["run", "scripts", "render", "qc"])
+    p.add_argument(
+        "--rendered-jsonl",
+        default=None,
+        help="Optional input manifest for --stage qc (e.g. offline causal cleaning of outputs/prod_v2/dataset.jsonl)",
+    )
     p.add_argument("--llm-model", default="/lizhou/models/Qwen3-8B")
     p.add_argument("--tts-model", default="/lizhou/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
     p.add_argument("--tts-mode", default="voice_design", choices=["voice_design", "voice_clone", "custom_voice"])
@@ -190,7 +195,9 @@ async def run_async(args: argparse.Namespace) -> None:
     task_cfg: FullDuplexConfig = load_yaml_config(args.config, FullDuplexConfig)
     tts_gpus = [int(x.strip()) for x in args.tts_gpus.split(",") if x.strip()]
 
-    need_llm = args.stage in ("run", "scripts")
+    need_llm = args.stage in ("run", "scripts") or (
+        args.stage == "qc" and task_cfg.qc.causal_qc_enabled and task_cfg.qc.causal_llm_qc_enabled
+    )
     need_tts = args.stage in ("run", "render")
 
     stop_event = asyncio.Event()
@@ -410,6 +417,7 @@ async def run_async(args: argparse.Namespace) -> None:
         else:
             coro = task.run_stage4_qc(
                 ctx=ctx,
+                rendered_jsonl=Path(args.rendered_jsonl) if args.rendered_jsonl else None,
                 resume=resume,
                 stop_event=stop_event,
                 concurrency=pipeline_concurrency,

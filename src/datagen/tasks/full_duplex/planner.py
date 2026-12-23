@@ -196,6 +196,7 @@ BYSTANDER_POOL: dict[str, list[str]] = {
 PATTERN_EVENTS: dict[PatternType, list[EventType]] = {
     "low_latency_turn": ["normal", "normal"],
     "user_hesitation_hold": ["user_hesitation", "normal"],
+    "barge_in_modify": ["normal", "barge_in_modify", "normal"],
     "barge_in_correction": ["normal", "barge_in_correction", "normal"],
     "barge_in_pivot": ["normal", "barge_in_pivot", "normal"],
     "barge_in_stop": ["normal", "barge_in_stop"],
@@ -403,17 +404,24 @@ def _pattern_rule_zh(plan: DialoguePlan) -> str:
             "模拟用户说到一半思考停顿，必须给出 hesitation_parts（长度为 2 的字符串列表，格式 [\"<未说完的前半句>\", \"<停顿后接续说完的后半句>\"]），"
             "内容紧扣上方指定场景。助手等用户完全说完后在第 2 轮再回应。"
         ),
+        "barge_in_modify": (
+            "生成 4 轮对话（极早修改请求）：第 1 轮 user 提出初始需求；第 2 轮 assistant 开始回应（30~55字），"
+            "必须将第 2 轮拆为 spoken_prefix（仅占前 15%~35%，即简短的过渡/确认开头，如“好的，我帮您查一下北京到上海的高铁票”，尚未报出具体结果）"
+            "和 unspoken_suffix（原本准备报出的具体结果与后半句，不少于 15 字），且 text = spoken_prefix + unspoken_suffix；"
+            "第 3 轮 user 设 event_type='barge_in_modify'，趁助手刚说完过渡句立刻修改或补充自己的第 1 轮需求（绝不能提及 unspoken_suffix 里还没说出的结果）；"
+            "第 4 轮 assistant 立刻按修改后的新需求回复。"
+        ),
         "barge_in_correction": (
-            "生成 4 轮对话：第 1 轮 user 提问；第 2 轮 assistant 开始详细回复（30~55字），"
-            "必须将第 2 轮拆为 spoken_prefix（被打断前已说出的部分，约占45%~65%，语义连贯但尚未说完）"
-            "和 unspoken_suffix（原本想说但没说完的后半句），且 text 必须等于 spoken_prefix + unspoken_suffix；"
-            "第 3 轮 user 设 event_type='barge_in_correction'，紧扣 spoken_prefix 中途纠正或改口；"
+            "生成 4 轮对话（句中纠错打断）：第 1 轮 user 提问；第 2 轮 assistant 开始详细回复（35~60字），"
+            "必须将第 2 轮拆为 spoken_prefix（占 40%~65%，必须已经报出具体参数/事实供用户纠正，不能只有空客套）"
+            "和 unspoken_suffix（原本想继续说的后半句，不少于 10 字），且 text = spoken_prefix + unspoken_suffix；"
+            "第 3 轮 user 设 event_type='barge_in_correction'，严格只针对第 1 轮或 spoken_prefix 已说出的内容纠正（绝不能提及 unspoken_suffix 里的词）；"
             "第 4 轮 assistant 立刻承接纠正后的新需求回复。"
         ),
         "barge_in_pivot": (
-            "生成 4 轮对话：第 1 轮 user 提问；第 2 轮 assistant 开始长段介绍（35~60字），"
-            "必须拆为 spoken_prefix 和 unspoken_suffix（text = spoken_prefix + unspoken_suffix）；"
-            "第 3 轮 user 设 event_type='barge_in_pivot'，听到中途立刻插话追问细节或直接切换话题；"
+            "生成 4 轮对话（追问/切题打断）：第 1 轮 user 提问；第 2 轮 assistant 开始长段介绍（35~60字），"
+            "必须拆为 spoken_prefix（占 40%~65%，必须已给出至少一个具体方案/事实）和 unspoken_suffix（第二个方案或补充细节，不少于 10 字，text = spoken_prefix + unspoken_suffix）；"
+            "第 3 轮 user 设 event_type='barge_in_pivot'，严格只针对 spoken_prefix 已说出的内容追问细节，或直接切换新话题（绝不能提及 unspoken_suffix 里未说出的方案）；"
             "第 4 轮 assistant 顺着用户的新问题直接作答。"
         ),
         "barge_in_stop": (
@@ -466,8 +474,8 @@ def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "所有台词必须高度口语化、自然真实，适合直接送给 TTS 朗读（不要出现括号动作描写、表情符号、列表编号，数字尽量写成口语汉字）。\n"
         "严禁打破第四面墙：user 和 assistant 的台词必须纯粹围绕主场景对话本身，绝不能在台词里提及“环境噪声”“噪声干扰”“背景人声”“旁人说话”“麦克风”“不受干扰”“可以正常回复”“继续说完”“全双工”等音频录制或系统机制元信息；assistant 只自然回应用户的实际诉求。\n"
         "每个 turn 对象必填字段：turn_id (int), speaker ('user' 或 'assistant'), event_type, text。\n"
-        "event_type 仅允许以下 11 个枚举值之一（切勿把 PATTERN 名如 user_hesitation_hold / multi_turn_mixed 填进 event_type）：\n"
-        "  normal | user_hesitation | barge_in_correction | barge_in_pivot | barge_in_stop | "
+        "event_type 仅允许以下 12 个枚举值之一（切勿把 PATTERN 名如 user_hesitation_hold / multi_turn_mixed 填进 event_type）：\n"
+        "  normal | user_hesitation | barge_in_modify | barge_in_correction | barge_in_pivot | barge_in_stop | "
         "user_backchannel | noise_interference | bystander_during_user | bystander_during_assistant | assistant_backchannel | double_start\n"
         "可选字段（不需要时直接省略，不要填 null）：spoken_prefix, unspoken_suffix, "
         "hesitation_parts (长度为2的字符串列表), backchannels (列表，元素含 speaker, text, trigger_ratio 介于 0.1~0.88), "
@@ -552,16 +560,24 @@ def _pattern_rule_en(plan: DialoguePlan) -> str:
             "(a 2-string list split mid-thought matching the main scenario, format [\"<incomplete first half>\", \"<continuation after thinking>\"]). "
             "Assistant waits until the user finishes and responds in Turn 2."
         ),
+        "barge_in_modify": (
+            "Generate 4 turns (early request modification): Turn 1 user states an initial request; Turn 2 assistant starts responding (22-40 words) "
+            "and MUST split into spoken_prefix (first 15%-35% ONLY: a brief opening/confirmation phrase like 'Sure, let me check flights to Denver', BEFORE stating results) "
+            "and unspoken_suffix (the planned detailed answer that was cut off, >= 10 words) such that text == spoken_prefix + unspoken_suffix; "
+            "Turn 3 user has event_type='barge_in_modify' interrupting early to change or add constraints to their Turn 1 request (NEVER referencing unspoken_suffix); "
+            "Turn 4 assistant immediately adapts to the modified request."
+        ),
         "barge_in_correction": (
-            "Generate 4 turns: Turn 1 user asks a question; Turn 2 assistant gives a detailed reply (20-38 words) "
-            "and MUST split it into spoken_prefix (first 45%-65%, mid-sentence) and unspoken_suffix (remaining words) "
-            "such that text == spoken_prefix + unspoken_suffix; Turn 3 user has event_type='barge_in_correction' "
-            "correcting or changing a detail from spoken_prefix; Turn 4 assistant immediately adapts and answers."
+            "Generate 4 turns (mid-sentence correction): Turn 1 user asks a question; Turn 2 assistant gives a detailed reply (24-42 words) "
+            "and MUST split into spoken_prefix (first 40%-65%, MUST already include concrete parameters/facts so the user has spoken info to correct) "
+            "and unspoken_suffix (remaining words, >= 6 words) such that text == spoken_prefix + unspoken_suffix; "
+            "Turn 3 user has event_type='barge_in_correction' correcting a detail ONLY from Turn 1 or spoken_prefix (NEVER referencing unspoken_suffix); "
+            "Turn 4 assistant immediately adapts and answers."
         ),
         "barge_in_pivot": (
-            "Generate 4 turns: Turn 1 user asks a question; Turn 2 assistant gives a longer reply (22-40 words) "
-            "split into spoken_prefix and unspoken_suffix (text == spoken_prefix + unspoken_suffix); "
-            "Turn 3 user has event_type='barge_in_pivot' interrupting to ask a follow-up or switch topics; "
+            "Generate 4 turns (follow-up/topic pivot): Turn 1 user asks a question; Turn 2 assistant gives a longer reply (24-42 words) "
+            "split into spoken_prefix (first 40%-65%, MUST already present at least one concrete option/fact) and unspoken_suffix (remaining details, >= 6 words, text == spoken_prefix + unspoken_suffix); "
+            "Turn 3 user has event_type='barge_in_pivot' interrupting to ask about what was ALREADY spoken in spoken_prefix OR switch to a new topic (NEVER referencing unspoken_suffix); "
             "Turn 4 assistant smoothly answers the new request."
         ),
         "barge_in_stop": (
@@ -615,8 +631,8 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points; spell out numbers naturally).\n"
         "NEVER break the fourth wall: user and assistant spoken lines must strictly address the main conversation topic. NEVER mention meta-concepts such as 'background noise', 'noise interference', 'environment noise', 'bystanders talking', 'people in the background', 'microphone', 'continuing unaffected', 'ignoring the background', or 'full-duplex' inside spoken text. The assistant must simply answer the user's request naturally.\n"
         "Required fields per turn: turn_id (int), speaker ('user' or 'assistant'), event_type, text.\n"
-        "event_type MUST be one of these exact 11 values (NEVER put pattern names like user_hesitation_hold or multi_turn_mixed here):\n"
-        "  normal | user_hesitation | barge_in_correction | barge_in_pivot | barge_in_stop | "
+        "event_type MUST be one of these exact 12 values (NEVER put pattern names like user_hesitation_hold or multi_turn_mixed here):\n"
+        "  normal | user_hesitation | barge_in_modify | barge_in_correction | barge_in_pivot | barge_in_stop | "
         "user_backchannel | noise_interference | bystander_during_user | bystander_during_assistant | assistant_backchannel | double_start\n"
         "Optional fields (omit them when unused; do NOT set them to null): spoken_prefix, unspoken_suffix, "
         "hesitation_parts (list of 2 strings), backchannels (list of {speaker, text, trigger_ratio in 0.1..0.88}), "
@@ -643,5 +659,295 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         f"{bg_block}"
         f"Requirements: {_pattern_rule_en(plan)}\n"
         "Output JSON directly:"
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+TWO_PASS_BARGE_IN_PATTERNS: set[str] = {
+    "barge_in_modify",
+    "barge_in_correction",
+    "barge_in_pivot",
+    "barge_in_stop",
+    "multi_turn_mixed",
+}
+
+
+def build_barge_in_pass1_messages(plan: DialoguePlan) -> list[dict[str, str]]:
+    """Pass 1 of two-pass blind barge-in generation: generate turns UP TO the interrupted assistant turn."""
+    if plan.language == "en":
+        return _build_pass1_en(plan)
+    return _build_pass1_zh(plan)
+
+
+def build_barge_in_pass2_messages(
+    plan: DialoguePlan,
+    prior_turns: list[dict[str, str]],
+    truncated_asst_prefix: str,
+) -> list[dict[str, str]]:
+    """Pass 2 of two-pass blind barge-in generation: physically hide `unspoken_suffix` and write the barge-in + reply."""
+    if plan.language == "en":
+        return _build_pass2_en(plan, prior_turns, truncated_asst_prefix)
+    return _build_pass2_zh(plan, prior_turns, truncated_asst_prefix)
+
+
+def _build_pass1_zh(plan: DialoguePlan) -> list[dict[str, str]]:
+    system = (
+        "你是一位专业的多模态全双工语音对话数据编剧。\n"
+        "请严格输出合法的 JSON 对象，格式为 {\"turns\": [...]}，不要输出任何额外解释或 Markdown 标记。\n"
+        "所有台词必须高度口语化、自然真实，适合直接送给 TTS 朗读（不要出现括号动作描写、表情符号、列表编号，数字尽量写成口语汉字）。\n"
+        "严禁打破第四面墙：绝不能在台词里提及“噪声”“打断”“截断”“全双工”等元信息。\n"
+        "本阶段只生成「被打断之前」的前半段对话，最后一轮必须是 assistant，且必须精确拆分为 spoken_prefix 和 unspoken_suffix，满足 text == spoken_prefix + unspoken_suffix。"
+    )
+    if plan.pattern == "barge_in_modify":
+        req = (
+            "只生成 2 轮对话（第 1 轮 user，第 2 轮 assistant）：\n"
+            "- 第 1 轮 user（event_type='normal'）：围绕主场景提出明确初始需求；\n"
+            "- 第 2 轮 assistant（event_type='normal'，总长 35~60 字）：准备给出完整回答，但必须拆为：\n"
+            "  * spoken_prefix：仅占前 15%~35%（8~18 字），即自然的过渡/确认开头（如“好的，我帮您查一下北京到上海的高铁票”或“明白，我这就帮您看看明天去杭州的航班”），尚未报出具体结果；\n"
+            "  * unspoken_suffix：原本准备报出的具体结果与后半句（不少于 15 字）；\n"
+            "  * text 必须严格等于 spoken_prefix + unspoken_suffix。"
+        )
+    elif plan.pattern == "barge_in_correction":
+        req = (
+            "只生成 2 轮对话（第 1 轮 user，第 2 轮 assistant）：\n"
+            "- 第 1 轮 user（event_type='normal'）：围绕主场景提问或下达任务；\n"
+            "- 第 2 轮 assistant（event_type='normal'，总长 38~65 字）：给出详细回答，必须拆为：\n"
+            "  * spoken_prefix：占 40%~65%（不少于 15 字），必须已经报出具体参数/事实（如具体城市、时间、日期、价格、方案等），方便用户据此纠错；不能只停留在“好的我帮您查一下”；\n"
+            "  * unspoken_suffix：剩余未说完的补充说明（不少于 10 字）；\n"
+            "  * text 必须严格等于 spoken_prefix + unspoken_suffix。"
+        )
+    elif plan.pattern == "barge_in_pivot":
+        req = (
+            "只生成 2 轮对话（第 1 轮 user，第 2 轮 assistant）：\n"
+            "- 第 1 轮 user（event_type='normal'）：围绕主场景提问；\n"
+            "- 第 2 轮 assistant（event_type='normal'，总长 40~65 字）：开始长段介绍，必须拆为：\n"
+            "  * spoken_prefix：占 40%~65%（不少于 15 字），必须已经完整给出至少一个具体方案、选项或事实；\n"
+            "  * unspoken_suffix：原本准备继续说的第二个方案或补充细节（不少于 10 字）；\n"
+            "  * text 必须严格等于 spoken_prefix + unspoken_suffix。"
+        )
+    elif plan.pattern == "barge_in_stop":
+        req = (
+            "只生成 2 轮对话（第 1 轮 user，第 2 轮 assistant）：\n"
+            "- 第 1 轮 user（event_type='normal'）：请求播报或详细介绍较长内容；\n"
+            "- 第 2 轮 assistant（event_type='normal'，总长 40~65 字）：长段播报，拆为 spoken_prefix（占 35%~60%）和 unspoken_suffix（不少于 12 字），且 text == spoken_prefix + unspoken_suffix。"
+        )
+    else:  # multi_turn_mixed
+        req = (
+            "只生成前 4 轮对话：\n"
+            "- 第 1 轮 user：event_type='user_hesitation'，必须给 hesitation_parts（长度为 2 的字符串列表，句中自然思考停顿）；\n"
+            "- 第 2 轮 assistant：event_type='user_backchannel'，完整回答（30~50 字），并在 backchannels 里给 1 条极简 user 附和（≤3汉字，如“嗯”“明白”，trigger_ratio 0.3~0.75）；\n"
+            "- 第 3 轮 user：event_type='normal'，自然追问；\n"
+            "- 第 4 轮 assistant：event_type='normal'，较长回答（40~65 字），必须拆为 spoken_prefix（占 40%~65%，已给出至少一个具体方案/事实）和 unspoken_suffix（不少于 10 字），且 text == spoken_prefix + unspoken_suffix。"
+        )
+
+    user = (
+        f"LANGUAGE: zh\n"
+        f"STAGE: barge_in_pass1\n"
+        f"PATTERN: {plan.pattern}\n"
+        f"主场景：{plan.scenario}\n"
+        f"{plan.context_hint}\n"
+        f"用户人设：{plan.user_persona}\n"
+        f"用户当前情绪与语气：{plan.user_emotion_label}（{plan.user_emotion_instruct}，避免套话，尽量构造具体生活细节）\n"
+        f"助手人设：{plan.assistant_persona}\n"
+        f"本阶段要求：\n{req}\n"
+        "请直接输出 JSON："
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _build_pass2_zh(
+    plan: DialoguePlan,
+    prior_turns: list[dict[str, str]],
+    truncated_asst_prefix: str,
+) -> list[dict[str, str]]:
+    barge_ev = "barge_in_pivot" if plan.pattern == "multi_turn_mixed" else plan.pattern
+    start_tid = len(prior_turns) + 2
+
+    system = (
+        "你是一位专业的多模态全双工语音对话数据编剧。\n"
+        "请严格输出合法的 JSON 对象，格式为 {\"turns\": [...]}，不要输出任何额外解释或 Markdown 标记。\n"
+        "所有台词必须高度口语化、自然真实，适合直接送给 TTS 朗读（不要出现括号动作描写、表情符号、列表编号，数字尽量写成口语汉字）。\n"
+        "【最高铁律 — 严格因果一致性】：\n"
+        "1. 下方【已发生的真实对话】中，助手最后一轮说到“——”处就被用户直接打断停嘴了，后面原本想说的话**从未说出口，用户绝对听不到**；\n"
+        "2. 用户的打断句绝对不能凭空捏造或引用未说出口的具体车次、价格、选项数量（例如没报过车次就不能问“这两趟怎么样”）；\n"
+        "3. 助手在被用户打断后的回复，也必须只以「自己实际说出口的话 + 用户刚说的话」为前提，绝不能假设自己刚才已经把没说完的内容告诉了用户。"
+    )
+    history_lines: list[str] = []
+    for idx, pt in enumerate(prior_turns, start=1):
+        role_lbl = "用户" if pt["speaker"] == "user" else "助手"
+        history_lines.append(f"第 {idx} 轮 [{role_lbl}]：{pt['text']}")
+    history_lines.append(
+        f"第 {len(prior_turns) + 1} 轮 [助手，说到此处即被用户打断停嘴]：{truncated_asst_prefix}——"
+    )
+    history_block = "\n".join(history_lines)
+
+    if barge_ev == "barge_in_modify":
+        req = (
+            f"请续写接下来 2 轮对话（turn_id 分别为 {start_tid} 和 {start_tid + 1}）：\n"
+            f"- 第 {start_tid} 轮 user（event_type='barge_in_modify'）：趁助手刚说完过渡确认句、还没报出结果前，极早插话修改或补充自己的原始需求（例如改目的地、改时间、加预算/座位要求、换方案等；绝对不要问尚未报出的具体结果）；\n"
+            f"- 第 {start_tid + 1} 轮 assistant（event_type='normal'）：立刻顺着用户修改后的新需求自然完整回复。"
+        )
+    elif barge_ev == "barge_in_correction":
+        req = (
+            f"请续写接下来 2 轮对话（turn_id 分别为 {start_tid} 和 {start_tid + 1}）：\n"
+            f"- 第 {start_tid} 轮 user（event_type='barge_in_correction'）：严格只针对上方已说出的内容纠正错误细节或改口（绝不能提及未说出的任何信息）；\n"
+            f"- 第 {start_tid + 1} 轮 assistant（event_type='normal'）：立刻承接纠正后的新信息自然回复。"
+        )
+    elif barge_ev == "barge_in_stop":
+        req = (
+            f"请续写接下来 2 轮对话（turn_id 分别为 {start_tid} 和 {start_tid + 1}）：\n"
+            f"- 第 {start_tid} 轮 user（event_type='barge_in_stop'）：直接叫停助手（如“停一下不用念了”“好了我知道了”）；\n"
+            f"- 第 {start_tid + 1} 轮 assistant（event_type='normal'）：极简确认停止（5~10 字）。"
+        )
+    else:  # barge_in_pivot
+        req = (
+            f"请续写接下来 2 轮对话（turn_id 分别为 {start_tid} 和 {start_tid + 1}）：\n"
+            f"- 第 {start_tid} 轮 user（event_type='barge_in_pivot'）：严格只针对上方助手「已经说出口」的内容追问具体细节，或直接提出新要求/切换话题（绝不能引用尚未说出口的选项或数字）；\n"
+            f"- 第 {start_tid + 1} 轮 assistant（event_type='normal'）：只基于实际说过的内容和用户的新问题直接作答。"
+        )
+
+    user = (
+        f"LANGUAGE: zh\n"
+        f"STAGE: barge_in_pass2\n"
+        f"PATTERN: {plan.pattern}\n"
+        f"TARGET_BARGE_EVENT: {barge_ev}\n"
+        f"主场景：{plan.scenario}\n"
+        f"用户人设：{plan.user_persona}；用户情绪：{plan.user_emotion_label}（{plan.user_emotion_instruct}）\n"
+        f"助手人设：{plan.assistant_persona}\n"
+        f"【已发生的真实对话（不含任何未说出口的内容）】：\n{history_block}\n\n"
+        f"续写要求：\n{req}\n"
+        "请直接输出仅包含这两轮的 JSON："
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _build_pass1_en(plan: DialoguePlan) -> list[dict[str, str]]:
+    system = (
+        "You are an expert spoken dialogue scriptwriter for full-duplex speech AI.\n"
+        "Return ONLY a valid JSON object of the form {\"turns\": [...]} with no markdown fences or commentary.\n"
+        "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points; spell out numbers naturally).\n"
+        "NEVER break the fourth wall or mention meta-concepts like 'noise', 'interruption', or 'full-duplex'.\n"
+        "In this first stage, generate ONLY the turns UP TO the assistant turn that will be interrupted. "
+        "The final turn MUST be speaker='assistant' and MUST provide spoken_prefix and unspoken_suffix such that text == spoken_prefix + unspoken_suffix."
+    )
+    if plan.pattern == "barge_in_modify":
+        req = (
+            "Generate ONLY 2 turns (Turn 1 user, Turn 2 assistant):\n"
+            "- Turn 1 user (event_type='normal'): states a clear initial request for the main scenario;\n"
+            "- Turn 2 assistant (event_type='normal', 24-42 words total): starts responding, MUST split into:\n"
+            "  * spoken_prefix: first 15%-35% ONLY (6-13 words), a brief transitional/confirmation opening (e.g. 'Sure, let me check morning flights to Chicago') BEFORE giving actual results;\n"
+            "  * unspoken_suffix: the planned detailed results that get cut off (>= 10 words);\n"
+            "  * text MUST equal spoken_prefix + unspoken_suffix."
+        )
+    elif plan.pattern == "barge_in_correction":
+        req = (
+            "Generate ONLY 2 turns (Turn 1 user, Turn 2 assistant):\n"
+            "- Turn 1 user (event_type='normal'): asks a question or gives a task;\n"
+            "- Turn 2 assistant (event_type='normal', 26-44 words total): detailed answer split into:\n"
+            "  * spoken_prefix: 40%-65% (>= 10 words), MUST already state concrete parameters/facts (city, date, time, price, rule) that the user can correct;\n"
+            "  * unspoken_suffix: remaining details (>= 6 words);\n"
+            "  * text MUST equal spoken_prefix + unspoken_suffix."
+        )
+    elif plan.pattern == "barge_in_pivot":
+        req = (
+            "Generate ONLY 2 turns (Turn 1 user, Turn 2 assistant):\n"
+            "- Turn 1 user (event_type='normal'): asks a question;\n"
+            "- Turn 2 assistant (event_type='normal', 26-44 words total): longer answer split into:\n"
+            "  * spoken_prefix: 40%-65% (>= 10 words), MUST already present at least one concrete option or fact;\n"
+            "  * unspoken_suffix: second option or extra details (>= 6 words);\n"
+            "  * text MUST equal spoken_prefix + unspoken_suffix."
+        )
+    elif plan.pattern == "barge_in_stop":
+        req = (
+            "Generate ONLY 2 turns (Turn 1 user, Turn 2 assistant):\n"
+            "- Turn 1 user (event_type='normal'): asks for a longer readout/briefing;\n"
+            "- Turn 2 assistant (event_type='normal', 26-44 words total): split into spoken_prefix (35%-60%) and unspoken_suffix (>= 8 words), text == spoken_prefix + unspoken_suffix."
+        )
+    else:  # multi_turn_mixed
+        req = (
+            "Generate ONLY the first 4 turns:\n"
+            "- Turn 1 user (event_type='user_hesitation'): includes hesitation_parts (list of 2 strings split mid-thought);\n"
+            "- Turn 2 assistant (event_type='user_backchannel', 20-36 words): complete answer with 1 ultra-short user backchannel (1-2 words, trigger_ratio 0.3..0.75);\n"
+            "- Turn 3 user (event_type='normal'): natural follow-up;\n"
+            "- Turn 4 assistant (event_type='normal', 26-44 words): split into spoken_prefix (40%-65%, already containing at least one concrete option/fact) and unspoken_suffix (>= 6 words), text == spoken_prefix + unspoken_suffix."
+        )
+
+    user = (
+        f"LANGUAGE: en\n"
+        f"STAGE: barge_in_pass1\n"
+        f"PATTERN: {plan.pattern}\n"
+        f"Main scenario: {plan.scenario}\n"
+        f"{plan.context_hint}\n"
+        f"User persona: {plan.user_persona}\n"
+        f"User emotion & style: {plan.user_emotion_label} ({plan.user_emotion_instruct})\n"
+        f"Assistant persona: {plan.assistant_persona}\n"
+        f"Stage 1 requirements:\n{req}\n"
+        "Output JSON directly:"
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _build_pass2_en(
+    plan: DialoguePlan,
+    prior_turns: list[dict[str, str]],
+    truncated_asst_prefix: str,
+) -> list[dict[str, str]]:
+    barge_ev = "barge_in_pivot" if plan.pattern == "multi_turn_mixed" else plan.pattern
+    start_tid = len(prior_turns) + 2
+
+    system = (
+        "You are an expert spoken dialogue scriptwriter for full-duplex speech AI.\n"
+        "Return ONLY a valid JSON object of the form {\"turns\": [...]} with no markdown fences or commentary.\n"
+        "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points).\n"
+        "STRICT CAUSAL CONSISTENCY RULE:\n"
+        "1. In the real conversation below, the assistant was cut off right at '--'. Whatever the assistant planned to say afterward was NEVER spoken and the user CANNOT know it.\n"
+        "2. The user's interrupting turn MUST NOT invent or reference unspoken options, counts, prices, or entities that were never said out loud.\n"
+        "3. The assistant's follow-up turn MUST only rely on what was actually spoken out loud and what the user just said—never assume unspoken details were already communicated."
+    )
+    history_lines: list[str] = []
+    for idx, pt in enumerate(prior_turns, start=1):
+        role_lbl = "User" if pt["speaker"] == "user" else "Assistant"
+        history_lines.append(f"Turn {idx} [{role_lbl}]: {pt['text']}")
+    history_lines.append(
+        f"Turn {len(prior_turns) + 1} [Assistant, interrupted right here]: {truncated_asst_prefix}--"
+    )
+    history_block = "\n".join(history_lines)
+
+    if barge_ev == "barge_in_modify":
+        req = (
+            f"Write ONLY the next 2 turns (turn_id {start_tid} and {start_tid + 1}):\n"
+            f"- Turn {start_tid} user (event_type='barge_in_modify'): interrupts early right after the assistant's brief opening to change or add constraints to their own Turn 1 request (e.g. different city/time/seat/budget—NEVER referring to unstated results);\n"
+            f"- Turn {start_tid + 1} assistant (event_type='normal'): immediately adapts and answers the modified request cleanly."
+        )
+    elif barge_ev == "barge_in_correction":
+        req = (
+            f"Write ONLY the next 2 turns (turn_id {start_tid} and {start_tid + 1}):\n"
+            f"- Turn {start_tid} user (event_type='barge_in_correction'): corrects a specific detail ONLY from Turn 1 or the assistant's spoken prefix above;\n"
+            f"- Turn {start_tid + 1} assistant (event_type='normal'): smoothly updates and answers based only on what was actually spoken."
+        )
+    elif barge_ev == "barge_in_stop":
+        req = (
+            f"Write ONLY the next 2 turns (turn_id {start_tid} and {start_tid + 1}):\n"
+            f"- Turn {start_tid} user (event_type='barge_in_stop'): tells the assistant to stop;\n"
+            f"- Turn {start_tid + 1} assistant (event_type='normal'): ultra-brief stop confirmation (2-5 words)."
+        )
+    else:  # barge_in_pivot
+        req = (
+            f"Write ONLY the next 2 turns (turn_id {start_tid} and {start_tid + 1}):\n"
+            f"- Turn {start_tid} user (event_type='barge_in_pivot'): asks a follow-up strictly about what the assistant ALREADY spoke above, OR pivots to a new constraint/topic;\n"
+            f"- Turn {start_tid + 1} assistant (event_type='normal'): answers directly based only on spoken context."
+        )
+
+    user = (
+        f"LANGUAGE: en\n"
+        f"STAGE: barge_in_pass2\n"
+        f"PATTERN: {plan.pattern}\n"
+        f"TARGET_BARGE_EVENT: {barge_ev}\n"
+        f"Main scenario: {plan.scenario}\n"
+        f"User persona: {plan.user_persona}; User emotion: {plan.user_emotion_label} ({plan.user_emotion_instruct})\n"
+        f"Assistant persona: {plan.assistant_persona}\n"
+        f"ACTUAL SPOKEN CONVERSATION SO FAR (zero unspoken text):\n{history_block}\n\n"
+        f"Continuation requirements:\n{req}\n"
+        "Output JSON containing ONLY these 2 turns:"
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]

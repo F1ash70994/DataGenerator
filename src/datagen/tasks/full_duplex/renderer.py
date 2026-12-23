@@ -41,7 +41,7 @@ from datagen.providers.base import AlignerProvider, AudioBuffer, TTSProvider, We
 from datagen.providers.tts import check_tts_duration_anomaly
 
 logger = logging.getLogger(__name__)
-_BARGE_IN_TYPES = {"barge_in_correction", "barge_in_pivot", "barge_in_stop"}
+_BARGE_IN_TYPES = {"barge_in_modify", "barge_in_correction", "barge_in_pivot", "barge_in_stop"}
 
 _DEFAULT_VOICES = [
     VoiceProfile(voice_id="zh_asst_01", language="zh", gender="female", role_hint="assistant", speaker_name="Vivian"),

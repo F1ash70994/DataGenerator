@@ -50,6 +50,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 
 PATTERN_TO_CATEGORY: dict[str, str] = {
     "low_latency_turn": "turn_taking",
+    "barge_in_modify": "barge_in",
     "barge_in_correction": "barge_in",
     "barge_in_pivot": "barge_in",
     "barge_in_stop": "barge_in",
@@ -336,16 +337,22 @@ const PATTERN_CATEGORIES = [
     label: "有效打断 (Barge-in)",
     patterns: [
       {
+        key: "barge_in_modify",
+        label: "修改请求（极早打断）",
+        ratio: "7%",
+        desc: "助手刚说出简短过渡/确认句（如“好的，我帮您查一下…”）尚未报出结果时，用户极早插话修改或补充自己的原始请求，助手立刻截断并按新需求回复。",
+      },
+      {
         key: "barge_in_correction",
         label: "纠错打断",
-        ratio: "12%",
-        desc: "助手说到一半，用户中途插话纠正/改口，助手经真实反应延迟（150~350ms）后平滑淡出截断，立刻按新信息回应。",
+        ratio: "9%",
+        desc: "助手已报出部分具体信息/参数时，用户中途插话纠正错误细节，助手经真实反应延迟（150~350ms）后平滑淡出截断，立刻按新信息回应。",
       },
       {
         key: "barge_in_pivot",
         label: "追问/切题打断",
-        ratio: "10%",
-        desc: "助手长段介绍中途，用户插话追问细节或直接切换话题，助手截断并顺着新问题回答。",
+        ratio: "8%",
+        desc: "助手已给出部分方案/事实中途，用户针对已说出口的内容插话追问细节或直接切换话题，助手截断并顺着新问题回答。",
       },
       {
         key: "barge_in_stop",

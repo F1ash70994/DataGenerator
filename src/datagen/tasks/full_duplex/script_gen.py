@@ -8,14 +8,23 @@ from typing import Any
 
 from datagen.core.schema import BackchannelSpec, BackgroundSpeechSpec, DialogueScript, TurnSpec
 from datagen.providers.base import TextLLMProvider, WeightedRouter
-from datagen.tasks.full_duplex.planner import BACKCHANNEL_POOL, BYSTANDER_POOL, DialoguePlan, build_script_messages
+from datagen.tasks.full_duplex.planner import (
+    BACKCHANNEL_POOL,
+    BYSTANDER_POOL,
+    TWO_PASS_BARGE_IN_PATTERNS,
+    DialoguePlan,
+    build_barge_in_pass1_messages,
+    build_barge_in_pass2_messages,
+    build_script_messages,
+)
 
 logger = logging.getLogger(__name__)
 
-_BARGE_IN_TYPES = {"barge_in_correction", "barge_in_pivot", "barge_in_stop"}
+_BARGE_IN_TYPES = {"barge_in_modify", "barge_in_correction", "barge_in_pivot", "barge_in_stop"}
 _VALID_EVENT_TYPES = {
     "normal",
     "user_hesitation",
+    "barge_in_modify",
     "barge_in_correction",
     "barge_in_pivot",
     "barge_in_stop",
@@ -91,6 +100,8 @@ def _normalize_event_type(raw_ev: Any, speaker: str, plan: DialoguePlan) -> str:
         return "user_hesitation"
     if s in ("barge_in", "interrupt", "interruption", "user_barge_in", "bargein"):
         return plan.pattern if plan.pattern in _BARGE_IN_TYPES else "barge_in_pivot"
+    if "modify" in s and "barge" in s:
+        return "barge_in_modify"
     if "correction" in s and "barge" in s:
         return "barge_in_correction"
     if "pivot" in s and "barge" in s:
@@ -659,6 +670,111 @@ def _verify_pattern_present(turns: list[TurnSpec], plan: DialoguePlan) -> None:
             )
 
 
+def _has_sufficient_unspoken_suffix(suffix: str, language: str) -> bool:
+    """Ensure unspoken_suffix has enough length so audio renderer clamping never eats into spoken_prefix."""
+    s = suffix.strip()
+    if not s:
+        return False
+    if language == "en":
+        return len(_EN_WORD_RE.findall(s)) >= 4
+    return len(_BC_PUNCT_RE.sub("", s)) >= 6
+
+
+async def _generate_two_pass_barge_in_raw_turns(
+    plan: DialoguePlan,
+    llm: TextLLMProvider,
+) -> list[dict[str, Any]]:
+    """Physical information-isolated two-pass generation for barge-in patterns.
+
+    Pass 1 generates turns up to the interrupted assistant turn (with `spoken_prefix` + `unspoken_suffix`).
+    Pass 2 NEVER receives `unspoken_suffix` — it sees ONLY `[prior turns, truncated spoken_prefix]` —
+    so neither User Turn 3 nor Assistant Turn 4 can leak or hallucinate unspoken facts!
+    """
+    pass1_msgs = build_barge_in_pass1_messages(plan)
+    raw1 = await llm.generate(messages=pass1_msgs, json_mode=True)
+    parsed1 = _extract_json_object(raw1)
+    p1_turns = parsed1.get("turns")
+    if not isinstance(p1_turns, list) or len(p1_turns) < 2:
+        raise ValueError("Pass 1 JSON missing >=2 turns.")
+
+    # Sanitize Pass 1 turns and validate the final interrupted assistant turn
+    cleaned_p1: list[dict[str, Any]] = []
+    for idx, item in enumerate(p1_turns, start=1):
+        if not isinstance(item, dict):
+            continue
+        cleaned_p1.append(_sanitize_raw_turn(item, idx=idx, plan=plan))
+
+    if len(cleaned_p1) < 2 or cleaned_p1[-1]["speaker"] != "assistant":
+        raise ValueError("Pass 1 must end with an assistant turn to be interrupted.")
+
+    asst_turn = cleaned_p1[-1]
+    prefix = (asst_turn.get("spoken_prefix") or "").strip()
+    suffix = asst_turn.get("unspoken_suffix") or ""
+
+    # If the LLM omitted split fields in Pass 1, split deterministically BEFORE Pass 2 starts
+    # so Pass 2 is STILL 100% blind to `unspoken_suffix`!
+    if not prefix or not _has_sufficient_unspoken_suffix(suffix, plan.language):
+        full_txt = str(asst_turn.get("text") or "").strip()
+        ratio = 0.28 if plan.pattern == "barge_in_modify" else 0.50
+        if plan.language == "en":
+            words = full_txt.split()
+            if len(words) < 7:
+                raise ValueError("Pass 1 assistant turn too short to split cleanly.")
+            split_i = max(3, min(len(words) - 4, int(len(words) * ratio)))
+            prefix = " ".join(words[:split_i])
+            suffix = " " + " ".join(words[split_i:])
+        else:
+            if len(full_txt) < 12:
+                raise ValueError("Pass 1 assistant turn too short to split cleanly.")
+            split_i = max(4, min(len(full_txt) - 6, int(len(full_txt) * ratio)))
+            prefix = full_txt[:split_i]
+            suffix = full_txt[split_i:]
+        asst_turn["spoken_prefix"] = prefix
+        asst_turn["unspoken_suffix"] = suffix
+        asst_turn["text"] = f"{prefix}{suffix}"
+
+    if not _has_sufficient_unspoken_suffix(suffix, plan.language):
+        raise ValueError("Pass 1 unspoken_suffix too short after split.")
+
+    # Pass 2: physically strip `unspoken_suffix` — feed ONLY prior turns + `spoken_prefix`!
+    prior_for_p2 = [{"speaker": t["speaker"], "text": t["text"]} for t in cleaned_p1[:-1]]
+    pass2_msgs = build_barge_in_pass2_messages(
+        plan=plan,
+        prior_turns=prior_for_p2,
+        truncated_asst_prefix=prefix,
+    )
+    raw2 = await llm.generate(messages=pass2_msgs, json_mode=True)
+    parsed2 = _extract_json_object(raw2)
+    p2_turns = parsed2.get("turns")
+    if not isinstance(p2_turns, list) or len(p2_turns) < 1:
+        raise ValueError("Pass 2 JSON missing continuation turns.")
+
+    target_barge_ev = "barge_in_pivot" if plan.pattern == "multi_turn_mixed" else plan.pattern
+    cleaned_p2: list[dict[str, Any]] = []
+    base_tid = len(cleaned_p1)
+    for k, item in enumerate(p2_turns[:2], start=1):
+        if not isinstance(item, dict):
+            continue
+        san = _sanitize_raw_turn(item, idx=base_tid + k, plan=plan)
+        san["turn_id"] = base_tid + k
+        if k == 1:
+            san["speaker"] = "user"
+            san["event_type"] = target_barge_ev
+        else:
+            san["speaker"] = "assistant"
+            san["event_type"] = "normal"
+        cleaned_p2.append(san)
+
+    if not cleaned_p2 or cleaned_p2[0]["speaker"] != "user":
+        raise ValueError("Pass 2 must begin with the interrupting user turn.")
+
+    # Re-index turn_ids sequentially 1..N
+    merged = cleaned_p1 + cleaned_p2
+    for tid, t in enumerate(merged, start=1):
+        t["turn_id"] = tid
+    return merged
+
+
 async def generate_dialogue_script(
     plan: DialoguePlan,
     llm_router: WeightedRouter[TextLLMProvider],
@@ -666,17 +782,22 @@ async def generate_dialogue_script(
 ) -> DialogueScript:
     """Stage 1: Generate a structured, validated full-duplex DialogueScript using TextLLM."""
     rng = random.Random(plan.seed)
-    messages = build_script_messages(plan)
+    use_two_pass = plan.pattern in TWO_PASS_BARGE_IN_PATTERNS
+    messages = None if use_two_pass else build_script_messages(plan)
 
     last_err: Exception | None = None
     for attempt in range(max_retries):
         llm = llm_router.pick(rng=rng)
         try:
-            raw = await llm.generate(messages=messages, json_mode=True)
-            parsed = _extract_json_object(raw)
-            raw_turns = parsed.get("turns")
-            if not isinstance(raw_turns, list) or not raw_turns:
-                raise ValueError("JSON missing non-empty `turns` list.")
+            if use_two_pass:
+                raw_turns = await _generate_two_pass_barge_in_raw_turns(plan=plan, llm=llm)
+            else:
+                assert messages is not None
+                raw = await llm.generate(messages=messages, json_mode=True)
+                parsed = _extract_json_object(raw)
+                raw_turns = parsed.get("turns")
+                if not isinstance(raw_turns, list) or not raw_turns:
+                    raise ValueError("JSON missing non-empty `turns` list.")
             turns = _normalize_turns(raw_turns, plan)
             if plan.user_emotion_instruct:
                 for t in turns:

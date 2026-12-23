@@ -163,7 +163,7 @@ class TestFullDuplexPipeline(unittest.TestCase):
                         self.assertLessEqual(float(np.max(np.abs(stereo))), 0.995)
 
                         # Pattern-specific structural invariants
-                        if pattern in ("barge_in_correction", "barge_in_pivot", "barge_in_stop"):
+                        if pattern in ("barge_in_modify", "barge_in_correction", "barge_in_pivot", "barge_in_stop"):
                             interrupted = [e for e in sample.events if e.interrupted]
                             self.assertGreaterEqual(len(interrupted), 1, f"{sample_id} missing barge-in event")
                             ev = interrupted[0]
@@ -1170,6 +1170,214 @@ class TestFullDuplexPipeline(unittest.TestCase):
                 qc_bad = await evaluate_sample(sample_bad, cfg.qc, base_dir=tmpdir)
                 self.assertFalse(qc_bad.passed)
                 self.assertTrue(any(r.startswith("tts_duration_anomaly:") for r in qc_bad.reasons))
+
+        asyncio.run(_run())
+
+    def test_two_pass_blind_barge_in_hides_unspoken_suffix_and_causal_qc_catches_leakage(self) -> None:
+        from datagen.audio.ops import save_wav
+        from datagen.core.schema import AudioMeta, DialogueScript, DuplexSample, RenderedEvent, TurnSpec
+        from datagen.providers.base import TextLLMProvider, WeightedRouter
+        from datagen.tasks.full_duplex.qc import evaluate_sample
+
+        captured_pass2_prompts: list[str] = []
+
+        class _SpyBlindLLM(TextLLMProvider):
+            name = "spy-blind-llm"
+
+            async def generate(
+                self,
+                messages: list[dict[str, str]],
+                json_mode: bool = False,
+                temperature: float | None = None,
+                max_tokens: int = 2048,
+            ) -> str:
+                full = "\n".join(m["content"] for m in messages)
+                if "STAGE: barge_in_pass1" in full:
+                    return json.dumps(
+                        {
+                            "turns": [
+                                {
+                                    "turn_id": 1,
+                                    "speaker": "user",
+                                    "event_type": "normal",
+                                    "text": "你好，我想订一张从北京到上海的高铁票，中午十二点左右的。",
+                                },
+                                {
+                                    "turn_id": 2,
+                                    "speaker": "assistant",
+                                    "event_type": "normal",
+                                    "text": "好的，我帮您查一下从北京到上海的高铁票。目前中午十二点左右的车次有G123次和G125次，您需要哪一趟？",
+                                    "spoken_prefix": "好的，我帮您查一下从北京到上海的高铁票",
+                                    "unspoken_suffix": "。目前中午十二点左右的车次有G123次和G125次，您需要哪一趟？",
+                                },
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                if "STAGE: barge_in_pass2" in full:
+                    captured_pass2_prompts.append(full)
+                    return json.dumps(
+                        {
+                            "turns": [
+                                {
+                                    "turn_id": 3,
+                                    "speaker": "user",
+                                    "event_type": "barge_in_modify",
+                                    "text": "哎改一下，帮我看商务座，时间改到下午两点以后。",
+                                },
+                                {
+                                    "turn_id": 4,
+                                    "speaker": "assistant",
+                                    "event_type": "normal",
+                                    "text": "好的，帮您改为查询下午两点以后北京到上海的商务座车次。",
+                                },
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                if "STAGE: causal_qc" in full:
+                    user_msg = messages[-1]["content"] if messages else ""
+                    if "这两趟" in user_msg:
+                        return json.dumps(
+                            {
+                                "passed": False,
+                                "user_leakage": True,
+                                "assistant_hallucination": True,
+                                "reason": "User asked about '这两趟' which only existed in unspoken_part (G123/G125).",
+                            },
+                            ensure_ascii=False,
+                        )
+                    return json.dumps(
+                        {
+                            "passed": True,
+                            "user_leakage": False,
+                            "assistant_hallucination": False,
+                            "reason": "Valid early request modification.",
+                        },
+                        ensure_ascii=False,
+                    )
+                raise AssertionError(f"Unexpected prompt: {full[:120]}")
+
+        async def _run() -> None:
+            spy_llm = _SpyBlindLLM()
+            plan = DialoguePlan(
+                sample_id="blind_mod_01",
+                seed=77,
+                language="zh",
+                pattern="barge_in_modify",
+                scenario="机票高铁预订",
+                user_persona="旅客",
+                assistant_persona="出行助手",
+                planned_events=PATTERN_EVENTS["barge_in_modify"],
+            )
+            script = await generate_dialogue_script(plan, WeightedRouter([(spy_llm, 1.0)]))
+            self.assertEqual(len(script.turns), 4)
+            self.assertEqual(script.turns[2].event_type, "barge_in_modify")
+            # Pass 2 MUST NEVER see unspoken_suffix ("G123次和G125次")!
+            self.assertEqual(len(captured_pass2_prompts), 1)
+            self.assertIn("好的，我帮您查一下从北京到上海的高铁票", captured_pass2_prompts[0])
+            self.assertNotIn("G123", captured_pass2_prompts[0])
+            self.assertNotIn("G125", captured_pass2_prompts[0])
+
+            # Test Causal QC on synthetic rendered samples
+            with tempfile.TemporaryDirectory() as td:
+                tmpdir = Path(td)
+                wav_rel = "audio/test_stereo.wav"
+                sr = 16000
+                t = np.arange(sr * 15, dtype=np.float32) / float(sr)
+                stereo = np.stack([0.15 * np.sin(2 * np.pi * 220 * t), 0.15 * np.sin(2 * np.pi * 330 * t)], axis=1)
+                save_wav(tmpdir / wav_rel, stereo, sr)
+                cfg = FullDuplexConfig()
+
+                def _make_sample(u3_text: str, a4_text: str, ev_type: str = "barge_in_modify") -> DuplexSample:
+                    return DuplexSample(
+                        sample_id="qc_case",
+                        pattern=ev_type,  # type: ignore[arg-type]
+                        language="zh",
+                        scenario="机票高铁预订",
+                        user_voice_id="u1",
+                        assistant_voice_id="a1",
+                        stereo_audio=AudioMeta(path=wav_rel, sample_rate=sr, channels=2, duration_ms=15000),
+                        duration_ms=15000,
+                        events=[
+                            RenderedEvent(
+                                turn_id=1,
+                                track="user",
+                                event_type="normal",
+                                start_ms=200,
+                                end_ms=4200,
+                                full_text="你好，我想订一张从北京到上海的高铁票，中午十二点左右的。",
+                                actual_spoken_text="你好，我想订一张从北京到上海的高铁票，中午十二点左右的。",
+                            ),
+                            RenderedEvent(
+                                turn_id=2,
+                                track="assistant",
+                                event_type="interrupted_turn",
+                                start_ms=4500,
+                                end_ms=8000,
+                                full_text="好的，我帮您查一下从北京到上海的高铁票。目前中午十二点左右的车次有G123次和G125次，您需要哪一趟？",
+                                actual_spoken_text="好的，我帮您查一下从北京到上海的高铁票。",
+                                interrupted=True,
+                                interrupt_anchor_ms=7700,
+                            ),
+                            RenderedEvent(
+                                turn_id=3,
+                                track="user",
+                                event_type=ev_type,
+                                start_ms=7700,
+                                end_ms=10700,
+                                full_text=u3_text,
+                                actual_spoken_text=u3_text,
+                            ),
+                            RenderedEvent(
+                                turn_id=4,
+                                track="assistant",
+                                event_type="normal",
+                                start_ms=11000,
+                                end_ms=14500,
+                                full_text=a4_text,
+                                actual_spoken_text=a4_text,
+                            ),
+                        ],
+                        script=DialogueScript(
+                            sample_id="qc_case",
+                            pattern=ev_type,  # type: ignore[arg-type]
+                            language="zh",
+                            scenario="机票高铁预订",
+                            user_persona="u",
+                            assistant_persona="a",
+                            planned_events=["normal", ev_type, "normal"],  # type: ignore[list-item]
+                            turns=[TurnSpec(turn_id=1, speaker="user", text="hi")],
+                        ),
+                    )
+
+                # Case A: Valid early polite-prefix barge_in_modify MUST PASS!
+                good = _make_sample(
+                    u3_text="哎改一下，帮我看下午两点以后的商务座。",
+                    a4_text="好的，帮您改查下午两点以后北京到上海的商务座。",
+                )
+                qc_good = await evaluate_sample(good, cfg.qc, base_dir=tmpdir, text_llm=spy_llm)
+                self.assertTrue(qc_good.passed, f"Valid early barge_in_modify should pass: {qc_good.reasons}")
+
+                # Case B: Unspoken code entity ("G123") leaked verbatim -> deterministic entity-leak fail
+                entity_bad = _make_sample(
+                    u3_text="那G123次有没有商务座？",
+                    a4_text="G123次目前还有几张商务座余票。",
+                    ev_type="barge_in_pivot",
+                )
+                qc_ent = await evaluate_sample(entity_bad, cfg.qc, base_dir=tmpdir, text_llm=None)
+                self.assertFalse(qc_ent.passed)
+                self.assertTrue(any("causal_entity_leak" in r for r in qc_ent.reasons))
+
+                # Case C: Telepathic pronoun ("这两趟") referring to unspoken trains -> LLM causal judge rejects
+                telepathy_bad = _make_sample(
+                    u3_text="那这两趟的座位情况怎么样？有没有商务座？",
+                    a4_text="G123次有商务座，G125次目前商务座已经售罄了。",
+                    ev_type="barge_in_pivot",
+                )
+                qc_llm = await evaluate_sample(telepathy_bad, cfg.qc, base_dir=tmpdir, text_llm=spy_llm)
+                self.assertFalse(qc_llm.passed)
+                self.assertTrue(any("causal_user_leakage" in r for r in qc_llm.reasons))
 
         asyncio.run(_run())
 

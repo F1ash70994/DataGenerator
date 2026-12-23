@@ -145,6 +145,8 @@ class QCParams(BaseModel):
     max_duration_ms: int = 150000
     max_peak_abs: float = 0.995
     min_speech_rms_dbfs: float = -42.0
+    causal_qc_enabled: bool = True
+    causal_llm_qc_enabled: bool = True
     audio_llm_sample_rate: float = 0.0  # Fraction (0.0~1.0) of passed samples scored by Audio-LLM
     audio_llm_min_score: float = 3.5  # 1~5 scale
 
@@ -158,10 +160,11 @@ class FullDuplexConfig(BaseModel):
     )
     pattern_weights: dict[str, float] = Field(
         default_factory=lambda: {
-            "low_latency_turn": 0.11,
-            "user_hesitation_hold": 0.13,
-            "barge_in_correction": 0.11,
-            "barge_in_pivot": 0.09,
+            "low_latency_turn": 0.10,
+            "user_hesitation_hold": 0.12,
+            "barge_in_modify": 0.07,
+            "barge_in_correction": 0.09,
+            "barge_in_pivot": 0.08,
             "barge_in_stop": 0.05,
             "user_backchannel": 0.10,
             "noise_interference": 0.06,
@@ -169,7 +172,7 @@ class FullDuplexConfig(BaseModel):
             "bystander_during_user": 0.07,
             "assistant_backchannel": 0.05,
             "double_start": 0.03,
-            "multi_turn_mixed": 0.13,
+            "multi_turn_mixed": 0.11,
         }
     )
     voices_jsonl: Optional[str] = None

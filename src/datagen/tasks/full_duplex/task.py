@@ -48,12 +48,14 @@ class FullDuplexTask(BaseTask):
         audio_dir = ctx.output_dir / "audio"
         sample = await renderer.render_sample(script=script, audio_dir=audio_dir)
 
+        qc_rng = random.Random(chosen_plan.seed + 999)
         qc = await evaluate_sample(
             sample=sample,
             qc_cfg=self.cfg.qc,
             audio_llm=ctx.audio_llm,
-            rng=random.Random(chosen_plan.seed + 999),
+            rng=qc_rng,
             base_dir=ctx.output_dir,
+            text_llm=ctx.llm_router.pick(rng=qc_rng) if self.cfg.qc.causal_llm_qc_enabled else None,
         )
         sample.qc = qc
         if not qc.passed:
@@ -213,12 +215,17 @@ class FullDuplexTask(BaseTask):
         runner = AsyncBatchRunner(concurrency=concurrency or self.cfg.concurrency)
 
         async def _worker(sample_id: str, sample: DuplexSample) -> dict[str, Any] | None:
+            qc_rng = random.Random(sample.script.seed + 999)
+            audio_base = ctx.output_dir
+            if not (audio_base / sample.stereo_audio.path).exists() and (src.parent / sample.stereo_audio.path).exists():
+                audio_base = src.parent
             qc = await evaluate_sample(
                 sample=sample,
                 qc_cfg=self.cfg.qc,
                 audio_llm=ctx.audio_llm,
-                rng=random.Random(sample.script.seed + 999),
-                base_dir=ctx.output_dir,
+                rng=qc_rng,
+                base_dir=audio_base,
+                text_llm=ctx.llm_router.pick(rng=qc_rng) if self.cfg.qc.causal_llm_qc_enabled else None,
             )
             sample.qc = qc
             if not qc.passed:
