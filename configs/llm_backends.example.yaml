@@ -1,0 +1,51 @@
+# 多 Text-LLM 后端配置模板（用于 scripts/run_elastic.py --llm-backends-config）
+#
+# 支持三种模式自由切换（与 --tts-backends-config 完全对称）：
+#   1) 纯外部 OpenAI 兼容网关（不启动本地 vLLM，GPU 3 全部 ~31GiB 显存释放给 TTS；
+#      且 --stage qc 离线清洗时 0 GPU 占用！）
+#   2) 纯本地 vLLM（将外部端点 weight 设为 0、本地 local_vllm weight > 0）
+#   3) 外部 + 本地按 weight 混跑，或通过 roles 将剧本撰写(script)与因果质检(qc)分流
+#
+# 安全约定：API Key 永远通过 ${ENV_VAR} 从环境变量读取（支持大小写变量名，如 ${lan_api_key}），
+# 切勿将明文 Key 写入任何配置文件或代码。
+#
+# 使用方式：
+#   cp configs/llm_backends.example.yaml configs/llm_backends.local.yaml
+#   export lan_api_key="your-real-api-key"
+#   ./envs/datagen/bin/python scripts/run_elastic.py ... --llm-backends-config configs/llm_backends.local.yaml
+
+llm_backends:
+  # ---------------------------------------------------------------------------
+  # 1) 外部 OpenAI 兼容网关（火山网关 DeepSeek-V4.1-Flash）
+  #    配置 base_url 后不占用任何本地 GPU 显存
+  # ---------------------------------------------------------------------------
+  - name: volc-deepseek-v41-flash
+    kind: external_openai
+    base_url: https://st8tp3ajl0df3n8b8l8qu.apigateway-cn-beijing.volceapi.com/v1
+    api_key: ${lan_api_key}
+    model: volcengine/deepseek-v4.1-flash
+    weight: 1.0
+    max_concurrency: 32
+    # 可选：若网关有严格 RPM 限流，可开启异步令牌桶（如 300.0 表示最高 300 次/分钟；null 表示不限速）
+    rpm_limit: null
+    timeout_s: 90.0
+    temperature: 0.8
+    max_retries: 5
+    supports_json_mode: true
+    roles: [script, qc]
+    # 如需透传特定网关参数（例如关闭深度思考），按需填写 extra_body：
+    # extra_body: {}
+
+  # ---------------------------------------------------------------------------
+  # 2) （可选）本地托管 vLLM：如需与外部 API 按权重混跑，或本地免费做 QC，
+  #    把 weight 改为 > 0 即可由 ElasticServiceSupervisor 自动托管拉起
+  # ---------------------------------------------------------------------------
+  - name: local-qwen3-8b
+    kind: local_vllm
+    model_path: /mnt/yanshuchang/lizhou/models/Qwen3-8B
+    weight: 0.0
+    temperature: 0.8
+    roles: [script, qc]
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: false

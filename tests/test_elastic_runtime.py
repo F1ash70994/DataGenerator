@@ -483,6 +483,231 @@ class TestElasticRuntime(unittest.TestCase):
             self.assertGreater(len(full), 6)
             sup.shutdown_all()
 
+    def test_external_llm_backends_yaml_lowercase_env_and_role_routing(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        from datagen.core.task import TaskContext
+        from datagen.providers.aligner import ProportionalAligner
+        from datagen.providers.base import WeightedRouter
+        from datagen.providers.llm import MockTextLLM
+        from datagen.providers.tts import MockTTSProvider
+        from run_elastic import _build_llm_role_routers, load_llm_backends_yaml
+
+        example_yaml = Path(__file__).resolve().parents[1] / "configs" / "llm_backends.example.yaml"
+
+        # 1) Missing lowercase env var fails loudly with clear guidance
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("lan_api_key", None)
+            with self.assertRaises(ValueError) as cm:
+                load_llm_backends_yaml(example_yaml, default_local_model="/models/Qwen3-8B")
+            self.assertIn("api_key", str(cm.exception))
+
+        # 2) Lowercase ${lan_api_key} expands properly; local_vllm with weight=0 is skipped
+        with patch.dict(os.environ, {"lan_api_key": "test-secret-token-xyz"}, clear=False):
+            external, local_specs = load_llm_backends_yaml(example_yaml, default_local_model="/models/Qwen3-8B")
+            self.assertEqual(len(external), 1)
+            self.assertEqual(local_specs, [])
+            self.assertEqual(external[0].name, "volc-deepseek-v41-flash")
+            self.assertEqual(external[0].model, "volcengine/deepseek-v4.1-flash")
+            self.assertEqual(external[0].api_key, "test-secret-token-xyz")
+            self.assertEqual(external[0].roles, ["script", "qc"])
+
+        # 3) Role-based routing separates script vs qc routers cleanly
+        p_script = MockTextLLM()
+        p_script.name = "ext-script"
+        p_qc = MockTextLLM()
+        p_qc.name = "local-qc"
+        script_router, qc_router = _build_llm_role_routers(
+            [(p_script, 1.0, ["script"]), (p_qc, 1.0, ["qc"])]
+        )
+        self.assertEqual(script_router.pick().name, "ext-script")
+        self.assertEqual(qc_router.pick().name, "local-qc")
+
+        ctx = TaskContext(
+            output_dir=Path("/tmp"),
+            llm_router=script_router,
+            qc_llm_router=qc_router,
+            tts_router=WeightedRouter([(MockTTSProvider(), 1.0)]),
+            aligner=ProportionalAligner(),
+        )
+        self.assertIs(ctx.effective_qc_llm_router, qc_router)
+
+    def test_openai_compat_llm_retries_429_fallback_json_mode_and_fails_fast_401(self) -> None:
+        import json
+
+        import httpx
+
+        from datagen.core.config import LLMEndpointConfig
+        from datagen.providers.llm import OpenAICompatLLM
+
+        async def _run() -> None:
+            # Case A: 429 -> Retry -> 200 with usage accounting
+            calls_a = 0
+
+            def _handler_a(request: httpx.Request) -> httpx.Response:
+                nonlocal calls_a
+                calls_a += 1
+                if calls_a == 1:
+                    return httpx.Response(429, headers={"Retry-After": "0.01"}, text="rate limited")
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": '{"ok": true}'}}],
+                        "usage": {
+                            "prompt_tokens": 40,
+                            "completion_tokens": 12,
+                            "prompt_tokens_details": {"cached_tokens": 10},
+                        },
+                    },
+                )
+
+            cfg_a = LLMEndpointConfig(
+                name="ext-a",
+                base_url="https://mock.gateway/v1",
+                api_key="k",
+                model="volcengine/deepseek-v4.1-flash",
+                max_retries=3,
+            )
+            llm_a = OpenAICompatLLM(cfg_a)
+            llm_a._client = httpx.AsyncClient(
+                base_url="https://mock.gateway/v1",
+                transport=httpx.MockTransport(_handler_a),
+            )
+            out = await llm_a.generate([{"role": "user", "content": "hi"}], json_mode=True)
+            self.assertEqual(out, '{"ok": true}')
+            self.assertEqual(calls_a, 2)
+            self.assertEqual(llm_a.stats.rate_limited, 1)
+            self.assertEqual(llm_a.stats.prompt_tokens, 40)
+            self.assertEqual(llm_a.stats.completion_tokens, 12)
+            self.assertEqual(llm_a.stats.cached_tokens, 10)
+            lat = await llm_a.probe()
+            self.assertGreaterEqual(lat, 0.0)
+            await llm_a.close()
+
+            # Case B: 400 rejecting response_format=json_object automatically downgrades & retries
+            seen_payloads: list[dict] = []
+
+            def _handler_b(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                seen_payloads.append(body)
+                if "response_format" in body:
+                    return httpx.Response(400, text="response_format json_object is not supported")
+                return httpx.Response(200, json={"choices": [{"message": {"content": '{"turns": []}'}}]})
+
+            llm_b = OpenAICompatLLM(cfg_a)
+            llm_b._client = httpx.AsyncClient(
+                base_url="https://mock.gateway/v1",
+                transport=httpx.MockTransport(_handler_b),
+            )
+            out_b = await llm_b.generate([{"role": "user", "content": "hi"}], json_mode=True)
+            self.assertEqual(out_b, '{"turns": []}')
+            self.assertEqual(len(seen_payloads), 2)
+            self.assertIn("response_format", seen_payloads[0])
+            self.assertNotIn("response_format", seen_payloads[1])
+            self.assertFalse(llm_b._supports_json_mode)
+            await llm_b.close()
+
+            # Case C: 401 fails fast without burning retries
+            calls_c = 0
+
+            def _handler_c(request: httpx.Request) -> httpx.Response:
+                nonlocal calls_c
+                calls_c += 1
+                return httpx.Response(401, text="invalid api key")
+
+            llm_c = OpenAICompatLLM(cfg_a)
+            llm_c._client = httpx.AsyncClient(
+                base_url="https://mock.gateway/v1",
+                transport=httpx.MockTransport(_handler_c),
+            )
+            with self.assertRaises(RuntimeError) as cm:
+                await llm_c.generate([{"role": "user", "content": "hi"}])
+            self.assertIn("401", str(cm.exception))
+            self.assertEqual(calls_c, 1)
+            await llm_c.close()
+
+        asyncio.run(_run())
+
+    def test_decoupled_3stage_pipeline_prefetches_and_stops_cleanly(self) -> None:
+        from datagen.core.runner import AsyncBatchRunner
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td) / "dataset.jsonl"
+                runner = AsyncBatchRunner(concurrency=4, log_every=100, log_interval_s=60.0)
+
+                s1_started = 0
+                s2_active = 0
+                s2_peak = 0
+                s3_seen: list[str] = []
+
+                async def _s1(sid: str, payload: tuple[int, None]) -> str:
+                    nonlocal s1_started
+                    s1_started += 1
+                    await asyncio.sleep(0.005)
+                    return f"script:{sid}"
+
+                async def _s2(sid: str, script: str) -> dict:
+                    nonlocal s2_active, s2_peak
+                    s2_active += 1
+                    s2_peak = max(s2_peak, s2_active)
+                    await asyncio.sleep(0.02)
+                    s2_active -= 1
+                    return {"sample_id": sid, "script": script, "duration_ms": 5000}
+
+                async def _s3(sid: str, sample: dict) -> dict | None:
+                    await asyncio.sleep(0.005)
+                    s3_seen.append(sid)
+                    if sid.endswith("03"):
+                        return None  # filtered out
+                    return sample
+
+                items = [(f"fd_{i:02d}", (i, None)) for i in range(10)]
+                stats = await runner.run_staged_pipeline(
+                    stage1_fn=_s1,
+                    stage2_fn=_s2,
+                    stage3_fn=_s3,
+                    output_jsonl=out,
+                    items=items,
+                    stage1_concurrency=6,
+                    stage2_concurrency=4,
+                    stage3_concurrency=4,
+                    script_buffer_size=12,
+                )
+                self.assertEqual(stats.succeeded, 9)
+                self.assertEqual(stats.filtered, 1)
+                self.assertEqual(stats.failed, 0)
+                self.assertEqual(stats.total_duration_ms, 9 * 5000)
+                self.assertGreaterEqual(s2_peak, 3)
+
+                # Continuous mode stops cleanly on stop_event without losing in-flight rendered items
+                stop_ev = asyncio.Event()
+                cont_out = Path(td) / "cont.jsonl"
+
+                async def _s3_stop(sid: str, sample: dict) -> dict:
+                    if len(s3_seen) >= 14:
+                        stop_ev.set()
+                    s3_seen.append(sid)
+                    return sample
+
+                c_stats = await runner.run_staged_pipeline(
+                    stage1_fn=_s1,
+                    stage2_fn=_s2,
+                    stage3_fn=_s3_stop,
+                    output_jsonl=cont_out,
+                    items=None,
+                    stop_event=stop_ev,
+                    stage1_concurrency=4,
+                    stage2_concurrency=3,
+                    stage3_concurrency=3,
+                    script_buffer_size=8,
+                )
+                self.assertTrue(c_stats.interrupted)
+                self.assertGreaterEqual(c_stats.succeeded, 4)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

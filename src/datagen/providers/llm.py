@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import re
+import time
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -13,22 +16,146 @@ from datagen.providers.base import TextLLMProvider
 
 logger = logging.getLogger(__name__)
 
+_NON_RETRYABLE_STATUSES = {401, 403, 404, 422}
+_RETRYABLE_STATUSES = {408, 409, 429, 500, 502, 503, 504}
+
+
+class _NonRetryableLLMError(RuntimeError):
+    """Raised on fatal client errors (401/403/404/422 or bad request) that should fail fast."""
+
+
+class _AsyncRPMLimiter:
+    """Lightweight async pacing limiter enforcing a max requests-per-minute rate."""
+
+    def __init__(self, rpm: float) -> None:
+        self._min_interval = 60.0 / max(1e-3, float(rpm))
+        self._lock = asyncio.Lock()
+        self._next_allowed = 0.0
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            wait_s = self._next_allowed - now
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+                now = time.monotonic()
+            self._next_allowed = max(now, self._next_allowed) + self._min_interval
+
+
+@dataclass
+class LLMUsageStats:
+    requests: int = 0
+    errors: int = 0
+    retries: int = 0
+    rate_limited: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    total_latency_s: float = 0.0
+
+    def summary(self, name: str) -> str:
+        avg_s = self.total_latency_s / max(1, self.requests)
+        return (
+            f"LLM[{name}] req={self.requests} err={self.errors} retry={self.retries} "
+            f"429={self.rate_limited} avg={avg_s:.2f}s "
+            f"tokens(in={self.prompt_tokens}, out={self.completion_tokens}, cached={self.cached_tokens})"
+        )
+
+
+def _extract_message_content(data: dict[str, Any]) -> str:
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"LLM response missing choices: {str(data)[:300]}")
+    msg = choices[0].get("message") or {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+            elif isinstance(block, str):
+                parts.append(block)
+        return "".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _parse_retry_after(resp: httpx.Response) -> float | None:
+    raw = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        val = float(raw.strip())
+        if val > 0:
+            return min(30.0, max(0.5, val))
+    except ValueError:
+        pass
+    return None
+
 
 class OpenAICompatLLM(TextLLMProvider):
-    """Unified Text LLM client for local vLLM/SGLang/Ollama and external OpenAI-compatible APIs."""
+    """Unified Text LLM client for local vLLM/SGLang/Ollama and external OpenAI-compatible APIs.
+
+    Production features for external gateways:
+      - Classified retry & backoff: respects HTTP 429 `Retry-After` + jitter; fails fast on 401/403/404.
+      - Automatic `response_format: json_object` fallback if an API gateway rejects JSON mode.
+      - Optional async RPM rate limiter alongside concurrency semaphore.
+      - Token usage & latency accounting + lightweight startup `probe()`.
+    """
 
     def __init__(self, cfg: LLMEndpointConfig) -> None:
         self.cfg = cfg
         self.name = cfg.name
         self._sem = asyncio.Semaphore(max(1, cfg.max_concurrency))
+        self._rpm_limiter = _AsyncRPMLimiter(cfg.rpm_limit) if (cfg.rpm_limit and cfg.rpm_limit > 0) else None
+        self._supports_json_mode = bool(cfg.supports_json_mode)
+        self.stats = LLMUsageStats()
+
         headers = {"Content-Type": "application/json"}
         if cfg.api_key and cfg.api_key != "EMPTY":
             headers["Authorization"] = f"Bearer {cfg.api_key}"
+
+        connect_t = min(15.0, float(cfg.timeout_s))
+        write_t = min(30.0, float(cfg.timeout_s))
         self._client = httpx.AsyncClient(
             base_url=cfg.base_url.rstrip("/"),
             headers=headers,
-            timeout=httpx.Timeout(cfg.timeout_s),
+            timeout=httpx.Timeout(
+                connect=connect_t,
+                read=float(cfg.timeout_s),
+                write=write_t,
+                pool=write_t,
+            ),
+            limits=httpx.Limits(
+                max_connections=max(32, cfg.max_concurrency * 2),
+                max_keepalive_connections=max(16, cfg.max_concurrency),
+            ),
         )
+
+    def _record_usage(self, data: dict[str, Any], latency_s: float) -> None:
+        self.stats.requests += 1
+        self.stats.total_latency_s += latency_s
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            self.stats.prompt_tokens += int(usage.get("prompt_tokens") or 0)
+            self.stats.completion_tokens += int(usage.get("completion_tokens") or 0)
+            details = usage.get("prompt_tokens_details")
+            if isinstance(details, dict):
+                self.stats.cached_tokens += int(details.get("cached_tokens") or 0)
+            elif "prompt_cache_hit_tokens" in usage:
+                self.stats.cached_tokens += int(usage.get("prompt_cache_hit_tokens") or 0)
+
+    async def probe(self) -> float:
+        """Send a minimal request at startup to verify gateway connectivity, API key, and model name."""
+        t0 = time.monotonic()
+        await self.generate(
+            messages=[{"role": "user", "content": "Reply OK."}],
+            json_mode=False,
+            temperature=0.0,
+            max_tokens=8,
+        )
+        return time.monotonic() - t0
 
     async def generate(
         self,
@@ -37,33 +164,78 @@ class OpenAICompatLLM(TextLLMProvider):
         temperature: float | None = None,
         max_tokens: int = 2048,
     ) -> str:
-        payload: dict[str, Any] = {
-            "model": self.cfg.model,
-            "messages": messages,
-            "temperature": self.cfg.temperature if temperature is None else temperature,
-            "max_tokens": max_tokens,
-        }
-        if json_mode:
-            payload["response_format"] = {"type": "json_object"}
-        if self.cfg.extra_body:
-            payload.update(self.cfg.extra_body)
-
+        max_attempts = max(1, int(self.cfg.max_retries) + 1)
         last_err: Exception | None = None
+
         async with self._sem:
-            for attempt in range(3):
+            for attempt in range(max_attempts):
+                if self._rpm_limiter is not None:
+                    await self._rpm_limiter.acquire()
+
+                use_json = bool(json_mode and self._supports_json_mode)
+                payload: dict[str, Any] = {
+                    "model": self.cfg.model,
+                    "messages": messages,
+                    "temperature": self.cfg.temperature if temperature is None else temperature,
+                    "max_tokens": max_tokens,
+                }
+                if use_json:
+                    payload["response_format"] = {"type": "json_object"}
+                if self.cfg.extra_body:
+                    payload.update(self.cfg.extra_body)
+
+                t0 = time.monotonic()
+                retry_delay: float | None = None
                 try:
                     resp = await self._client.post("/chat/completions", json=payload)
-                    if resp.status_code >= 400:
+                    status = resp.status_code
+                    if status >= 400:
                         detail = resp.text.strip()[:400]
-                        raise RuntimeError(f"HTTP {resp.status_code} from {resp.request.url}: {detail}")
+                        if status == 400 and use_json and (
+                            "response_format" in detail.lower() or "json_object" in detail.lower()
+                        ):
+                            logger.warning(
+                                "LLM [%s] gateway rejected response_format=json_object; disabling json_mode and retrying.",
+                                self.name,
+                            )
+                            self._supports_json_mode = False
+                            if attempt + 1 < max_attempts:
+                                self.stats.retries += 1
+                                continue
+                        if status in _NON_RETRYABLE_STATUSES or (status < 500 and status not in _RETRYABLE_STATUSES):
+                            self.stats.errors += 1
+                            raise _NonRetryableLLMError(
+                                f"LLM [{self.name}] non-retryable HTTP {status} from {resp.request.url}: {detail}"
+                            )
+                        if status == 429:
+                            self.stats.rate_limited += 1
+                            ra = _parse_retry_after(resp)
+                            retry_delay = ra if ra is not None else min(20.0, 1.0 * (2**attempt)) + random.uniform(
+                                0.1, 0.7
+                            )
+                        else:
+                            retry_delay = min(15.0, 0.5 * (2**attempt)) + random.uniform(0.05, 0.4)
+                        raise RuntimeError(f"HTTP {status} from {resp.request.url}: {detail}")
+
                     data = resp.json()
-                    content = data["choices"][0]["message"]["content"]
-                    return content or ""
+                    content = _extract_message_content(data)
+                    self._record_usage(data, time.monotonic() - t0)
+                    return content
+                except _NonRetryableLLMError:
+                    raise
                 except Exception as exc:
                     last_err = exc
-                    if attempt < 2:
-                        await asyncio.sleep(0.5 * (2**attempt))
-        raise RuntimeError(f"LLM [{self.name}] failed after retries: {last_err}")
+                    if attempt + 1 < max_attempts:
+                        self.stats.retries += 1
+                        wait_s = (
+                            retry_delay
+                            if retry_delay is not None
+                            else min(15.0, 0.5 * (2**attempt)) + random.uniform(0.05, 0.4)
+                        )
+                        await asyncio.sleep(wait_s)
+                    else:
+                        self.stats.errors += 1
+        raise RuntimeError(f"LLM [{self.name}] failed after {max_attempts} attempt(s): {last_err}")
 
     async def close(self) -> None:
         await self._client.aclose()

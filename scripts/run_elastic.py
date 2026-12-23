@@ -22,10 +22,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT_DIR / "src"
@@ -42,7 +43,7 @@ from datagen.core.config import (  # noqa: E402
 )
 from datagen.core.task import TaskContext  # noqa: E402
 from datagen.providers.aligner import HTTPAlignerProvider, ProportionalAligner  # noqa: E402
-from datagen.providers.base import AlignerProvider, TTSProvider, WeightedRouter  # noqa: E402
+from datagen.providers.base import AlignerProvider, TextLLMProvider, TTSProvider, WeightedRouter  # noqa: E402
 from datagen.providers.llm import MockTextLLM, OpenAICompatLLM  # noqa: E402
 from datagen.providers.tts import MockTTSProvider, Qwen3TTSProvider  # noqa: E402
 from datagen.runtime.supervisor import ElasticServiceSupervisor, TTSBackendSpec  # noqa: E402
@@ -78,6 +79,45 @@ def parse_args() -> argparse.Namespace:
         help="Optional input manifest for --stage qc (e.g. offline causal cleaning of outputs/prod_v2/dataset.jsonl)",
     )
     p.add_argument("--llm-model", default="/lizhou/models/Qwen3-8B")
+    p.add_argument(
+        "--llm-backends-config",
+        default=None,
+        help="Optional YAML file defining external and/or local Text-LLM backends (e.g. configs/llm_backends.example.yaml) "
+        "with weighted routing and optional script/qc role separation.",
+    )
+    p.add_argument(
+        "--llm-base-url",
+        default=None,
+        help="Optional external OpenAI-compatible Chat API base URL (e.g. https://.../v1). "
+        "When set (without --llm-backends-config), skips local vLLM startup and frees all GPU VRAM for TTS.",
+    )
+    p.add_argument(
+        "--llm-api-key-env",
+        default=None,
+        help="Environment variable name holding the external LLM API key (e.g. lan_api_key). Never pass secrets literally.",
+    )
+    p.add_argument(
+        "--llm-concurrency",
+        type=int,
+        default=32,
+        help="Max concurrent in-flight requests for external LLM API (default 32)",
+    )
+    p.add_argument(
+        "--llm-local",
+        action="store_true",
+        help="Force local managed vLLM even when external API env var (lan_api_key) is present",
+    )
+    p.add_argument(
+        "--llm-rpm-limit",
+        type=float,
+        default=None,
+        help="Optional max requests-per-minute rate limit for external LLM API",
+    )
+    p.add_argument(
+        "--llm-skip-probe",
+        action="store_true",
+        help="Skip the fail-fast startup probe for external LLM endpoints",
+    )
     p.add_argument("--tts-model", default="/lizhou/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
     p.add_argument("--tts-mode", default="voice_design", choices=["voice_design", "voice_clone", "custom_voice"])
     p.add_argument(
@@ -191,6 +231,106 @@ def load_tts_backends_yaml(
     return managed, external
 
 
+def load_llm_backends_yaml(
+    path: str | Path,
+    default_local_model: str,
+) -> tuple[list[LLMEndpointConfig], list[dict[str, Any]]]:
+    """Load external OpenAI-compatible LLM backends and optional managed local vLLM specs from YAML.
+
+    Returns:
+      (external_llm_configs, managed_local_vllm_specs)
+    Entries with `weight <= 0` are ignored.
+    """
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    expanded = _expand_env(raw)
+    if isinstance(expanded, dict):
+        items = expanded.get("llm_backends", expanded.get("text_llms", []))
+    else:
+        items = expanded
+    if not isinstance(items, list):
+        raise ValueError(f"Expected `llm_backends` (or `text_llms`) list in {path}")
+
+    external: list[LLMEndpointConfig] = []
+    local_specs: list[dict[str, Any]] = []
+
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            continue
+        weight = float(entry.get("weight", 1.0))
+        if weight <= 0:
+            continue
+
+        kind = str(entry.get("kind") or "").strip().lower()
+        base_url = str(entry.get("base_url") or "").strip()
+        if kind == "local_vllm" or (not base_url and entry.get("model_path")):
+            local_specs.append(
+                {
+                    "name": str(entry.get("name") or f"local-llm-{idx + 1}"),
+                    "model_path": str(entry.get("model_path") or entry.get("model") or default_local_model),
+                    "weight": weight,
+                    "temperature": float(entry.get("temperature", 0.8)),
+                    "timeout_s": float(entry.get("timeout_s", 90.0)),
+                    "max_retries": int(entry.get("max_retries", 3)),
+                    "supports_json_mode": bool(entry.get("supports_json_mode", True)),
+                    "roles": list(entry.get("roles") or ["script", "qc"]),
+                    "extra_body": dict(
+                        entry.get("extra_body")
+                        if entry.get("extra_body") is not None
+                        else {"chat_template_kwargs": {"enable_thinking": False}}
+                    ),
+                }
+            )
+            continue
+
+        if not base_url:
+            raise ValueError(f"LLM backend entry {entry.get('name', idx)!r} in {path} is missing `base_url`.")
+
+        api_key = str(entry.get("api_key") or "").strip()
+        api_key_env = str(entry.get("api_key_env") or "").strip()
+        if not api_key and api_key_env:
+            api_key = os.environ.get(api_key_env, "").strip()
+        if not api_key:
+            is_local_host = any(h in base_url.lower() for h in ("127.0.0.1", "localhost", "0.0.0.0"))
+            if is_local_host:
+                api_key = "EMPTY"
+            else:
+                hint = f"export {api_key_env}=..." if api_key_env else "export the referenced API key env var (e.g. export lan_api_key=...)"
+                raise ValueError(
+                    f"External LLM backend {entry.get('name', idx)!r} has an empty `api_key`. "
+                    f"Please set it in your environment before launching ({hint})."
+                )
+
+        cfg_dict = {
+            "name": str(entry.get("name") or f"external-llm-{idx + 1}"),
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": str(entry.get("model") or ""),
+            "max_concurrency": int(entry.get("max_concurrency", 24)),
+            "timeout_s": float(entry.get("timeout_s", 90.0)),
+            "temperature": float(entry.get("temperature", 0.8)),
+            "weight": weight,
+            "max_retries": int(entry.get("max_retries", 4)),
+            "rpm_limit": float(entry["rpm_limit"]) if entry.get("rpm_limit") is not None else None,
+            "supports_json_mode": bool(entry.get("supports_json_mode", True)),
+            "roles": list(entry.get("roles") or ["script", "qc"]),
+            "extra_body": dict(entry.get("extra_body") or {}),
+        }
+        if not cfg_dict["model"]:
+            raise ValueError(f"External LLM backend {cfg_dict['name']!r} in {path} is missing `model`.")
+        external.append(LLMEndpointConfig.model_validate(cfg_dict))
+
+    return external, local_specs
+
+
+def _build_llm_role_routers(
+    entries: list[tuple[TextLLMProvider, float, list[str]]],
+) -> tuple[WeightedRouter[TextLLMProvider], WeightedRouter[TextLLMProvider]]:
+    """Build (script_router, qc_router) from role-tagged LLM providers."""
+    script_entries = [(p, w) for p, w, roles in entries if "script" in roles] or [(p, w) for p, w, _ in entries]
+    qc_entries = [(p, w) for p, w, roles in entries if "qc" in roles] or [(p, w) for p, w, _ in entries]
+    return WeightedRouter(script_entries), WeightedRouter(qc_entries)
+
+
 async def run_async(args: argparse.Namespace) -> None:
     task_cfg: FullDuplexConfig = load_yaml_config(args.config, FullDuplexConfig)
     tts_gpus = [int(x.strip()) for x in args.tts_gpus.split(",") if x.strip()]
@@ -244,9 +384,12 @@ async def run_async(args: argparse.Namespace) -> None:
 
     supervisor: ElasticServiceSupervisor | None = None
     llm_router = None
+    qc_llm_router = None
+    all_llm_providers: list[TextLLMProvider] = []
     tts_router = None
     aligner: AlignerProvider = ProportionalAligner()
     monitor_task: asyncio.Task[None] | None = None
+    total_llm_concurrency = 0
 
     try:
         managed_tts_providers: dict[str, Qwen3TTSProvider] = {}
@@ -263,43 +406,154 @@ async def run_async(args: argparse.Namespace) -> None:
             if need_tts and not managed_backend_specs and not external_tts_cfgs:
                 raise ValueError(f"No enabled TTS backends found in {args.tts_backends_config}")
 
+        external_llm_cfgs: list[LLMEndpointConfig] = []
+        managed_local_llm_specs: list[dict[str, Any]] = []
+        default_llm_yaml = ROOT_DIR / "configs" / "llm_backends.example.yaml"
+        if args.llm_backends_config:
+            external_llm_cfgs, managed_local_llm_specs = load_llm_backends_yaml(
+                path=args.llm_backends_config,
+                default_local_model=args.llm_model,
+            )
+            if need_llm and not external_llm_cfgs and not managed_local_llm_specs:
+                raise ValueError(f"No enabled LLM backends found in {args.llm_backends_config}")
+        elif args.llm_base_url:
+            ext_key = ""
+            if args.llm_api_key_env:
+                ext_key = os.environ.get(args.llm_api_key_env, "").strip()
+                if not ext_key:
+                    raise ValueError(
+                        f"Environment variable {args.llm_api_key_env!r} is empty or unset. "
+                        f"Please run `export {args.llm_api_key_env}=...` before launching."
+                    )
+            else:
+                is_local_host = any(h in args.llm_base_url.lower() for h in ("127.0.0.1", "localhost", "0.0.0.0"))
+                if is_local_host:
+                    ext_key = "EMPTY"
+                else:
+                    raise ValueError(
+                        "When using --llm-base-url with a remote host, pass --llm-api-key-env <ENV_VAR> "
+                        "(e.g. --llm-api-key-env lan_api_key)."
+                    )
+            external_llm_cfgs.append(
+                LLMEndpointConfig(
+                    name=f"external-{args.llm_model.split('/')[-1]}",
+                    base_url=args.llm_base_url,
+                    api_key=ext_key,
+                    model=args.llm_model,
+                    max_concurrency=max(1, args.llm_concurrency),
+                    rpm_limit=args.llm_rpm_limit,
+                    temperature=0.8,
+                    weight=1.0,
+                    max_retries=5,
+                    roles=["script", "qc"],
+                )
+            )
+        elif need_llm and not args.llm_local and os.environ.get("lan_api_key", "").strip() and default_llm_yaml.exists():
+            logger.info(
+                "Detected `lan_api_key` in environment -> defaulting to external LLM config %s "
+                "(local vLLM skipped so all GPU VRAM goes to TTS; pass --llm-local to force local vLLM).",
+                default_llm_yaml.relative_to(ROOT_DIR),
+            )
+            external_llm_cfgs, managed_local_llm_specs = load_llm_backends_yaml(
+                path=default_llm_yaml,
+                default_local_model=args.llm_model,
+            )
+        elif need_llm:
+            managed_local_llm_specs.append(
+                {
+                    "name": "local-llm",
+                    "model_path": args.llm_model,
+                    "weight": 1.0,
+                    "temperature": 0.8,
+                    "timeout_s": 90.0,
+                    "max_retries": 3,
+                    "supports_json_mode": True,
+                    "roles": ["script", "qc"],
+                    "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+                }
+            )
+
         if args.mock:
-            llm_router = WeightedRouter([(MockTextLLM(), 1.0)])
+            mock_llm = MockTextLLM()
+            all_llm_providers.append(mock_llm)
+            llm_router = WeightedRouter([(mock_llm, 1.0)])
+            qc_llm_router = llm_router
             tts_router = WeightedRouter(
                 [(MockTTSProvider(sample_rate=task_cfg.acoustic.sample_rate, cache_dir=args.tts_cache_dir), 1.0)]
             )
         else:
+            need_managed_llm = need_llm and len(managed_local_llm_specs) > 0
             need_managed_tts = need_tts and (managed_backend_specs is None or len(managed_backend_specs) > 0)
-            supervisor = ElasticServiceSupervisor(
-                root_dir=ROOT_DIR,
-                llm_model=args.llm_model,
-                tts_model=args.tts_model,
-                tts_mode=args.tts_mode,
-                llm_gpu=args.llm_gpu,
-                tts_gpus=tts_gpus,
-                reserve_gb=args.reserve_gb,
-                worker_vram_gb=args.tts_worker_gb,
-                max_tts_per_gpu=args.max_tts_per_gpu,
-                max_total_tts=args.max_total_tts,
-                poll_interval_s=args.poll_interval,
-                vllm_bin=args.vllm_bin,
-                tts_python=args.tts_python,
-                llm_port=args.llm_port,
-                tts_base_port=args.tts_base_port,
-                startup_timeout_s=args.startup_timeout,
-                aligner_model=args.aligner_model,
-                aligner_gpu=args.aligner_gpu,
-                aligner_port=args.aligner_port,
-                aligner_python=args.aligner_python,
-                tts_batch_size=args.tts_batch_size,
-                tts_backends=managed_backend_specs if managed_backend_specs else None,
-                llm_max_gb=args.llm_max_gb,
-                llm_enforce_eager=True if args.llm_enforce_eager else None,
-                fast_start=not args.no_fast_start,
-            )
-            llm_plan, tts_urls = await supervisor.start_initial(need_llm=need_llm, need_tts=need_managed_tts)
 
-            if need_tts and supervisor.aligner_url:
+            llm_role_entries: list[tuple[TextLLMProvider, float, list[str]]] = []
+            external_llm_providers: list[OpenAICompatLLM] = []
+            if need_llm and external_llm_cfgs:
+                for ext_cfg in external_llm_cfgs:
+                    prov = OpenAICompatLLM(ext_cfg)
+                    external_llm_providers.append(prov)
+                    all_llm_providers.append(prov)
+                    llm_role_entries.append((prov, ext_cfg.weight, list(ext_cfg.roles)))
+                    total_llm_concurrency += ext_cfg.max_concurrency
+
+                if not args.llm_skip_probe:
+                    logger.info(
+                        "Probing %d external LLM endpoint(s) before launching local GPU services...",
+                        len(external_llm_providers),
+                    )
+                    probe_latencies = await asyncio.gather(*(p.probe() for p in external_llm_providers))
+                    for p, lat in zip(external_llm_providers, probe_latencies):
+                        logger.info(
+                            "External LLM [%s] probe OK in %.2fs (model=%s, concurrency=%d, rpm=%s)",
+                            p.name,
+                            lat,
+                            p.cfg.model,
+                            p.cfg.max_concurrency,
+                            p.cfg.rpm_limit or "unlimited",
+                        )
+
+            llm_plan = None
+            tts_urls: list[str] = []
+            if need_managed_llm or need_managed_tts:
+                local_llm_model = (
+                    managed_local_llm_specs[0]["model_path"] if managed_local_llm_specs else args.llm_model
+                )
+                supervisor = ElasticServiceSupervisor(
+                    root_dir=ROOT_DIR,
+                    llm_model=local_llm_model,
+                    tts_model=args.tts_model,
+                    tts_mode=args.tts_mode,
+                    llm_gpu=args.llm_gpu,
+                    tts_gpus=tts_gpus,
+                    reserve_gb=args.reserve_gb,
+                    worker_vram_gb=args.tts_worker_gb,
+                    max_tts_per_gpu=args.max_tts_per_gpu,
+                    max_total_tts=args.max_total_tts,
+                    poll_interval_s=args.poll_interval,
+                    vllm_bin=args.vllm_bin,
+                    tts_python=args.tts_python,
+                    llm_port=args.llm_port,
+                    tts_base_port=args.tts_base_port,
+                    startup_timeout_s=args.startup_timeout,
+                    aligner_model=args.aligner_model,
+                    aligner_gpu=args.aligner_gpu,
+                    aligner_port=args.aligner_port,
+                    aligner_python=args.aligner_python,
+                    tts_batch_size=args.tts_batch_size,
+                    tts_backends=managed_backend_specs if managed_backend_specs else None,
+                    llm_max_gb=args.llm_max_gb,
+                    llm_enforce_eager=True if args.llm_enforce_eager else None,
+                    fast_start=not args.no_fast_start,
+                )
+                llm_plan, tts_urls = await supervisor.start_initial(
+                    need_llm=need_managed_llm,
+                    need_tts=need_managed_tts,
+                )
+            else:
+                logger.info(
+                    "Running in 0-GPU local mode (external LLM only, no local TTS/vLLM services required)."
+                )
+
+            if need_tts and supervisor is not None and supervisor.aligner_url:
                 aligner = HTTPAlignerProvider(
                     AlignerConfig(
                         kind="http_aligner",
@@ -310,23 +564,52 @@ async def run_async(args: argparse.Namespace) -> None:
                 )
 
             if need_llm:
-                assert llm_plan is not None
-                llm_cfg = LLMEndpointConfig(
-                    name="local-llm",
-                    base_url=supervisor.llm_base_url,
-                    api_key="EMPTY",
-                    model=args.llm_model,
-                    max_concurrency=llm_plan.max_concurrency,
-                    temperature=0.8,
-                    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                if need_managed_llm:
+                    assert llm_plan is not None and supervisor is not None
+                    for spec in managed_local_llm_specs:
+                        local_cfg = LLMEndpointConfig(
+                            name=spec["name"],
+                            base_url=supervisor.llm_base_url,
+                            api_key="EMPTY",
+                            model=spec["model_path"],
+                            max_concurrency=llm_plan.max_concurrency,
+                            timeout_s=spec["timeout_s"],
+                            temperature=spec["temperature"],
+                            weight=spec["weight"],
+                            max_retries=spec["max_retries"],
+                            supports_json_mode=spec["supports_json_mode"],
+                            roles=spec["roles"],
+                            extra_body=spec["extra_body"],
+                        )
+                        local_prov = OpenAICompatLLM(local_cfg)
+                        all_llm_providers.append(local_prov)
+                        llm_role_entries.append((local_prov, local_cfg.weight, list(local_cfg.roles)))
+                        total_llm_concurrency += local_cfg.max_concurrency
+
+                llm_router, qc_llm_router = _build_llm_role_routers(llm_role_entries)
+                script_summary = ", ".join(
+                    f"{p.name}(w={w}, model={getattr(getattr(p, 'cfg', None), 'model', p.name)})"
+                    for p, w, roles in llm_role_entries
+                    if "script" in roles
                 )
-                llm_router = WeightedRouter([(OpenAICompatLLM(llm_cfg), 1.0)])
+                qc_summary = ", ".join(
+                    f"{p.name}(w={w}, model={getattr(getattr(p, 'cfg', None), 'model', p.name)})"
+                    for p, w, roles in llm_role_entries
+                    if "qc" in roles
+                )
+                logger.info("Active LLM pool [script]: %s", script_summary or "fallback")
+                if qc_summary != script_summary:
+                    logger.info("Active LLM pool [qc]: %s", qc_summary or "fallback")
             else:
-                llm_router = WeightedRouter([(MockTextLLM(), 1.0)])
+                mock_llm = MockTextLLM()
+                all_llm_providers.append(mock_llm)
+                llm_router = WeightedRouter([(mock_llm, 1.0)])
+                qc_llm_router = llm_router
 
             if need_tts:
                 router_entries: list[tuple[TTSProvider, float]] = []
                 if need_managed_tts:
+                    assert supervisor is not None
                     for spec in supervisor.tts_backends:
                         urls = supervisor.ready_urls_by_backend.get(spec.name, [])
                         if len(supervisor.tts_backends) == 1 and not urls:
@@ -369,7 +652,7 @@ async def run_async(args: argparse.Namespace) -> None:
                     [(MockTTSProvider(sample_rate=task_cfg.acoustic.sample_rate, cache_dir=args.tts_cache_dir), 1.0)]
                 )
 
-            if need_managed_tts and managed_tts_providers:
+            if need_managed_tts and managed_tts_providers and supervisor is not None:
                 monitor_task = asyncio.create_task(
                     supervisor.monitor_loop(tts_providers=managed_tts_providers, stop_event=stop_event)
                 )
@@ -377,14 +660,23 @@ async def run_async(args: argparse.Namespace) -> None:
         ctx = TaskContext(
             output_dir=Path(args.output_dir),
             llm_router=llm_router,
+            qc_llm_router=qc_llm_router,
             tts_router=tts_router,
             aligner=aligner,
             audio_llm=None,
         )
         task = FullDuplexTask(task_cfg)
         resume = not args.no_resume
-        # Feed enough concurrent tasks so elastic scale-up + micro-batching stay saturated
-        pipeline_concurrency = max(task_cfg.concurrency, args.max_total_tts * max(2, args.tts_batch_size // 2))
+        # Feed enough concurrent tasks so elastic scale-up + micro-batching (or external LLM API) stay saturated.
+        # In end-to-end `run` mode, Stage 1 (LLM prefetch) & Stage 4 (QC) run decoupled from Stage 2/3 (GPU TTS),
+        # keeping a deep script prefetch buffer so TTS GPUs run at 100% power regardless of external API latency.
+        if args.stage in ("scripts", "qc"):
+            pipeline_concurrency = max(task_cfg.concurrency, total_llm_concurrency)
+        else:
+            pipeline_concurrency = max(task_cfg.concurrency, args.max_total_tts * max(3, args.tts_batch_size // 2))
+        script_conc = max(16, min(max(total_llm_concurrency, args.llm_concurrency), pipeline_concurrency))
+        qc_conc = max(16, min(max(total_llm_concurrency, args.llm_concurrency), pipeline_concurrency))
+        script_buf_size = max(64, pipeline_concurrency * 2)
 
         target_num = 0 if args.continuous else args.num_samples
         if args.stage == "run":
@@ -396,6 +688,9 @@ async def run_async(args: argparse.Namespace) -> None:
                 stop_event=stop_event,
                 concurrency=pipeline_concurrency,
                 per_pattern=args.per_pattern,
+                script_concurrency=script_conc,
+                qc_concurrency=qc_conc,
+                script_buffer_size=script_buf_size,
             )
         elif args.stage == "scripts":
             coro = task.run_stage1_scripts(
@@ -455,16 +750,23 @@ async def run_async(args: argparse.Namespace) -> None:
         # Always shut down child GPU processes first (masked against extra Ctrl+C) so GPU VRAM is guaranteed freed
         if supervisor is not None:
             supervisor.shutdown_all()
-        for closer in (
-            llm_router.close_all() if llm_router is not None else None,
-            tts_router.close_all() if tts_router is not None else None,
-            aligner.close(),
-        ):
-            if closer is not None:
-                try:
-                    await closer
-                except BaseException:
-                    pass
+        for p in all_llm_providers:
+            if isinstance(p, OpenAICompatLLM) and p.stats.requests > 0:
+                logger.info("Final usage: %s", p.stats.summary(p.name))
+        seen_ids: set[int] = set()
+        closers: list[Any] = []
+        for p in all_llm_providers:
+            if id(p) not in seen_ids:
+                seen_ids.add(id(p))
+                closers.append(p.close())
+        if tts_router is not None:
+            closers.append(tts_router.close_all())
+        closers.append(aligner.close())
+        for closer in closers:
+            try:
+                await closer
+            except BaseException:
+                pass
 
 
 def main() -> None:

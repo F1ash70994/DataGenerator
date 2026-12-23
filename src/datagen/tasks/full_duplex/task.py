@@ -55,7 +55,7 @@ class FullDuplexTask(BaseTask):
             audio_llm=ctx.audio_llm,
             rng=qc_rng,
             base_dir=ctx.output_dir,
-            text_llm=ctx.llm_router.pick(rng=qc_rng) if self.cfg.qc.causal_llm_qc_enabled else None,
+            text_llm=ctx.effective_qc_llm_router.pick(rng=qc_rng) if self.cfg.qc.causal_llm_qc_enabled else None,
         )
         sample.qc = qc
         if not qc.passed:
@@ -82,32 +82,75 @@ class FullDuplexTask(BaseTask):
         stop_event: Optional[asyncio.Event] = None,
         concurrency: Optional[int] = None,
         per_pattern: Optional[int] = None,
+        script_concurrency: Optional[int] = None,
+        qc_concurrency: Optional[int] = None,
+        script_buffer_size: Optional[int] = None,
     ) -> RunStats:
-        runner = AsyncBatchRunner(concurrency=concurrency or self.cfg.concurrency)
-        if (per_pattern is None or per_pattern <= 0) and num_samples <= 0:
-            async def _cont_worker(sample_id: str, idx: int) -> dict[str, Any] | None:
-                return await self.generate_one(idx=idx, sample_id=sample_id, ctx=ctx)
+        render_conc = max(1, concurrency or self.cfg.concurrency)
+        s1_conc = max(1, script_concurrency or render_conc)
+        s3_conc = max(1, qc_concurrency or render_conc)
+        buf_size = max(render_conc * 2, script_buffer_size or (render_conc * 2))
 
-            return await runner.run_continuous(
-                id_prefix=id_prefix,
-                worker_fn=_cont_worker,
-                output_jsonl=ctx.output_dir / "dataset.jsonl",
-                resume=resume,
-                stop_event=stop_event,
-            )
+        renderer = self._make_renderer(ctx)
+        audio_dir = ctx.output_dir / "audio"
+        runner = AsyncBatchRunner(concurrency=render_conc)
 
-        items = self._build_plan_items(num_samples=num_samples, id_prefix=id_prefix, per_pattern=per_pattern)
-
-        async def _worker(sample_id: str, payload: tuple[int, Optional[DialoguePlan]]) -> dict[str, Any] | None:
+        async def _stage1_script(
+            sample_id: str,
+            payload: tuple[int, Optional[DialoguePlan]],
+        ) -> tuple[DialoguePlan, DialogueScript]:
             idx, plan = payload
-            return await self.generate_one(idx=idx, sample_id=sample_id, ctx=ctx, plan=plan)
+            chosen_plan = plan or sample_plan(idx=idx, sample_id=sample_id, cfg=self.cfg)
+            script = await generate_dialogue_script(plan=chosen_plan, llm_router=ctx.llm_router)
+            return chosen_plan, script
 
-        return await runner.run(
-            items=items,
-            worker_fn=_worker,
+        async def _stage2_render(
+            sample_id: str,
+            s1_out: tuple[DialoguePlan, DialogueScript],
+        ) -> tuple[DialoguePlan, DuplexSample]:
+            chosen_plan, script = s1_out
+            sample = await renderer.render_sample(script=script, audio_dir=audio_dir)
+            return chosen_plan, sample
+
+        async def _stage3_qc(
+            sample_id: str,
+            s2_out: tuple[DialoguePlan, DuplexSample],
+        ) -> dict[str, Any] | None:
+            chosen_plan, sample = s2_out
+            qc_rng = random.Random(chosen_plan.seed + 999)
+            qc = await evaluate_sample(
+                sample=sample,
+                qc_cfg=self.cfg.qc,
+                audio_llm=ctx.audio_llm,
+                rng=qc_rng,
+                base_dir=ctx.output_dir,
+                text_llm=ctx.effective_qc_llm_router.pick(rng=qc_rng) if self.cfg.qc.causal_llm_qc_enabled else None,
+            )
+            sample.qc = qc
+            if not qc.passed:
+                return None
+            return sample.model_dump(mode="json")
+
+        is_continuous = (per_pattern is None or per_pattern <= 0) and num_samples <= 0
+        items = None if is_continuous else self._build_plan_items(
+            num_samples=num_samples,
+            id_prefix=id_prefix,
+            per_pattern=per_pattern,
+        )
+        return await runner.run_staged_pipeline(
+            stage1_fn=_stage1_script,
+            stage2_fn=_stage2_render,
+            stage3_fn=_stage3_qc,
             output_jsonl=ctx.output_dir / "dataset.jsonl",
+            items=items,
+            id_prefix=id_prefix,
             resume=resume,
             stop_event=stop_event,
+            stage1_concurrency=s1_conc,
+            stage2_concurrency=render_conc,
+            stage3_concurrency=s3_conc,
+            script_buffer_size=buf_size,
+            qc_buffer_size=max(s3_conc * 2, 32),
         )
 
     async def run_stage1_scripts(
@@ -225,7 +268,7 @@ class FullDuplexTask(BaseTask):
                 audio_llm=ctx.audio_llm,
                 rng=qc_rng,
                 base_dir=audio_base,
-                text_llm=ctx.llm_router.pick(rng=qc_rng) if self.cfg.qc.causal_llm_qc_enabled else None,
+                text_llm=ctx.effective_qc_llm_router.pick(rng=qc_rng) if self.cfg.qc.causal_llm_qc_enabled else None,
             )
             sample.qc = qc
             if not qc.passed:

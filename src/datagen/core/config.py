@@ -8,7 +8,7 @@ from typing import Any, Literal, Optional
 import yaml
 from pydantic import BaseModel, Field
 
-_ENV_VAR_RE = re.compile(r"\$\{([A-Z0-9_]+)(?::-(.*?))?\}")
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 
 
 def _expand_env(obj: Any) -> Any:
@@ -39,6 +39,10 @@ class LLMEndpointConfig(BaseModel):
     timeout_s: float = 90.0
     temperature: float = 0.8
     weight: float = 1.0
+    max_retries: int = 4
+    rpm_limit: Optional[float] = None
+    supports_json_mode: bool = True
+    roles: list[Literal["script", "qc"]] = Field(default_factory=lambda: ["script", "qc"])
     extra_body: dict[str, Any] = Field(default_factory=dict)
 
 

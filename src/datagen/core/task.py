@@ -27,7 +27,12 @@ class TaskContext:
     tts_router: WeightedRouter[TTSProvider]
     aligner: AlignerProvider
     audio_llm: AudioLLMProvider | None = None
+    qc_llm_router: WeightedRouter[TextLLMProvider] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def effective_qc_llm_router(self) -> WeightedRouter[TextLLMProvider]:
+        return self.qc_llm_router or self.llm_router
 
 
 class BaseTask(ABC):
