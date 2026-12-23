@@ -555,6 +555,7 @@ def _collect_for_language(
     ideal_duration: float,
     min_dnsmos: float,
     allow_missing_dnsmos: bool,
+    excluded_speakers: Optional[set[str]] = None,
 ) -> list[EmiliaCandidate]:
     if target_count <= 0:
         return []
@@ -565,6 +566,7 @@ def _collect_for_language(
     shuffled = list(sources)
     rng.shuffle(shuffled)
     collected: dict[str, EmiliaCandidate] = {}
+    base_excluded = set(excluded_speakers or ())
 
     # Pass 1: Spread across many shards (cap per shard) for maximum speaker/recording diversity.
     # Pass 2: If fewer shards exist than needed, lift per-shard cap to meet `target_count`.
@@ -582,11 +584,12 @@ def _collect_for_language(
                 break
             need = target_count - len(collected)
             eff_cap = min(cap, need) if cap > 0 else need
+            skip_speakers = base_excluded | set(collected.keys())
             if layout == "tar":
                 found = _scan_tar_shard(
                     tar_path=src,
                     target_lang=lang,
-                    existing_speakers=set(collected.keys()),
+                    existing_speakers=skip_speakers,
                     max_new_speakers=eff_cap,
                     min_duration=min_duration,
                     max_duration=max_duration,
@@ -599,7 +602,7 @@ def _collect_for_language(
                     jsonl_path=src,
                     emilia_root=emilia_root,
                     target_lang=lang,
-                    existing_speakers=set(collected.keys()),
+                    existing_speakers=skip_speakers,
                     max_new_speakers=eff_cap,
                     min_duration=min_duration,
                     max_duration=max_duration,
@@ -611,7 +614,7 @@ def _collect_for_language(
                 found = _scan_unpacked_dir(
                     dir_path=src,
                     target_lang=lang,
-                    existing_speakers=set(collected.keys()),
+                    existing_speakers=skip_speakers,
                     max_new_speakers=eff_cap,
                     min_duration=min_duration,
                     max_duration=max_duration,
@@ -647,6 +650,34 @@ def _load_existing_assistants(path: Path) -> list[dict[str, Any]]:
     return kept
 
 
+def _load_jsonl_records(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except json.JSONDecodeError:
+                continue
+    return out
+
+
+def _max_voice_index(records: list[dict[str, Any]], prefix: str) -> int:
+    pat = re.compile(rf"^{re.escape(prefix)}_(\d+)$")
+    best = 0
+    for r in records:
+        m = pat.match(str(r.get("voice_id") or ""))
+        if m:
+            best = max(best, int(m.group(1)))
+    return best
+
+
 def build_voice_bank(
     emilia_root: Path,
     output_jsonl: Path,
@@ -661,6 +692,8 @@ def build_voice_bank(
     keep_assistants_from: Optional[Path] = None,
     assistants_per_lang: int = 5,
     verify_audio: bool = False,
+    top_up: bool = False,
+    exclude_speakers_from: Optional[Path] = None,
     seed: int = 42,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
@@ -675,14 +708,58 @@ def build_voice_bank(
         f"(ZH sources={len(sources_by_lang['zh'])}, EN sources={len(sources_by_lang['en'])})"
     )
 
-    assistants: list[dict[str, Any]] = []
-    if keep_assistants_from is not None:
-        assistants = _load_existing_assistants(keep_assistants_from)
-        print(f"[EmiliaVoiceBank] Kept {len(assistants)} existing assistant voice(s) from {keep_assistants_from}")
+    records: list[dict[str, Any]] = []
+    excluded_speakers: set[str] = set()
+    zh_user_start_idx = 1
+    en_user_start_idx = 1
+    zh_asst_start_idx = 1
+    en_asst_start_idx = 1
 
-    existing_asst_langs = {a.get("language") for a in assistants}
-    need_zh_asst = 0 if "zh" in existing_asst_langs else max(0, assistants_per_lang)
-    need_en_asst = 0 if "en" in existing_asst_langs else max(0, assistants_per_lang)
+    if top_up and output_jsonl.exists():
+        records = _load_jsonl_records(output_jsonl)
+        for r in records:
+            if r.get("speaker_id"):
+                excluded_speakers.add(str(r["speaker_id"]))
+        # Also automatically exclude any dropped/bad speakers found in sibling `.jsonl.bak` (or explicit exclude file)
+        bak_sources = [p for p in (exclude_speakers_from, output_jsonl.with_suffix(".jsonl.bak")) if p and p.exists()]
+        for bak_p in bak_sources:
+            for r in _load_jsonl_records(bak_p):
+                if r.get("speaker_id"):
+                    excluded_speakers.add(str(r["speaker_id"]))
+
+        cur_zh_user = sum(1 for r in records if r.get("language") == "zh" and r.get("role_hint") == "user")
+        cur_en_user = sum(1 for r in records if r.get("language") == "en" and r.get("role_hint") == "user")
+        cur_zh_asst = sum(1 for r in records if r.get("language") == "zh" and r.get("role_hint") == "assistant")
+        cur_en_asst = sum(1 for r in records if r.get("language") == "en" and r.get("role_hint") == "assistant")
+
+        need_zh_user = max(0, zh_count - cur_zh_user)
+        need_en_user = max(0, en_count - cur_en_user)
+        need_zh_asst = 0 if cur_zh_asst > 0 else max(0, assistants_per_lang)
+        need_en_asst = 0 if cur_en_asst > 0 else max(0, assistants_per_lang)
+
+        zh_user_start_idx = _max_voice_index(records, "emilia_zh_user") + 1
+        en_user_start_idx = _max_voice_index(records, "emilia_en_user") + 1
+        zh_asst_start_idx = _max_voice_index(records, "emilia_zh_asst") + 1
+        en_asst_start_idx = _max_voice_index(records, "emilia_en_asst") + 1
+
+        print(
+            f"[EmiliaVoiceBank] Top-up mode on {output_jsonl}: keeping {len(records)} existing voice(s) "
+            f"(zh_user={cur_zh_user}, en_user={cur_en_user}), excluding {len(excluded_speakers)} seen/dropped speaker(s), "
+            f"adding zh_user=+{need_zh_user}, en_user=+{need_en_user}"
+        )
+    else:
+        if keep_assistants_from is not None:
+            records = _load_existing_assistants(keep_assistants_from)
+            print(f"[EmiliaVoiceBank] Kept {len(records)} existing assistant voice(s) from {keep_assistants_from}")
+        if exclude_speakers_from is not None and exclude_speakers_from.exists():
+            for r in _load_jsonl_records(exclude_speakers_from):
+                if r.get("speaker_id"):
+                    excluded_speakers.add(str(r["speaker_id"]))
+        existing_asst_langs = {a.get("language") for a in records}
+        need_zh_asst = 0 if "zh" in existing_asst_langs else max(0, assistants_per_lang)
+        need_en_asst = 0 if "en" in existing_asst_langs else max(0, assistants_per_lang)
+        need_zh_user = zh_count
+        need_en_user = en_count
 
     def _filter_verified(cands: list[EmiliaCandidate], target: int, label: str) -> list[EmiliaCandidate]:
         if not verify_audio:
@@ -702,9 +779,12 @@ def build_voice_bank(
         return kept
 
     oversample = 1.25 if verify_audio else 1.0
+    zh_target_total = need_zh_user + need_zh_asst
+    en_target_total = need_en_user + need_en_asst
+
     zh_cands = _collect_for_language(
         lang="zh",
-        target_count=int(math.ceil((zh_count + need_zh_asst) * oversample)),
+        target_count=int(math.ceil(zh_target_total * oversample)) if zh_target_total > 0 else 0,
         layout=layout,
         sources=sources_by_lang["zh"],
         emilia_root=emilia_root,
@@ -715,10 +795,11 @@ def build_voice_bank(
         ideal_duration=ideal_duration,
         min_dnsmos=min_dnsmos,
         allow_missing_dnsmos=allow_missing_dnsmos,
+        excluded_speakers=excluded_speakers,
     )
     en_cands = _collect_for_language(
         lang="en",
-        target_count=int(math.ceil((en_count + need_en_asst) * oversample)),
+        target_count=int(math.ceil(en_target_total * oversample)) if en_target_total > 0 else 0,
         layout=layout,
         sources=sources_by_lang["en"],
         emilia_root=emilia_root,
@@ -729,11 +810,10 @@ def build_voice_bank(
         ideal_duration=ideal_duration,
         min_dnsmos=min_dnsmos,
         allow_missing_dnsmos=allow_missing_dnsmos,
+        excluded_speakers=excluded_speakers,
     )
-    zh_cands = _filter_verified(zh_cands, zh_count + need_zh_asst, "ZH")
-    en_cands = _filter_verified(en_cands, en_count + need_en_asst, "EN")
-
-    records: list[dict[str, Any]] = list(assistants)
+    zh_cands = _filter_verified(zh_cands, zh_target_total, "ZH")
+    en_cands = _filter_verified(en_cands, en_target_total, "EN")
 
     def _to_record(cand: EmiliaCandidate, idx: int, role: Literal["user", "assistant"]) -> dict[str, Any]:
         prefix = f"emilia_{cand.language}_{'asst' if role == 'assistant' else 'user'}"
@@ -756,35 +836,44 @@ def build_voice_bank(
             rec["dnsmos"] = cand.dnsmos
         return rec
 
-    for i, c in enumerate(zh_cands[:need_zh_asst], start=1):
-        records.append(_to_record(c, i, "assistant"))
-    for i, c in enumerate(zh_cands[need_zh_asst : need_zh_asst + zh_count], start=1):
-        records.append(_to_record(c, i, "user"))
+    for offset_i, c in enumerate(zh_cands[:need_zh_asst]):
+        records.append(_to_record(c, zh_asst_start_idx + offset_i, "assistant"))
+    for offset_i, c in enumerate(zh_cands[need_zh_asst : need_zh_asst + need_zh_user]):
+        records.append(_to_record(c, zh_user_start_idx + offset_i, "user"))
 
-    for i, c in enumerate(en_cands[:need_en_asst], start=1):
-        records.append(_to_record(c, i, "assistant"))
-    for i, c in enumerate(en_cands[need_en_asst : need_en_asst + en_count], start=1):
-        records.append(_to_record(c, i, "user"))
+    for offset_i, c in enumerate(en_cands[:need_en_asst]):
+        records.append(_to_record(c, en_asst_start_idx + offset_i, "assistant"))
+    for offset_i, c in enumerate(en_cands[need_en_asst : need_en_asst + need_en_user]):
+        records.append(_to_record(c, en_user_start_idx + offset_i, "user"))
 
     output_jsonl.parent.mkdir(parents=True, exist_ok=True)
     with output_jsonl.open("w", encoding="utf-8") as f:
         for rec in records:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    all_emilia = zh_cands + en_cands
-    durs = [c.duration_s for c in all_emilia]
-    mos_vals = [c.dnsmos for c in all_emilia if c.dnsmos is not None]
+    emilia_recs = [r for r in records if r.get("source") == "emilia"]
+    durs = [float(r["duration_s"]) for r in emilia_recs if r.get("duration_s") is not None]
+    mos_vals = [float(r["dnsmos"]) for r in emilia_recs if r.get("dnsmos") is not None]
+    storage_modes = sorted(
+        {
+            "tar_uri" if str(r.get("ref_audio_path") or "").startswith("tar://") else "direct_path"
+            for r in emilia_recs
+        }
+    )
     stats: dict[str, Any] = {
         "output_jsonl": str(output_jsonl),
         "emilia_root": str(emilia_root),
         "detected_layout": layout,
-        "zero_copy_storage_modes": sorted({c.storage_mode for c in all_emilia}),
+        "zero_copy_storage_modes": storage_modes,
+        "top_up_mode": bool(top_up),
+        "added_zh_user": len(zh_cands[need_zh_asst : need_zh_asst + need_zh_user]),
+        "added_en_user": len(en_cands[need_en_asst : need_en_asst + need_en_user]),
         "total_voices": len(records),
         "zh_assistant": sum(1 for r in records if r["language"] == "zh" and r["role_hint"] == "assistant"),
         "zh_user": sum(1 for r in records if r["language"] == "zh" and r["role_hint"] == "user"),
         "en_assistant": sum(1 for r in records if r["language"] == "en" and r["role_hint"] == "assistant"),
         "en_user": sum(1 for r in records if r["language"] == "en" and r["role_hint"] == "user"),
-        "unique_emilia_speakers": len({c.speaker_id for c in all_emilia}),
+        "unique_emilia_speakers": len({r["speaker_id"] for r in emilia_recs if r.get("speaker_id")}),
         "duration_s_min": min(durs) if durs else None,
         "duration_s_median": round(statistics.median(durs), 3) if durs else None,
         "duration_s_max": max(durs) if durs else None,
@@ -836,10 +925,21 @@ def main() -> None:
         default=5,
         help="Fallback assistant voices per language promoted from top-DNSMOS Emilia clips if none kept",
     )
+    p.add_argument(
+        "--top-up",
+        action="store_true",
+        help="Incrementally replenish an existing --output-jsonl up to --zh-count / --en-count while preserving all existing voice_ids and excluding previously dropped speakers from .jsonl.bak",
+    )
+    p.add_argument(
+        "--exclude-speakers-from",
+        default=None,
+        help="Optional JSONL whose speaker_ids will never be sampled",
+    )
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
 
     keep_path = Path(args.keep_assistants_from) if args.keep_assistants_from else None
+    excl_path = Path(args.exclude_speakers_from) if args.exclude_speakers_from else None
     build_voice_bank(
         emilia_root=Path(args.emilia_root),
         output_jsonl=Path(args.output_jsonl),
@@ -854,6 +954,8 @@ def main() -> None:
         keep_assistants_from=keep_path,
         assistants_per_lang=args.assistants_per_lang,
         verify_audio=not args.no_verify_audio,
+        top_up=args.top_up,
+        exclude_speakers_from=excl_path,
         seed=args.seed,
     )
 

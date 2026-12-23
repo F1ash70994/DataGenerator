@@ -1051,6 +1051,47 @@ class TestFullDuplexPipeline(unittest.TestCase):
             self.assertEqual(len(vb2.voices), 1)
             self.assertEqual(vb2.voices[0].ref_audio_path, str(mp3_p.resolve()))
 
+            # --- Case 3: Incremental --top-up preserves existing IDs and excludes dropped speakers from .jsonl.bak ---
+            # Add a second clean speaker S011 and a third speaker S012; mark S012 as previously dropped in .bak
+            for spk, text in (
+                ("ZH_B00001_S011", "下周三上午十点的产品评审会议请各位同事准时参加讨论。"),
+                ("ZH_B00001_S012", "周末我想去附近山里露营看星星，提前查一下当地气温情况。"),
+            ):
+                p_mp3 = zh_dir / f"{spk}_W001.mp3"
+                p_mp3.write_bytes(f"BYTES_{spk}".encode("utf-8"))
+                (zh_dir / f"{spk}_W001.json").write_text(
+                    json.dumps(
+                        {
+                            "id": f"{spk}_W001",
+                            "speaker": spk,
+                            "language": "zh",
+                            "duration": 5.0,
+                            "dnsmos": 3.6,
+                            "text": text,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+            out_jsonl.with_suffix(".jsonl.bak").write_text(
+                json.dumps({"voice_id": "emilia_zh_user_0002", "speaker_id": "ZH_B00001_S012"}) + "\n",
+                encoding="utf-8",
+            )
+            stats3 = build_voice_bank(
+                emilia_root=root,
+                output_jsonl=out_jsonl,
+                zh_count=2,
+                en_count=0,
+                assistants_per_lang=0,
+                top_up=True,
+            )
+            self.assertTrue(stats3["top_up_mode"])
+            self.assertEqual(stats3["added_zh_user"], 1)
+            self.assertEqual(stats3["zh_user"], 2)
+            vb3 = VoiceBank.from_jsonl(out_jsonl)
+            self.assertEqual([v.voice_id for v in vb3.voices], ["emilia_zh_user_0001", "emilia_zh_user_0002"])
+            self.assertEqual([v.speaker_id for v in vb3.voices], ["ZH_B00001_S010", "ZH_B00001_S011"])
+
     def test_tts_hallucination_retry_and_qc_rejection_guardrails(self) -> None:
         from datagen.core.schema import VoiceProfile
         from datagen.providers.base import AudioBuffer, TTSProvider, WeightedRouter
