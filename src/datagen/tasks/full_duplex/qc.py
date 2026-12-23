@@ -12,6 +12,7 @@ from datagen.audio.ops import load_wav, rms_dbfs
 from datagen.core.config import QCParams
 from datagen.core.schema import DuplexSample, QCResult
 from datagen.providers.base import AudioLLMProvider
+from datagen.providers.tts import check_tts_duration_anomaly
 
 logger = logging.getLogger(__name__)
 
@@ -67,13 +68,21 @@ async def evaluate_sample(
     if asst_rms < qc_cfg.min_speech_rms_dbfs:
         reasons.append(f"assistant_channel_too_quiet:{asst_rms:.1f}dBFS")
 
-    # Sanity check interrupted events: anchor must precede actual assistant stop
+    # Sanity check interrupted events & detect AR TTS hallucination / babbling loops per turn
     for ev in sample.events:
         if ev.interrupted and ev.interrupt_anchor_ms is not None:
             if ev.end_ms < ev.interrupt_anchor_ms:
                 reasons.append(f"invalid_barge_in_timing:turn_{ev.turn_id}")
             if not ev.actual_spoken_text.strip():
                 reasons.append(f"empty_truncated_text:turn_{ev.turn_id}")
+
+        if ev.track in ("user", "assistant", "bystander") and ev.actual_spoken_text.strip():
+            ev_dur_ms = max(0, ev.end_ms - ev.start_ms)
+            anomaly = check_tts_duration_anomaly(ev_dur_ms, ev.actual_spoken_text)
+            if anomaly is not None:
+                if ev.interrupted and anomaly.startswith("too_short"):
+                    continue
+                reasons.append(f"tts_duration_anomaly:{ev.track}:turn_{ev.turn_id}:{anomaly}")
 
     audio_llm_score: float | None = None
     audio_llm_notes: str | None = None

@@ -745,7 +745,7 @@ class TestFullDuplexPipeline(unittest.TestCase):
                         "cache_variant": cache_variant,
                     }
                 )
-                return AudioBuffer(samples=np.full(4000, 0.1, dtype=np.float32), sample_rate=16000)
+                return AudioBuffer(samples=np.full(max(4000, len(text) * 2400), 0.1, dtype=np.float32), sample_rate=16000)
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as td:
@@ -1050,6 +1050,87 @@ class TestFullDuplexPipeline(unittest.TestCase):
             vb2 = VoiceBank.from_jsonl(out_jsonl)
             self.assertEqual(len(vb2.voices), 1)
             self.assertEqual(vb2.voices[0].ref_audio_path, str(mp3_p.resolve()))
+
+    def test_tts_hallucination_retry_and_qc_rejection_guardrails(self) -> None:
+        from datagen.core.schema import VoiceProfile
+        from datagen.providers.base import AudioBuffer, TTSProvider, WeightedRouter
+        from datagen.providers.tts import check_tts_duration_anomaly
+
+        # 1) Exact real failure cases from prod_v2 must be flagged
+        self.assertIsNotNone(check_tts_duration_anomaly(22860, "嗯...今天下班好累啊，能给我讲讲明天的天气预报吗？"))
+        self.assertIsNotNone(check_tts_duration_anomaly(7330, "停一下不用念了"))
+        self.assertIsNotNone(check_tts_duration_anomaly(48710, "超支的部分需要提供详细的说明，包括超出部分原因。"))
+        # Normal speech and long digit readouts must pass cleanly
+        self.assertIsNone(check_tts_duration_anomaly(4500, "嗯...今天下班好累啊，能给我讲讲明天的天气预报吗？"))
+        self.assertIsNone(check_tts_duration_anomaly(1800, "停一下不用念了"))
+        self.assertIsNone(check_tts_duration_anomaly(6500, "单号是123456789，收件人叫李明。"))
+
+        # 2) Renderer auto-retries on hallucinated clip (bypassing cache) and QC rejects persistent hallucinations
+        attempt_log: list[tuple[str, bool]] = []
+
+        class _FlakyBabblingTTS(TTSProvider):
+            name = "flaky-tts"
+
+            def __init__(self, always_babble: bool = False) -> None:
+                self.always_babble = always_babble
+                self.counts: dict[str, int] = {}
+
+            async def synthesize(
+                self,
+                text: str,
+                voice: VoiceProfile,
+                language: str = "zh",
+                style_instruct: str | None = None,
+                seed: int | None = None,
+                use_cache: bool = True,
+                cache_variant: int | None = None,
+            ) -> AudioBuffer:
+                self.counts[text] = self.counts.get(text, 0) + 1
+                attempt_log.append((text, use_cache))
+                if self.always_babble or self.counts[text] == 1:
+                    # Emit a 22-second babbling loop
+                    return AudioBuffer(samples=np.full(16000 * 22, 0.1, dtype=np.float32), sample_rate=16000)
+                return AudioBuffer(samples=np.full(16000 * 2, 0.1, dtype=np.float32), sample_rate=16000)
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                tmpdir = Path(td)
+                cfg = FullDuplexConfig()
+                ctx = self._make_ctx(tmpdir)
+                plan = DialoguePlan(
+                    sample_id="hal_01",
+                    seed=77,
+                    language="zh",
+                    pattern="low_latency_turn",
+                    scenario="test",
+                    user_persona="u",
+                    assistant_persona="a",
+                    planned_events=PATTERN_EVENTS["low_latency_turn"],
+                )
+                script = await generate_dialogue_script(plan, ctx.llm_router)
+
+                # Case A: Transient hallucination on attempt 1 -> auto-recovered on attempt 2 with use_cache=False
+                flaky = _FlakyBabblingTTS(always_babble=False)
+                renderer_ok = FullDuplexRenderer(
+                    cfg=cfg, tts_router=WeightedRouter([(flaky, 1.0)]), aligner=ctx.aligner, voice_bank=VoiceBank.from_jsonl(None)
+                )
+                sample_ok = await renderer_ok.render_sample(script, tmpdir / "audio_ok")
+                qc_ok = await evaluate_sample(sample_ok, cfg.qc, base_dir=tmpdir)
+                self.assertTrue(qc_ok.passed, f"Recovered sample should pass QC: {qc_ok.reasons}")
+                # Retry calls must have forced use_cache=False
+                self.assertTrue(any(uc is False for _, uc in attempt_log))
+
+                # Case B: Persistent hallucination (bad ref voice) -> QC MUST reject sample
+                broken = _FlakyBabblingTTS(always_babble=True)
+                renderer_bad = FullDuplexRenderer(
+                    cfg=cfg, tts_router=WeightedRouter([(broken, 1.0)]), aligner=ctx.aligner, voice_bank=VoiceBank.from_jsonl(None)
+                )
+                sample_bad = await renderer_bad.render_sample(script, tmpdir / "audio_bad")
+                qc_bad = await evaluate_sample(sample_bad, cfg.qc, base_dir=tmpdir)
+                self.assertFalse(qc_bad.passed)
+                self.assertTrue(any(r.startswith("tts_duration_anomaly:") for r in qc_bad.reasons))
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

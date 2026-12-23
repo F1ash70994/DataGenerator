@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,9 @@ from datagen.providers.aligner import (
     snap_cutoff_to_word_boundary,
 )
 from datagen.providers.base import AlignerProvider, AudioBuffer, TTSProvider, WeightedRouter
+from datagen.providers.tts import check_tts_duration_anomaly
 
+logger = logging.getLogger(__name__)
 _BARGE_IN_TYPES = {"barge_in_correction", "barge_in_pivot", "barge_in_stop"}
 
 _DEFAULT_VOICES = [
@@ -157,21 +160,45 @@ class FullDuplexRenderer:
         provider: TTSProvider | None = None,
         use_cache: bool = True,
         cache_variant: int | None = None,
+        max_hallucination_retries: int = 2,
     ) -> tuple[AudioBuffer, str]:
         chosen_provider = provider or self._pick_provider_for_voice(voice=voice, rng=rng)
-        raw = await chosen_provider.synthesize(
-            text=text,
-            voice=voice,
-            language=language,
-            style_instruct=style_instruct,
-            use_cache=use_cache,
-            cache_variant=cache_variant,
-        )
         sr = self.cfg.acoustic.sample_rate
-        wav = resample(raw.samples, raw.sample_rate, sr)
-        wav = trim_silence(wav, sr, threshold=0.006, pad_ms=25)
-        wav = normalize_rms(wav, target_dbfs=self.cfg.acoustic.speech_target_dbfs)
-        return AudioBuffer(samples=wav, sample_rate=sr), chosen_provider.name
+        last_buf: AudioBuffer | None = None
+
+        for attempt in range(max_hallucination_retries + 1):
+            # On retry after a hallucinated clip, always bypass disk cache so a poisoned cached clip is not replayed
+            eff_use_cache = use_cache if attempt == 0 else False
+            raw = await chosen_provider.synthesize(
+                text=text,
+                voice=voice,
+                language=language,
+                style_instruct=style_instruct,
+                use_cache=eff_use_cache,
+                cache_variant=cache_variant if eff_use_cache else None,
+            )
+            wav = resample(raw.samples, raw.sample_rate, sr)
+            wav = trim_silence(wav, sr, threshold=0.006, pad_ms=25)
+            wav = normalize_rms(wav, target_dbfs=self.cfg.acoustic.speech_target_dbfs)
+            buf = AudioBuffer(samples=wav, sample_rate=sr)
+            last_buf = buf
+
+            anomaly = check_tts_duration_anomaly(buf.duration_ms, text)
+            if anomaly is None:
+                return buf, chosen_provider.name
+
+            logger.warning(
+                "TTS duration anomaly on attempt %d/%d [%s/%s] %s: %r",
+                attempt + 1,
+                max_hallucination_retries + 1,
+                chosen_provider.name,
+                voice.voice_id,
+                anomaly,
+                text[:32],
+            )
+
+        assert last_buf is not None
+        return last_buf, chosen_provider.name
 
     async def render_sample(
         self,

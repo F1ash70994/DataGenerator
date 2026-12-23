@@ -5,6 +5,7 @@ import base64
 import hashlib
 import logging
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,44 @@ from datagen.core.schema import VoiceProfile
 from datagen.providers.base import AudioBuffer, TTSProvider
 
 logger = logging.getLogger(__name__)
+
+_CJK_UNIT_RE = re.compile(r"[\u4e00-\u9fff]")
+_EN_WORD_UNIT_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
+_DIGIT_UNIT_RE = re.compile(r"[0-9]")
+
+
+def estimate_spoken_units(text: str) -> float:
+    """Estimate spoken syllable/word units across ZH chars, EN words, and individual spoken digits."""
+    n_cjk = len(_CJK_UNIT_RE.findall(text))
+    n_en = len(_EN_WORD_UNIT_RE.findall(text))
+    n_digits = len(_DIGIT_UNIT_RE.findall(text))
+    return max(1.0, n_cjk * 1.0 + n_en * 1.6 + n_digits * 1.1)
+
+
+def check_tts_duration_anomaly(duration_ms: int, text: str) -> str | None:
+    """Detect AR TTS hallucination / babbling loops (way too long) or dropped speech (way too short).
+
+    Returns a short diagnostic reason string if anomalous, else None.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return None
+    dur_s = duration_ms / 1000.0
+    units = estimate_spoken_units(stripped)
+
+    # Upper bound catches EOS-collapse / infinite babbling loops (e.g. 20 chars -> 22.8s, 6 chars -> 7.3s)
+    # while comfortably allowing slow/tired speech and long digit strings.
+    max_allowed_s = max(4.2, units * 0.58 + 2.6)
+    if dur_s > max_allowed_s:
+        return f"too_long({dur_s:.2f}s>{max_allowed_s:.2f}s,units={units:.1f})"
+
+    # Lower bound catches dropped/truncated synthesis on substantial sentences
+    if units >= 10.0:
+        min_allowed_s = max(0.55, units * 0.065)
+        if dur_s < min_allowed_s:
+            return f"too_short({dur_s:.2f}s<{min_allowed_s:.2f}s,units={units:.1f})"
+
+    return None
 
 
 class _TTSDiskCache:
@@ -320,7 +359,18 @@ class Qwen3TTSProvider(TTSProvider):
                         seed=seed,
                     )
                 if use_cache:
-                    self._cache.put(cache_key, audio)
+                    # Never poison disk cache with AR TTS hallucination / babbling-loop audio
+                    anomaly = check_tts_duration_anomaly(audio.duration_ms, text)
+                    if anomaly is None:
+                        self._cache.put(cache_key, audio)
+                    else:
+                        logger.warning(
+                            "Skipping TTS cache write for anomalous clip [%s/%s] %s: %r",
+                            self.name,
+                            voice.voice_id,
+                            anomaly,
+                            text[:32],
+                        )
                 return audio
             except Exception as exc:
                 last_err = exc

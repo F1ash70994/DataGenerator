@@ -28,7 +28,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import math
 import os
 import random
 import re
@@ -37,7 +39,7 @@ import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 _AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".m4a"}
 _BAD_TEXT_RE = re.compile(
@@ -158,12 +160,13 @@ def _validate_and_score_candidate(
         cjk_chars = _CJK_RE.findall(text)
         n_cjk = len(cjk_chars)
         non_space = len(re.sub(r"[\s，。！？、；：,.!?\"'“”‘’\-—…]+", "", text))
-        if n_cjk < 10 or n_cjk > 42:
+        if n_cjk < 12 or n_cjk > 42:
             return None
-        if non_space == 0 or (n_cjk / non_space) < 0.70:
+        if non_space == 0 or (n_cjk / non_space) < 0.78:
             return None
+        # Reject unnaturally slow/mumbled or misaligned Whisper transcriptions (e.g. 12 chars over 5s)
         rate = n_cjk / duration
-        if not (2.0 <= rate <= 7.5):
+        if not (2.8 <= rate <= 6.8):
             return None
     else:
         words = _EN_WORD_RE.findall(text)
@@ -172,10 +175,10 @@ def _validate_and_score_candidate(
         non_space = len(re.sub(r"[\s,.!?;:'\"\-—…]+", "", text))
         if n_words < 8 or n_words > 34:
             return None
-        if non_space == 0 or (alpha_chars / non_space) < 0.75:
+        if non_space == 0 or (alpha_chars / non_space) < 0.78:
             return None
         rate = n_words / duration
-        if not (1.2 <= rate <= 5.0):
+        if not (1.5 <= rate <= 4.8):
             return None
 
     clip_id = str(meta.get("id") or fallback_clip_id).strip()
@@ -202,6 +205,69 @@ def _validate_and_score_candidate(
         storage_mode=storage_mode,
         score=score,
     )
+
+
+def verify_ref_audio_waveform(ref_audio_path: str, expected_duration_s: float) -> tuple[bool, str]:
+    """Decode a reference clip (direct path or O(1) `tar://` URI) and reject corrupt/silent/clipping audio."""
+    try:
+        import numpy as np
+        import soundfile as sf
+    except ImportError:
+        return True, "soundfile_unavailable_skipped"
+
+    try:
+        if ref_audio_path.startswith("tar://"):
+            parsed = urlparse(ref_audio_path)
+            tar_path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
+            if "offset" in qs and "size" in qs:
+                with open(tar_path, "rb") as fp:
+                    fp.seek(int(qs["offset"][0]))
+                    raw_bytes = fp.read(int(qs["size"][0]))
+            elif "member" in qs:
+                with tarfile.open(tar_path, "r:*") as tf:
+                    fobj = tf.extractfile(unquote(qs["member"][0]))
+                    if fobj is None:
+                        return False, "tar_member_missing"
+                    raw_bytes = fobj.read()
+            else:
+                return False, "invalid_tar_uri"
+            wav, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=False)
+        else:
+            wav, sr = sf.read(ref_audio_path, dtype="float32", always_2d=False)
+    except Exception as exc:
+        return False, f"decode_error:{exc.__class__.__name__}"
+
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr.mean(axis=1)
+    if arr.size == 0 or sr <= 0:
+        return False, "empty_audio"
+
+    actual_dur = len(arr) / float(sr)
+    if abs(actual_dur - expected_duration_s) > 1.2:
+        return False, f"duration_mismatch({actual_dur:.2f}s!={expected_duration_s:.2f}s)"
+
+    peak = float(np.max(np.abs(arr)))
+    if peak >= 0.998:
+        return False, f"clipping({peak:.3f})"
+
+    rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
+    rms_db = 20.0 * math.log10(max(rms, 1e-8))
+    if rms_db < -36.0 or rms_db > -6.0:
+        return False, f"bad_rms({rms_db:.1f}dBFS)"
+
+    # Active speech ratio across 20ms frames (reject mostly-silent or bursty-noise clips)
+    frame_len = max(1, int(sr * 0.02))
+    n_frames = len(arr) // frame_len
+    if n_frames > 0:
+        frames = arr[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+        active_ratio = float(np.mean(frame_rms >= 0.008))
+        if active_ratio < 0.50:
+            return False, f"low_speech_ratio({active_ratio:.2f})"
+
+    return True, "ok"
 
 
 def build_tar_uri(tar_path: Path, offset: int, size: int, ext: str, member: str) -> str:
@@ -589,11 +655,12 @@ def build_voice_bank(
     min_duration: float = 3.5,
     max_duration: float = 8.5,
     ideal_duration: float = 5.5,
-    min_dnsmos: float = 3.2,
+    min_dnsmos: float = 3.35,
     allow_missing_dnsmos: bool = False,
     max_speakers_per_shard: int = 15,
     keep_assistants_from: Optional[Path] = None,
     assistants_per_lang: int = 5,
+    verify_audio: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
@@ -617,9 +684,27 @@ def build_voice_bank(
     need_zh_asst = 0 if "zh" in existing_asst_langs else max(0, assistants_per_lang)
     need_en_asst = 0 if "en" in existing_asst_langs else max(0, assistants_per_lang)
 
+    def _filter_verified(cands: list[EmiliaCandidate], target: int, label: str) -> list[EmiliaCandidate]:
+        if not verify_audio:
+            return cands[:target]
+        kept: list[EmiliaCandidate] = []
+        rejected = 0
+        for c in cands:
+            if len(kept) >= target:
+                break
+            ok, _reason = verify_ref_audio_waveform(c.ref_audio_path, c.duration_s)
+            if ok:
+                kept.append(c)
+            else:
+                rejected += 1
+        if rejected:
+            print(f"  [{label}] Audio waveform verification rejected {rejected} corrupt/noisy/silent clip(s).")
+        return kept
+
+    oversample = 1.25 if verify_audio else 1.0
     zh_cands = _collect_for_language(
         lang="zh",
-        target_count=zh_count + need_zh_asst,
+        target_count=int(math.ceil((zh_count + need_zh_asst) * oversample)),
         layout=layout,
         sources=sources_by_lang["zh"],
         emilia_root=emilia_root,
@@ -633,7 +718,7 @@ def build_voice_bank(
     )
     en_cands = _collect_for_language(
         lang="en",
-        target_count=en_count + need_en_asst,
+        target_count=int(math.ceil((en_count + need_en_asst) * oversample)),
         layout=layout,
         sources=sources_by_lang["en"],
         emilia_root=emilia_root,
@@ -645,6 +730,8 @@ def build_voice_bank(
         min_dnsmos=min_dnsmos,
         allow_missing_dnsmos=allow_missing_dnsmos,
     )
+    zh_cands = _filter_verified(zh_cands, zh_count + need_zh_asst, "ZH")
+    en_cands = _filter_verified(en_cands, en_count + need_en_asst, "EN")
 
     records: list[dict[str, Any]] = list(assistants)
 
@@ -721,7 +808,12 @@ def main() -> None:
     p.add_argument("--min-duration", type=float, default=3.5, help="Min reference clip duration in seconds (default 3.5)")
     p.add_argument("--max-duration", type=float, default=8.5, help="Max reference clip duration in seconds (default 8.5)")
     p.add_argument("--ideal-duration", type=float, default=5.5, help="Preferred reference clip duration in seconds")
-    p.add_argument("--min-dnsmos", type=float, default=3.2, help="Min Emilia DNSMOS quality score (default 3.2)")
+    p.add_argument("--min-dnsmos", type=float, default=3.35, help="Min Emilia DNSMOS quality score (default 3.35)")
+    p.add_argument(
+        "--no-verify-audio",
+        action="store_true",
+        help="Skip waveform-level decode/RMS/clipping/speech-ratio verification (enabled by default)",
+    )
     p.add_argument(
         "--allow-missing-dnsmos",
         action="store_true",
@@ -761,6 +853,7 @@ def main() -> None:
         max_speakers_per_shard=args.max_speakers_per_shard,
         keep_assistants_from=keep_path,
         assistants_per_lang=args.assistants_per_lang,
+        verify_audio=not args.no_verify_audio,
         seed=args.seed,
     )
 
