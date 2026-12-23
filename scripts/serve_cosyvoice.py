@@ -205,6 +205,17 @@ def _patch_modelscope_offline_cache() -> None:
         if local_dir is not None:
             print(f"[serve_cosyvoice] Using local modelscope cache for {mid!r}: {local_dir}", flush=True)
             return str(local_dir)
+        # Never stall 3-5 minutes downloading 30+ unused wetext languages (ar/de/es/fr/hu/...)
+        # and hitting ModelScope HTTP 403 retries on every worker startup.
+        if mid.strip("/").endswith("wetext") and os.environ.get("COSYVOICE_DOWNLOAD_WETEXT", "0") != "1":
+            print(
+                "[serve_cosyvoice] Local wetext cache lacks zh/; skipping online ModelScope download "
+                "(set COSYVOICE_DOWNLOAD_WETEXT=1 to download zh/en only).",
+                flush=True,
+            )
+            raise RuntimeError("Skipped online wetext ModelScope download in offline worker mode.")
+        if mid.strip("/").endswith("wetext") and "allow_patterns" not in kwargs:
+            kwargs["allow_patterns"] = ["zh/*", "en/*", "*.fst", "configuration.json"]
         return orig_fn(model_id, *args, **kwargs) if model_id else orig_fn(*args, **kwargs)
 
     setattr(_fast_snapshot_download, "_datagen_offline_patched", True)
