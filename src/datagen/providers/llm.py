@@ -110,6 +110,7 @@ class OpenAICompatLLM(TextLLMProvider):
         self._sem = asyncio.Semaphore(max(1, cfg.max_concurrency))
         self._rpm_limiter = _AsyncRPMLimiter(cfg.rpm_limit) if (cfg.rpm_limit and cfg.rpm_limit > 0) else None
         self._supports_json_mode = bool(cfg.supports_json_mode)
+        self._extra_body = dict(cfg.extra_body or {})
         self.stats = LLMUsageStats()
 
         headers = {"Content-Type": "application/json"}
@@ -153,7 +154,7 @@ class OpenAICompatLLM(TextLLMProvider):
             messages=[{"role": "user", "content": "Reply OK."}],
             json_mode=False,
             temperature=0.0,
-            max_tokens=8,
+            max_tokens=32,
         )
         return time.monotonic() - t0
 
@@ -181,8 +182,8 @@ class OpenAICompatLLM(TextLLMProvider):
                 }
                 if use_json:
                     payload["response_format"] = {"type": "json_object"}
-                if self.cfg.extra_body:
-                    payload.update(self.cfg.extra_body)
+                if self._extra_body:
+                    payload.update(self._extra_body)
 
                 t0 = time.monotonic()
                 retry_delay: float | None = None
@@ -191,14 +192,24 @@ class OpenAICompatLLM(TextLLMProvider):
                     status = resp.status_code
                     if status >= 400:
                         detail = resp.text.strip()[:400]
+                        detail_low = detail.lower()
                         if status == 400 and use_json and (
-                            "response_format" in detail.lower() or "json_object" in detail.lower()
+                            "response_format" in detail_low or "json_object" in detail_low
                         ):
                             logger.warning(
                                 "LLM [%s] gateway rejected response_format=json_object; disabling json_mode and retrying.",
                                 self.name,
                             )
                             self._supports_json_mode = False
+                            if attempt + 1 < max_attempts:
+                                self.stats.retries += 1
+                                continue
+                        if status == 400 and "thinking" in self._extra_body and "thinking" in detail_low:
+                            logger.warning(
+                                "LLM [%s] gateway rejected extra_body.thinking; dropping it and retrying.",
+                                self.name,
+                            )
+                            self._extra_body.pop("thinking", None)
                             if attempt + 1 < max_attempts:
                                 self.stats.retries += 1
                                 continue
@@ -219,6 +230,13 @@ class OpenAICompatLLM(TextLLMProvider):
 
                     data = resp.json()
                     content = _extract_message_content(data)
+                    if not content.strip():
+                        choice0 = (data.get("choices") or [{}])[0]
+                        finish_reason = choice0.get("finish_reason")
+                        rc = (choice0.get("message") or {}).get("reasoning_content") or ""
+                        raise RuntimeError(
+                            f"Empty message.content (finish_reason={finish_reason}, reasoning_chars={len(str(rc))})"
+                        )
                     self._record_usage(data, time.monotonic() - t0)
                     return content
                 except _NonRetryableLLMError:

@@ -628,6 +628,7 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
     system = (
         "You are an expert spoken dialogue scriptwriter for full-duplex speech AI.\n"
         "Return ONLY a valid JSON object of the form {\"turns\": [...]} with no markdown fences or commentary.\n"
+        "Every turn object MUST include: turn_id (int), speaker ('user' or 'assistant'), event_type (str), text (non-empty str; use the exact key 'text', never 'content'/'utterance').\n"
         "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points; spell out numbers naturally).\n"
         "NEVER break the fourth wall: user and assistant spoken lines must strictly address the main conversation topic. NEVER mention meta-concepts such as 'background noise', 'noise interference', 'environment noise', 'bystanders talking', 'people in the background', 'microphone', 'continuing unaffected', 'ignoring the background', or 'full-duplex' inside spoken text. The assistant must simply answer the user's request naturally.\n"
         "Required fields per turn: turn_id (int), speaker ('user' or 'assistant'), event_type, text.\n"
@@ -694,6 +695,7 @@ def _build_pass1_zh(plan: DialoguePlan) -> list[dict[str, str]]:
     system = (
         "你是一位专业的多模态全双工语音对话数据编剧。\n"
         "请严格输出合法的 JSON 对象，格式为 {\"turns\": [...]}，不要输出任何额外解释或 Markdown 标记。\n"
+        "每个 turn 对象必须包含字段：turn_id (int), speaker ('user' 或 'assistant'), event_type (str), text (str，必填且不能为空)。\n"
         "所有台词必须高度口语化、自然真实，适合直接送给 TTS 朗读（不要出现括号动作描写、表情符号、列表编号，数字尽量写成口语汉字）。\n"
         "严禁打破第四面墙：绝不能在台词里提及“噪声”“打断”“截断”“全双工”等元信息。\n"
         "本阶段只生成「被打断之前」的前半段对话，最后一轮必须是 assistant，且必须精确拆分为 spoken_prefix 和 unspoken_suffix，满足 text == spoken_prefix + unspoken_suffix。"
@@ -766,6 +768,7 @@ def _build_pass2_zh(
     system = (
         "你是一位专业的多模态全双工语音对话数据编剧。\n"
         "请严格输出合法的 JSON 对象，格式为 {\"turns\": [...]}，不要输出任何额外解释或 Markdown 标记。\n"
+        "每个 turn 对象必须包含字段：turn_id (int), speaker ('user' 或 'assistant'), event_type (str), text (str，必填且不能为空；切勿用 content/utterance 代替 text)。\n"
         "所有台词必须高度口语化、自然真实，适合直接送给 TTS 朗读（不要出现括号动作描写、表情符号、列表编号，数字尽量写成口语汉字）。\n"
         "【最高铁律 — 严格因果一致性】：\n"
         "1. 下方【已发生的真实对话】中，助手最后一轮说到“——”处就被用户直接打断停嘴了，后面原本想说的话**从未说出口，用户绝对听不到**；\n"
@@ -825,6 +828,7 @@ def _build_pass1_en(plan: DialoguePlan) -> list[dict[str, str]]:
     system = (
         "You are an expert spoken dialogue scriptwriter for full-duplex speech AI.\n"
         "Return ONLY a valid JSON object of the form {\"turns\": [...]} with no markdown fences or commentary.\n"
+        "Every turn object MUST include: turn_id (int), speaker ('user' or 'assistant'), event_type (str), text (non-empty str; use the exact key 'text', never 'content'/'utterance').\n"
         "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points; spell out numbers naturally).\n"
         "NEVER break the fourth wall or mention meta-concepts like 'noise', 'interruption', or 'full-duplex'.\n"
         "In this first stage, generate ONLY the turns UP TO the assistant turn that will be interrupted. "
@@ -898,6 +902,7 @@ def _build_pass2_en(
     system = (
         "You are an expert spoken dialogue scriptwriter for full-duplex speech AI.\n"
         "Return ONLY a valid JSON object of the form {\"turns\": [...]} with no markdown fences or commentary.\n"
+        "Every turn object MUST include: turn_id (int), speaker ('user' or 'assistant'), event_type (str), text (non-empty str; use the exact key 'text', never 'content'/'utterance').\n"
         "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points).\n"
         "STRICT CAUSAL CONSISTENCY RULE:\n"
         "1. In the real conversation below, the assistant was cut off right at '--'. Whatever the assistant planned to say afterward was NEVER spoken and the user CANNOT know it.\n"

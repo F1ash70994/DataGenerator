@@ -33,8 +33,10 @@ llm_backends:
     max_retries: 5
     supports_json_mode: true
     roles: [script, qc]
-    # 如需透传特定网关参数（例如关闭深度思考），按需填写 extra_body：
-    # extra_body: {}
+    # 关闭火山 DeepSeek-V4.1 深度思考，避免 reasoning_content 耗尽 max_tokens 导致 content 为空，同时提速 3~5x
+    extra_body:
+      thinking:
+        type: disabled
 
   # ---------------------------------------------------------------------------
   # 2) （可选）本地托管 vLLM：如需与外部 API 按权重混跑，或本地免费做 QC，

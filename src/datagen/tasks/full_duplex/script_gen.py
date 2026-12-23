@@ -58,7 +58,9 @@ _META_LEAK_RE = re.compile(
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
-    text = _THINK_TAG_RE.sub("", raw).strip()
+    text = _THINK_TAG_RE.sub("", raw or "").strip()
+    if not text:
+        raise ValueError("Empty LLM response content (check thinking mode or max_tokens).")
     m = _JSON_FENCE_RE.search(text)
     if m:
         text = m.group(1)
@@ -148,6 +150,12 @@ def _sanitize_raw_turn(item: dict[str, Any], idx: int, plan: DialoguePlan) -> di
             hesitation_parts = cleaned
 
     raw_text = item.get("text")
+    if raw_text is None or not str(raw_text).strip():
+        for alias in ("content", "utterance", "dialogue", "speech", "message", "transcript", "spoken_text"):
+            cand = item.get(alias)
+            if isinstance(cand, str) and cand.strip():
+                raw_text = cand
+                break
     text = str(raw_text).strip() if raw_text is not None else ""
     if spoken_prefix and unspoken_suffix:
         text = f"{spoken_prefix}{unspoken_suffix}"
@@ -691,7 +699,7 @@ async def _generate_two_pass_barge_in_raw_turns(
     so neither User Turn 3 nor Assistant Turn 4 can leak or hallucinate unspoken facts!
     """
     pass1_msgs = build_barge_in_pass1_messages(plan)
-    raw1 = await llm.generate(messages=pass1_msgs, json_mode=True)
+    raw1 = await llm.generate(messages=pass1_msgs, json_mode=True, max_tokens=4096)
     parsed1 = _extract_json_object(raw1)
     p1_turns = parsed1.get("turns")
     if not isinstance(p1_turns, list) or len(p1_turns) < 2:
@@ -743,7 +751,7 @@ async def _generate_two_pass_barge_in_raw_turns(
         prior_turns=prior_for_p2,
         truncated_asst_prefix=prefix,
     )
-    raw2 = await llm.generate(messages=pass2_msgs, json_mode=True)
+    raw2 = await llm.generate(messages=pass2_msgs, json_mode=True, max_tokens=4096)
     parsed2 = _extract_json_object(raw2)
     p2_turns = parsed2.get("turns")
     if not isinstance(p2_turns, list) or len(p2_turns) < 1:
@@ -793,7 +801,7 @@ async def generate_dialogue_script(
                 raw_turns = await _generate_two_pass_barge_in_raw_turns(plan=plan, llm=llm)
             else:
                 assert messages is not None
-                raw = await llm.generate(messages=messages, json_mode=True)
+                raw = await llm.generate(messages=messages, json_mode=True, max_tokens=4096)
                 parsed = _extract_json_object(raw)
                 raw_turns = parsed.get("turns")
                 if not isinstance(raw_turns, list) or not raw_turns:
