@@ -349,6 +349,7 @@ class Qwen3TTSProvider(TTSProvider):
             tried.add(slot.url)
             slot.inflight += 1
             try:
+                attempt_seed = (seed + attempt * 997) if (seed is not None and attempt > 0) else seed
                 async with slot.sem:
                     audio = await self._request_once(
                         endpoint=slot.url,
@@ -356,7 +357,7 @@ class Qwen3TTSProvider(TTSProvider):
                         voice=voice,
                         language=language,
                         instruct=instruct,
-                        seed=seed,
+                        seed=attempt_seed,
                     )
                 if use_cache:
                     # Never poison disk cache with AR TTS hallucination / babbling-loop audio
@@ -439,7 +440,20 @@ class Qwen3TTSProvider(TTSProvider):
             payload.update(self.cfg.extra_params)
 
         resp = await self._client.post(url, json=payload)
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            detail = ""
+            try:
+                body = resp.json()
+                if isinstance(body, dict) and body.get("detail"):
+                    detail = str(body["detail"])
+                else:
+                    detail = str(body)[:300]
+            except Exception:
+                detail = (resp.text or "").strip()[:300]
+            raise RuntimeError(
+                f"HTTP {resp.status_code} from {url} (voice={voice.voice_id}, text={text[:32]!r}): "
+                f"{detail or resp.reason_phrase}"
+            )
         ctype = resp.headers.get("content-type", "")
         if "application/json" in ctype:
             body = resp.json()

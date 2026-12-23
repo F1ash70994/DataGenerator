@@ -26,6 +26,7 @@ import argparse
 import contextlib
 import io
 import math
+import re
 import sys
 import tarfile
 import tempfile
@@ -173,6 +174,21 @@ def _load_cosyvoice_model(
     )
 
 
+def _normalize_cosyvoice_fallback_text(text: str) -> str:
+    """Rewrite tricky ultra-short/hyphenated fillers (e.g. 'mm-hmm.') that trigger CosyVoice3 0-chunk failures."""
+    s = text.strip()
+    core = s.strip(" \t\r\n.,!?;:~'\"()[]")
+    low = core.lower()
+    punct = s[len(s.rstrip(".,!?")) :] if s and s[-1] in ".,!?" else ""
+    if low in ("mm-hmm", "mm hmm", "mhm", "mhmm", "uh-huh", "uh huh"):
+        return f"uh huh{punct or '.'}"
+    if low in ("hmm", "hm", "umm", "um", "uh"):
+        return f"um{punct or '.'}"
+    # Replace intra-word hyphens (e.g., "well-known" / "uh-oh") with spaces on fallback
+    s2 = re.sub(r"(?<=[A-Za-z])-(?=[A-Za-z])", " ", s)
+    return s2.strip() or s
+
+
 def _collect_audio(chunks: Any) -> np.ndarray:
     parts: list[np.ndarray] = []
     for item in chunks:
@@ -183,10 +199,14 @@ def _collect_audio(chunks: Any) -> np.ndarray:
             arr = np.asarray(speech, dtype=np.float32)
         if arr.ndim == 2:
             arr = arr[0] if arr.shape[0] <= 2 else arr.mean(axis=1)
-        parts.append(arr)
+        if arr.size > 0:
+            parts.append(arr)
     if not parts:
         raise RuntimeError("CosyVoice returned zero audio chunks.")
-    return np.concatenate(parts, axis=0)
+    audio = np.concatenate(parts, axis=0)
+    if audio.size == 0:
+        raise RuntimeError("CosyVoice returned empty audio.")
+    return audio
 
 
 def _build_app(
@@ -262,34 +282,82 @@ def _build_app(
         instruct = (req.instruct or "").strip()
 
         with infer_lock:
-            try:
-                if req.seed is not None:
-                    torch.manual_seed(req.seed)
+            def _run_once(
+                cur_text: str,
+                cur_mode: str,
+                cur_instruct: str,
+                cur_seed: Optional[int],
+                prompt_in: Any,
+            ) -> np.ndarray:
+                if cur_seed is not None:
+                    torch.manual_seed(cur_seed)
                     if torch.cuda.is_available():
-                        torch.cuda.manual_seed_all(req.seed)
+                        torch.cuda.manual_seed_all(cur_seed)
+                with torch.inference_mode():
+                    if cur_mode == "cross_lingual":
+                        tts_in = _format_v3_prompt_text(cur_text) if is_v3 else cur_text
+                        out_iter = model.inference_cross_lingual(tts_in, prompt_in, stream=False)
+                    elif cur_mode == "instruct_clone" and cur_instruct and hasattr(model, "inference_instruct2"):
+                        inst_in = _format_v3_instruct(cur_instruct) if is_v3 else cur_instruct
+                        out_iter = model.inference_instruct2(cur_text, inst_in, prompt_in, stream=False)
+                    elif req.ref_text and hasattr(model, "inference_zero_shot"):
+                        ref_txt_in = _format_v3_prompt_text(req.ref_text) if is_v3 else req.ref_text
+                        out_iter = model.inference_zero_shot(cur_text, ref_txt_in, prompt_in, stream=False)
+                    elif hasattr(model, "inference_cross_lingual"):
+                        tts_in = _format_v3_prompt_text(cur_text) if is_v3 else cur_text
+                        out_iter = model.inference_cross_lingual(tts_in, prompt_in, stream=False)
+                    else:
+                        raise RuntimeError("Loaded CosyVoice model exposes no compatible inference method.")
+                    return _collect_audio(out_iter)
 
+            try:
                 with (_materialize_ref_audio(req.ref_audio) if is_v3 else contextlib.nullcontext(None)) as v3_path:
                     prompt_in = v3_path if is_v3 else _get_prompt_tensor(req.ref_audio)
-                    with torch.inference_mode():
-                        if eff_mode == "cross_lingual":
-                            tts_in = _format_v3_prompt_text(text) if is_v3 else text
-                            out_iter = model.inference_cross_lingual(tts_in, prompt_in, stream=False)
-                        elif eff_mode == "instruct_clone" and instruct and hasattr(model, "inference_instruct2"):
-                            inst_in = _format_v3_instruct(instruct) if is_v3 else instruct
-                            out_iter = model.inference_instruct2(text, inst_in, prompt_in, stream=False)
-                        elif req.ref_text and hasattr(model, "inference_zero_shot"):
-                            ref_txt_in = _format_v3_prompt_text(req.ref_text) if is_v3 else req.ref_text
-                            out_iter = model.inference_zero_shot(text, ref_txt_in, prompt_in, stream=False)
-                        elif hasattr(model, "inference_cross_lingual"):
-                            tts_in = _format_v3_prompt_text(text) if is_v3 else text
-                            out_iter = model.inference_cross_lingual(tts_in, prompt_in, stream=False)
-                        else:
-                            raise RuntimeError("Loaded CosyVoice model exposes no compatible inference method.")
-                        wav = _collect_audio(out_iter)
+                    try:
+                        wav = _run_once(text, eff_mode, instruct, req.seed, prompt_in)
+                    except torch.cuda.OutOfMemoryError:
+                        raise
+                    except Exception as first_exc:
+                        alt_text = _normalize_cosyvoice_fallback_text(text)
+                        fallback_attempts: list[tuple[str, str, Optional[int]]] = []
+                        if hasattr(model, "inference_cross_lingual"):
+                            fallback_attempts.append(
+                                (alt_text, "cross_lingual", (req.seed + 1009) if req.seed is not None else None)
+                            )
+                        if req.ref_text and hasattr(model, "inference_zero_shot"):
+                            fallback_attempts.append(
+                                (alt_text, "zero_shot", (req.seed + 2027) if req.seed is not None else None)
+                            )
+                        wav = None
+                        last_exc: Exception = first_exc
+                        for fb_text, fb_mode, fb_seed in fallback_attempts:
+                            try:
+                                wav = _run_once(fb_text, fb_mode, "", fb_seed, prompt_in)
+                                print(
+                                    f"[serve_cosyvoice] Recovered via fallback (mode={fb_mode}, "
+                                    f"text={text[:32]!r}->{fb_text[:32]!r}) after: {first_exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
+                            except torch.cuda.OutOfMemoryError:
+                                raise
+                            except Exception as fb_exc:
+                                last_exc = fb_exc
+                        if wav is None:
+                            raise last_exc
             except HTTPException:
                 raise
             except Exception as exc:
-                raise HTTPException(status_code=500, detail=f"CosyVoice inference failed: {exc}") from exc
+                print(
+                    f"[serve_cosyvoice] ERROR (mode={eff_mode}, voice={req.voice_id}, text={text[:48]!r}): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"CosyVoice inference failed (mode={eff_mode}, text={text[:32]!r}): {exc}",
+                ) from exc
 
         return Response(content=_encode_wav_pcm16(wav, sample_rate), media_type="audio/wav")
 
