@@ -433,11 +433,18 @@ class ElasticServiceSupervisor:
         port = self._allocate_free_tts_port()
         log_name = f"tts_{port}.log" if len(self.tts_backends) == 1 else f"tts_{spec.name}_{port}.log"
         log_fp = (self.log_dir / log_name).open("ab")
+        try:
+            banner = f"\n=== Spawned [{spec.name}] gpu={gpu_id} port={port} at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n"
+            log_fp.write(banner.encode("utf-8"))
+            log_fp.flush()
+        except Exception:
+            pass
         self._log_files.append(log_fp)
 
         cmd = self._build_tts_worker_cmd(spec, port)
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        env["PYTHONUNBUFFERED"] = "1"
         self._cleaned_up = False
         proc = subprocess.Popen(
             cmd,
@@ -467,21 +474,30 @@ class ElasticServiceSupervisor:
         )
         return worker
 
-    async def _wait_for_health(self, url: str, proc: subprocess.Popen[bytes], timeout_s: float = 180.0) -> bool:
-        deadline = time.monotonic() + timeout_s
+    async def _wait_for_health(
+        self,
+        url: str,
+        proc: subprocess.Popen[bytes],
+        timeout_s: float = 180.0,
+        label: Optional[str] = None,
+    ) -> bool:
+        started = time.monotonic()
+        deadline = started + timeout_s
         async with httpx.AsyncClient(timeout=httpx.Timeout(3.0)) as client:
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    logger.error("Service %s exited unexpectedly with code %s", url, proc.returncode)
+                    logger.error("Service %s exited unexpectedly with code %s", label or url, proc.returncode)
                     return False
                 try:
                     resp = await client.get(url)
                     if resp.status_code < 500:
+                        if label:
+                            logger.info("%s ready in %.1fs (%s)", label, time.monotonic() - started, url)
                         return True
                 except Exception:
                     pass
                 await asyncio.sleep(1.5)
-        logger.error("Timed out waiting for %s", url)
+        logger.error("Timed out waiting for %s", label or url)
         return False
 
     def _project_post_launch_statuses(
@@ -612,7 +628,12 @@ class ElasticServiceSupervisor:
             self._spawn_vllm(llm_plan)
             assert self._llm_proc is not None
             health_tasks.append(
-                self._wait_for_health(f"{self.llm_base_url}/models", self._llm_proc, timeout_s=self.startup_timeout_s)
+                self._wait_for_health(
+                    f"{self.llm_base_url}/models",
+                    self._llm_proc,
+                    timeout_s=self.startup_timeout_s,
+                    label="vLLM",
+                )
             )
             health_labels.append("llm")
 
@@ -620,7 +641,12 @@ class ElasticServiceSupervisor:
             self._spawn_aligner()
             assert self._aligner_proc is not None and self.aligner_url is not None
             health_tasks.append(
-                self._wait_for_health(f"{self.aligner_url}/health", self._aligner_proc, timeout_s=self.startup_timeout_s)
+                self._wait_for_health(
+                    f"{self.aligner_url}/health",
+                    self._aligner_proc,
+                    timeout_s=self.startup_timeout_s,
+                    label="Qwen3-ForcedAligner",
+                )
             )
             health_labels.append("aligner")
 
@@ -635,7 +661,12 @@ class ElasticServiceSupervisor:
             spawned_tts = [self._spawn_tts_worker(gid, backend=spec) for gid, spec in planned_tts_slots]
             for idx, w in enumerate(spawned_tts):
                 health_tasks.append(
-                    self._wait_for_health(f"{w.url}/health", w.proc, timeout_s=self.startup_timeout_s)
+                    self._wait_for_health(
+                        f"{w.url}/health",
+                        w.proc,
+                        timeout_s=self.startup_timeout_s,
+                        label=f"TTS [{w.backend_name}] GPU{w.gpu_id}:{w.port}",
+                    )
                 )
                 health_labels.append(f"tts:{idx}")
 

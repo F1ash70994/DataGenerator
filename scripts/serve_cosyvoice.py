@@ -26,6 +26,7 @@ import argparse
 import contextlib
 import io
 import math
+import os
 import re
 import sys
 import tarfile
@@ -138,6 +139,79 @@ def _load_prompt_16k(ref_audio: str) -> torch.Tensor:
     return torch.from_numpy(arr).unsqueeze(0)
 
 
+def _patch_modelscope_offline_cache() -> None:
+    """Short-circuit `modelscope.snapshot_download` to local cache when already present.
+
+    `wetext` (imported by CosyVoice3) invokes `modelscope.snapshot_download("pengzhendong/wetext")`
+    on every worker startup. When ModelScope rate-limits / returns HTTP 403 for unused language
+    subfolders (e.g. `es/`), urllib3 retries stall each worker's startup by 3-5 minutes even though
+    `zh/` and `en/` are already cached locally.
+    """
+    try:
+        import modelscope  # type: ignore
+        import modelscope.hub.snapshot_download as ms_sd  # type: ignore
+    except Exception:
+        return
+
+    orig_fn = getattr(ms_sd, "snapshot_download", None) or getattr(modelscope, "snapshot_download", None)
+    if orig_fn is None or getattr(orig_fn, "_datagen_offline_patched", False):
+        return
+
+    cache_roots: list[Path] = []
+    for env_key in ("MODELSCOPE_CACHE", "MODELSCOPE_HUB_CACHE"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            p = Path(val).expanduser()
+            cache_roots.extend([p / "hub", p / "hub" / "models", p / "models", p])
+    try:
+        from modelscope.hub.file_download import get_cache_dir  # type: ignore
+
+        ms_dir = Path(get_cache_dir()).expanduser()
+        cache_roots.extend([ms_dir / "hub", ms_dir / "hub" / "models", ms_dir / "models", ms_dir])
+    except Exception:
+        pass
+    home_ms = Path.home() / ".cache" / "modelscope"
+    cache_roots.extend([home_ms / "hub", home_ms / "hub" / "models", home_ms / "models", home_ms])
+
+    def _find_local_repo(model_id: str, cache_dir: Optional[str] = None) -> Optional[Path]:
+        if not model_id:
+            return None
+        direct = Path(model_id)
+        if direct.is_dir():
+            return direct
+        roots = list(cache_roots)
+        if cache_dir:
+            cd = Path(cache_dir).expanduser()
+            roots = [cd / "hub", cd / "hub" / "models", cd / "models", cd] + roots
+        rel = model_id.strip("/")
+        seen: set[Path] = set()
+        for root in roots:
+            cand = root / rel
+            if cand in seen:
+                continue
+            seen.add(cand)
+            if not cand.is_dir():
+                continue
+            if rel.endswith("wetext"):
+                if (cand / "zh").is_dir() and (cand / "en").is_dir():
+                    return cand
+            elif any(cand.iterdir()):
+                return cand
+        return None
+
+    def _fast_snapshot_download(model_id: str = "", *args: Any, **kwargs: Any) -> str:
+        mid = model_id or str(kwargs.get("model_id") or kwargs.get("repo_id") or "")
+        local_dir = _find_local_repo(mid, cache_dir=kwargs.get("cache_dir"))
+        if local_dir is not None:
+            print(f"[serve_cosyvoice] Using local modelscope cache for {mid!r}: {local_dir}", flush=True)
+            return str(local_dir)
+        return orig_fn(model_id, *args, **kwargs) if model_id else orig_fn(*args, **kwargs)
+
+    setattr(_fast_snapshot_download, "_datagen_offline_patched", True)
+    ms_sd.snapshot_download = _fast_snapshot_download
+    modelscope.snapshot_download = _fast_snapshot_download
+
+
 def _load_cosyvoice_model(
     model_path: str,
     cosyvoice_repo: Optional[str],
@@ -150,6 +224,8 @@ def _load_cosyvoice_model(
         for p in (repo, repo / "third_party" / "Matcha-TTS"):
             if p.exists() and str(p) not in sys.path:
                 sys.path.insert(0, str(p))
+
+    _patch_modelscope_offline_cache()
 
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
