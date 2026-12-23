@@ -110,6 +110,7 @@ class ElasticServiceSupervisor:
         llm_enforce_eager: Optional[bool] = None,
         fast_start: bool = True,
         scale_up_batch_limit: int = 4,
+        enable_mps: bool = False,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.llm_model = llm_model
@@ -133,6 +134,7 @@ class ElasticServiceSupervisor:
         self.llm_enforce_eager = llm_enforce_eager
         self.fast_start = bool(fast_start)
         self.scale_up_batch_limit = max(1, int(scale_up_batch_limit))
+        self.enable_mps = bool(enable_mps)
         self.vllm_bin = self._resolve_bin(
             vllm_bin,
             [self.root_dir / "envs/vllm/bin/vllm"],
@@ -161,6 +163,7 @@ class ElasticServiceSupervisor:
         self._next_port = tts_base_port
         self._warned_busy_ports: set[int] = set()
         self._log_files: list[object] = []
+        self._mps_dirs: dict[int, tuple[Path, Path]] = {}
         self._cleaned_up = False
         self.ready_urls_by_backend: dict[str, list[str]] = {}
 
@@ -355,6 +358,98 @@ class ElasticServiceSupervisor:
             preexec_fn=self._make_child_preexec(),
         )
 
+    def _apply_gpu_env(self, env: dict[str, str], gpu_id: int) -> None:
+        """Bind a child worker to physical `gpu_id`, routing through its isolated per-GPU MPS daemon if active."""
+        mps_pair = self._mps_dirs.get(gpu_id)
+        if mps_pair is not None:
+            pipe_dir, log_dir = mps_pair
+            env["CUDA_MPS_PIPE_DIRECTORY"] = str(pipe_dir)
+            env["CUDA_MPS_LOG_DIRECTORY"] = str(log_dir)
+            # Inside a per-GPU MPS daemon launched with CUDA_VISIBLE_DEVICES=<gpu_id>,
+            # that sole physical GPU is re-indexed to logical ordinal 0.
+            env["CUDA_VISIBLE_DEVICES"] = "0"
+        else:
+            env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+
+    def _start_mps_for_gpus(self, gpu_ids: list[int]) -> None:
+        """Start one isolated NVIDIA MPS daemon per managed TTS GPU (zero impact on other GPUs)."""
+        mps_bin = shutil.which("nvidia-cuda-mps-control")
+        if not mps_bin:
+            logger.warning("[MPS] `nvidia-cuda-mps-control` not found in PATH; continuing without MPS.")
+            return
+
+        for gid in sorted(set(gpu_ids)):
+            if gid in self._mps_dirs:
+                continue
+            base_dir = Path(f"/tmp/datagen_mps_{os.getpid()}_gpu{gid}")
+            pipe_dir = base_dir / "pipe"
+            log_dir = base_dir / "log"
+            pipe_dir.mkdir(parents=True, exist_ok=True)
+            log_dir.mkdir(parents=True, exist_ok=True)
+
+            env = os.environ.copy()
+            env["CUDA_VISIBLE_DEVICES"] = str(gid)
+            env["CUDA_MPS_PIPE_DIRECTORY"] = str(pipe_dir)
+            env["CUDA_MPS_LOG_DIRECTORY"] = str(log_dir)
+            try:
+                subprocess.run(
+                    [mps_bin, "-d"],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=15,
+                    check=True,
+                )
+                # Confirm the control pipe responds cleanly before attaching workers
+                ctrl_path = pipe_dir / "control"
+                deadline = time.monotonic() + 3.0
+                while not ctrl_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if not ctrl_path.exists():
+                    raise RuntimeError(f"MPS control pipe did not appear at {ctrl_path}")
+                self._mps_dirs[gid] = (pipe_dir, log_dir)
+                logger.info(
+                    "[MPS] Started isolated NVIDIA MPS daemon for GPU %d (pipe=%s) — "
+                    "multi-worker TTS CUDA kernels will execute in true parallel!",
+                    gid,
+                    pipe_dir,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[MPS] Failed to start MPS daemon on GPU %d (%s); falling back to standard CUDA mode for GPU %d.",
+                    gid,
+                    exc,
+                    gid,
+                )
+                shutil.rmtree(base_dir, ignore_errors=True)
+
+    def _stop_mps_daemons(self) -> None:
+        """Gracefully shut down all per-GPU MPS daemons created by this supervisor."""
+        if not self._mps_dirs:
+            return
+        mps_bin = shutil.which("nvidia-cuda-mps-control")
+        for gid, (pipe_dir, log_dir) in list(self._mps_dirs.items()):
+            base_dir = pipe_dir.parent
+            if mps_bin:
+                env = os.environ.copy()
+                env["CUDA_MPS_PIPE_DIRECTORY"] = str(pipe_dir)
+                env["CUDA_MPS_LOG_DIRECTORY"] = str(log_dir)
+                try:
+                    subprocess.run(
+                        [mps_bin],
+                        input=b"quit\n",
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=10,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            shutil.rmtree(base_dir, ignore_errors=True)
+            logger.info("[MPS] Stopped isolated NVIDIA MPS daemon for GPU %d.", gid)
+        self._mps_dirs.clear()
+
     def _spawn_aligner(self) -> None:
         assert self.aligner_model is not None
         if not self._wait_port_free(self.aligner_port, timeout_s=3.0):
@@ -379,7 +474,7 @@ class ElasticServiceSupervisor:
             str(self.aligner_port),
         ]
         env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = str(self.aligner_gpu)
+        self._apply_gpu_env(env, self.aligner_gpu)
         logger.info(
             "Launching Qwen3-ForcedAligner on GPU %d port %d (%s)",
             self.aligner_gpu,
@@ -443,7 +538,7 @@ class ElasticServiceSupervisor:
 
         cmd = self._build_tts_worker_cmd(spec, port)
         env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        self._apply_gpu_env(env, gpu_id)
         env["PYTHONUNBUFFERED"] = "1"
         self._cleaned_up = False
         proc = subprocess.Popen(
@@ -618,6 +713,11 @@ class ElasticServiceSupervisor:
                         f"留出 {self.reserve_gb:.1f}GiB 防 OOM 缓冲（及 LLM/Aligner 显存）后，剩余可用显存不足以启动任何 TTS worker。\n"
                         f"当前显存详情：{detail}"
                     )
+
+        # 1.5 Optional per-GPU NVIDIA MPS for true spatial parallelism across co-located TTS workers
+        if self.enable_mps and need_tts:
+            mps_gpus = sorted(set(self.tts_gpus + ([self.aligner_gpu] if need_aligner else [])))
+            self._start_mps_for_gpus(mps_gpus)
 
         # 2. Spawn vLLM + Aligner + initial TTS workers concurrently in the same second!
         health_tasks: list[Any] = []
@@ -1239,6 +1339,7 @@ class ElasticServiceSupervisor:
                     except Exception:
                         pass
 
+        self._stop_mps_daemons()
         self._cleaned_up = True
         for fp in self._log_files:
             try:

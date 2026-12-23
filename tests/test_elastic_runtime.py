@@ -708,6 +708,51 @@ class TestElasticRuntime(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_per_gpu_mps_env_mapping_and_cleanup(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            sup = ElasticServiceSupervisor(
+                root_dir=Path(td),
+                llm_model="/models/Qwen3-8B",
+                tts_model="/models/Qwen3-TTS",
+                tts_gpus=[2, 3],
+                enable_mps=True,
+            )
+            pipe2 = Path(td) / "mps_gpu2" / "pipe"
+            log2 = Path(td) / "mps_gpu2" / "log"
+            pipe2.mkdir(parents=True)
+            log2.mkdir(parents=True)
+            sup._mps_dirs[2] = (pipe2, log2)
+
+            # GPU 2 with MPS maps logical CUDA_VISIBLE_DEVICES="0" + isolated pipe dir
+            env2: dict[str, str] = {}
+            sup._apply_gpu_env(env2, 2)
+            self.assertEqual(env2["CUDA_VISIBLE_DEVICES"], "0")
+            self.assertEqual(env2["CUDA_MPS_PIPE_DIRECTORY"], str(pipe2))
+            self.assertEqual(env2["CUDA_MPS_LOG_DIRECTORY"], str(log2))
+
+            # GPU 3 without MPS falls back cleanly to physical ordinal "3"
+            env3: dict[str, str] = {}
+            sup._apply_gpu_env(env3, 3)
+            self.assertEqual(env3["CUDA_VISIBLE_DEVICES"], "3")
+            self.assertNotIn("CUDA_MPS_PIPE_DIRECTORY", env3)
+
+            # Shutdown sends `quit\n` to MPS control and deletes temp dir
+            sent_inputs: list[bytes] = []
+
+            def _fake_run(cmd, **kwargs):
+                sent_inputs.append(kwargs.get("input", b""))
+                return None
+
+            with patch("shutil.which", return_value="/usr/bin/nvidia-cuda-mps-control"), patch(
+                "subprocess.run", side_effect=_fake_run
+            ):
+                sup.shutdown_all()
+            self.assertEqual(sent_inputs, [b"quit\n"])
+            self.assertEqual(sup._mps_dirs, {})
+            self.assertFalse(pipe2.parent.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
