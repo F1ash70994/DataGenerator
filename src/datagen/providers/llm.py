@@ -288,6 +288,12 @@ class MockTextLLM(TextLLMProvider):
         m = re.search(r"PATTERN:\s*([a-z_]+)", prompt)
         pattern = m.group(1) if m else "low_latency_turn"
 
+        user_prompt = messages[-1].get("content", "") if messages else prompt
+        if pattern == "multi_turn_mixed":
+            dynamic_turns = self._build_dynamic_mixed_turns(user_prompt=user_prompt, lang=lang)
+            if dynamic_turns:
+                return json.dumps({"turns": dynamic_turns}, ensure_ascii=False)
+
         turns = self._build_mock_turns(pattern=pattern, lang=lang)
         if "STAGE: barge_in_pass1" in prompt:
             cut_idx = 4 if pattern == "multi_turn_mixed" else 2
@@ -296,6 +302,342 @@ class MockTextLLM(TextLLMProvider):
             cut_idx = 4 if pattern == "multi_turn_mixed" else 2
             return json.dumps({"turns": turns[cut_idx:]}, ensure_ascii=False)
         return json.dumps({"turns": turns}, ensure_ascii=False)
+
+    def _build_dynamic_mixed_turns(self, user_prompt: str, lang: str) -> list[dict[str, Any]]:
+        """Parse dynamic turn-by-turn schedule from multi_turn_mixed prompts so every random combo is mock-testable."""
+        pat_zh = re.compile(r"^-\s*第\s*(\d+)\s*轮\s*(user|assistant).*?event_type='([a-z_]+)'")
+        pat_en = re.compile(r"^-\s*Turn\s*(\d+)\s*(user|assistant).*?event_type='([a-z_]+)'")
+        parsed_slots: list[tuple[int, str, str, bool, bool]] = []
+        for raw_line in user_prompt.splitlines():
+            line = raw_line.strip()
+            m = pat_en.match(line) if lang == "en" else pat_zh.match(line)
+            if not m:
+                continue
+            tid = int(m.group(1))
+            spk = m.group(2)
+            ev = m.group(3)
+            is_cut = "spoken_prefix" in line
+            is_early_cut = is_cut and ("15%" in line or "15%-" in line)
+            parsed_slots.append((tid, spk, ev, is_cut, is_early_cut))
+        if not parsed_slots:
+            return []
+
+        turns: list[dict[str, Any]] = []
+        for idx, (tid, spk, ev, is_cut, is_early_cut) in enumerate(parsed_slots):
+            prev_ev = parsed_slots[idx - 1][2] if idx > 0 else ""
+            if lang == "en":
+                if is_cut:
+                    if is_early_cut:
+                        prefix = "Sure, let me check tomorrow's nonstop flights to Denver"
+                        suffix = ". There is a ten thirty morning flight and an afternoon flight with extra legroom."
+                    else:
+                        prefix = "There is a three twenty nonstop flight to Denver for two hundred sixty dollars"
+                        suffix = ", and a six fifteen evening flight for two hundred eighty with free carry-on."
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "normal",
+                            "text": f"{prefix}{suffix}",
+                            "spoken_prefix": prefix,
+                            "unspoken_suffix": suffix,
+                        }
+                    )
+                elif ev == "user_hesitation":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "user_hesitation",
+                            "text": "I want to reschedule my dentist visit to... uh, next Thursday afternoon if open.",
+                            "hesitation_parts": [
+                                "I want to reschedule my dentist visit to",
+                                "uh, next Thursday afternoon if open.",
+                            ],
+                        }
+                    )
+                elif ev == "user_backchannel":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "user_backchannel",
+                            "text": "There are several nonstop flights to Denver next Friday afternoon, starting around two hundred forty dollars in economy with free carry-on.",
+                            "backchannels": [{"speaker": "user", "text": "uh-huh", "trigger_ratio": 0.48}],
+                        }
+                    )
+                elif ev == "assistant_backchannel":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "assistant_backchannel",
+                            "text": "I am planning a weekend family trip to Portland and want a quiet hotel near the riverfront with easy parking and good local coffee shops nearby.",
+                            "backchannels": [{"speaker": "assistant", "text": "got it", "trigger_ratio": 0.52}],
+                        }
+                    )
+                elif ev == "bystander_during_user":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "bystander_during_user",
+                            "text": "Can you check direct afternoon trains leaving for Boston this Friday?",
+                            "background_speeches": [
+                                {"text": "Did you remember to water the patio plants before heading out?", "trigger_ratio": 0.24, "speaker_idx": 1}
+                            ],
+                        }
+                    )
+                elif ev == "bystander_during_assistant":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "bystander_during_assistant",
+                            "text": "The direct train to Boston departs at two fifteen and arrives around six thirty, with plenty of standard seats left.",
+                            "background_speeches": [
+                                {"text": "Let us grab sushi downstairs right after the design review wraps up.", "trigger_ratio": 0.30, "speaker_idx": 1}
+                            ],
+                        }
+                    )
+                elif ev == "double_start" and spk == "assistant":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "double_start",
+                            "text": "Would you also like me to add a reminder for your departure gate?",
+                        }
+                    )
+                elif ev == "double_start" and spk == "user":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "double_start",
+                            "text": "Oh actually, can you check hotel options near downtown too?",
+                        }
+                    )
+                elif ev == "barge_in_modify":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "barge_in_modify",
+                            "text": "Actually switch that to Saturday morning instead, and make it a window seat.",
+                        }
+                    )
+                elif ev == "barge_in_correction":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "barge_in_correction",
+                            "text": "Wait, I meant Seattle rather than Denver, sorry about that.",
+                        }
+                    )
+                elif ev == "barge_in_pivot":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "barge_in_pivot",
+                            "text": "Let's go with that three twenty option, does it include a checked bag?",
+                        }
+                    )
+                elif ev == "barge_in_stop":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "barge_in_stop",
+                            "text": "Okay stop, that is enough for now, thanks.",
+                        }
+                    )
+                elif prev_ev == "barge_in_stop":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "normal",
+                            "text": "Sure, stopping now.",
+                        }
+                    )
+                elif spk == "user":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "normal",
+                            "text": "Could you check the best afternoon option and let me know the total price?",
+                        }
+                    )
+                else:
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "normal",
+                            "text": "Got it, I have updated your request and the afternoon option comes to two hundred sixty dollars total.",
+                        }
+                    )
+            else:
+                if is_cut:
+                    if is_early_cut:
+                        prefix = "好的，我帮您查一下明天北京到上海的高铁票"
+                        suffix = "。目前中午十二点左右有复兴号二等座余票，下午两点还有一班直达车。"
+                    else:
+                        prefix = "下午两点十分有一班经济舱六百五十元，直飞只需要两个半小时"
+                        suffix = "，另外晚上六点半还有一班七百二十元，都包含二十公斤托运行李额。"
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "normal",
+                            "text": f"{prefix}{suffix}",
+                            "spoken_prefix": prefix,
+                            "unspoken_suffix": suffix,
+                        }
+                    )
+                elif ev == "user_hesitation":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "user_hesitation",
+                            "text": "帮我查一下下周五从北京飞……嗯，飞成都或者重庆的直飞航班。",
+                            "hesitation_parts": [
+                                "帮我查一下下周五从北京飞",
+                                "嗯，飞成都或者重庆的直飞航班。",
+                            ],
+                        }
+                    )
+                elif ev == "user_backchannel":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "user_backchannel",
+                            "text": "下周五飞成都的直飞航班挺多的，上午九点和十一点各有两班，票价大概在七百到九百元之间。",
+                            "backchannels": [{"speaker": "user", "text": "嗯", "trigger_ratio": 0.48}],
+                        }
+                    )
+                elif ev == "assistant_backchannel":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "assistant_backchannel",
+                            "text": "我周末想带家里人去杭州玩两天，主要是逛逛西湖吃点本地菜，顺便找个离景区近又安静的酒店住一晚。",
+                            "backchannels": [{"speaker": "assistant", "text": "嗯嗯", "trigger_ratio": 0.50}],
+                        }
+                    )
+                elif ev == "bystander_during_user":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "bystander_during_user",
+                            "text": "帮我查一下明天下午北京去深圳的直飞航班。",
+                            "background_speeches": [
+                                {"text": "阳台那盆绿萝好几天没浇水了，待会儿记得浇一下。", "trigger_ratio": 0.24, "speaker_idx": 1}
+                            ],
+                        }
+                    )
+                elif ev == "bystander_during_assistant":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "bystander_during_assistant",
+                            "text": "明天下午北京飞深圳两点半和四点十分各有一班直飞，经济舱目前都有充足余票。",
+                            "background_speeches": [
+                                {"text": "晚上咱们去小区门口新开的那家潮汕牛肉火锅吧。", "trigger_ratio": 0.30, "speaker_idx": 1}
+                            ],
+                        }
+                    )
+                elif ev == "double_start" and spk == "assistant":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "double_start",
+                            "text": "请问还需要帮您顺便查一下机场大巴时刻表吗？",
+                        }
+                    )
+                elif ev == "double_start" and spk == "user":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "double_start",
+                            "text": "哦对了，帮我顺便看看目的地附近安静点的酒店。",
+                        }
+                    )
+                elif ev == "barge_in_modify":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "barge_in_modify",
+                            "text": "哎改一下，我不要中午的了，帮我换查明天晚上六点以后的商务座。",
+                        }
+                    )
+                elif ev == "barge_in_correction":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "barge_in_correction",
+                            "text": "不对不对，我说错了，是要去重庆不是成都。",
+                        }
+                    )
+                elif ev == "barge_in_pivot":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "barge_in_pivot",
+                            "text": "就两点十分那个吧，请问含托运行李额吗？",
+                        }
+                    )
+                elif ev == "barge_in_stop":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "barge_in_stop",
+                            "text": "行了行了，不用念了，停一下。",
+                        }
+                    )
+                elif prev_ev == "barge_in_stop":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "normal",
+                            "text": "好的，已停止播报。",
+                        }
+                    )
+                elif spk == "user":
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "user",
+                            "event_type": "normal",
+                            "text": "那帮我看看最合适的一班，确认一下总价是多少。",
+                        }
+                    )
+                else:
+                    turns.append(
+                        {
+                            "turn_id": tid,
+                            "speaker": "assistant",
+                            "event_type": "normal",
+                            "text": "好的，已经按您的最新要求为您查好了，这班机票含税总价是七百元，现在可以随时预订。",
+                        }
+                    )
+        return turns
 
     def _build_mock_turns(self, pattern: str, lang: str) -> list[dict[str, Any]]:
         if lang == "en":

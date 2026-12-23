@@ -11,11 +11,13 @@ from datagen.providers.base import TextLLMProvider, WeightedRouter
 from datagen.tasks.full_duplex.planner import (
     BACKCHANNEL_POOL,
     BYSTANDER_POOL,
-    TWO_PASS_BARGE_IN_PATTERNS,
     DialoguePlan,
     build_barge_in_pass1_messages,
     build_barge_in_pass2_messages,
     build_script_messages,
+    get_effective_mixed_slots,
+    plan_has_bystander,
+    plan_uses_two_pass,
 )
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,79 @@ _META_LEAK_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+
+_EN_FILLER_WORDS = {
+    "uh", "uhh", "uhhh", "um", "umm", "ummm", "hmm", "hmmm", "hm",
+    "er", "err", "ah", "ahh", "oh", "well", "so", "like", "huh", "mhm", "mm",
+}
+_EN_FILLER_ONLY_RE = re.compile(
+    r"^(?:uh+|um+|hmm+|hm+|er+|ah+|oh+|well|so|like|wait|hold\s+on|let\s+me\s+(?:see|think)|"
+    r"actually|basically|you\s+know|i\s+mean)"
+    r"(?:[\s,.;:!?~…\-—]+(?:uh+|um+|hmm+|hm+|er+|ah+|oh+|well|so|like|wait|hold\s+on|"
+    r"let\s+me\s+(?:see|think)|actually|basically|you\s+know|i\s+mean))*$",
+    re.IGNORECASE,
+)
+_ZH_FILLER_ONLY_RE = re.compile(
+    r"^(?:嗯+|呃+|啊+|哦+|哎+|诶+|唉+|那个|这个|就是|让我想想|我想想|我想一下|等一下|等等|其实|怎么说呢|那个什么)+$"
+)
+_ZH_LEADING_FILLER_RE = re.compile(
+    r"^(?:嗯+|呃+|啊+|哦+|哎+|诶+|唉+|那个什么|那个|这个|就是|让我想想|我想想|我想一下|等一下|等等)+"
+)
+
+
+def _is_valid_hesitation_parts(parts: list[str] | None, language: str) -> tuple[bool, str]:
+    """Reject filler-only hesitation prefixes (e.g. 'Hmm,' / '嗯，') and require substantive mid-thought pauses."""
+    if not parts or len(parts) < 2:
+        return False, "missing 2 hesitation parts"
+    p0 = parts[0].strip()
+    p1 = parts[1].strip()
+    if not p0 or not p1:
+        return False, "empty hesitation part"
+
+    if language == "en":
+        p0_clean = p0.strip(" \t\r\n.,!?;:~…-—'\"()[]")
+        if not p0_clean or _EN_FILLER_ONLY_RE.fullmatch(p0_clean):
+            return False, f"filler-only first part {p0!r}"
+        words0 = _EN_WORD_RE.findall(p0_clean.lower())
+        substantive0 = [w for w in words0 if w not in _EN_FILLER_WORDS]
+        words1 = _EN_WORD_RE.findall(p1.lower())
+        if len(words0) < 3 or len(substantive0) < 2:
+            return False, f"first part too short/unsubstantive {p0!r}"
+        if len(words1) < 2:
+            return False, f"second part too short {p1!r}"
+        return True, ""
+
+    p0_core = _BC_PUNCT_RE.sub("", p0)
+    p1_core = _BC_PUNCT_RE.sub("", p1)
+    if not p0_core or _ZH_FILLER_ONLY_RE.fullmatch(p0_core):
+        return False, f"filler-only first part {p0!r}"
+    substantive_zh = _ZH_LEADING_FILLER_RE.sub("", p0_core)
+    if len(substantive_zh) < 4:
+        return False, f"first part too short/unsubstantive {p0!r}"
+    if len(p1_core) < 3:
+        return False, f"second part too short {p1!r}"
+    return True, ""
+
+
+def _split_hesitation_cleanly(text: str, language: str) -> list[str] | None:
+    """Fallback split on word/clause boundary when LLM omitted hesitation_parts."""
+    s = text.strip()
+    if not s:
+        return None
+    if language == "en":
+        words = s.split()
+        if len(words) < 6:
+            return None
+        mid = max(3, min(len(words) - 3, len(words) // 2))
+        parts = [" ".join(words[:mid]).strip(), " ".join(words[mid:]).strip()]
+    else:
+        if len(s) < 8:
+            return None
+        mid = max(4, min(len(s) - 4, len(s) // 2))
+        parts = [s[:mid].strip(), s[mid:].strip()]
+    ok, _ = _is_valid_hesitation_parts(parts, language)
+    return parts if ok else None
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
@@ -435,12 +510,17 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
             if turn.event_type == "normal":
                 turn.event_type = "user_hesitation"
 
-        # Ensure user_hesitation has 2 split parts
-        if turn.event_type == "user_hesitation" and (
-            not turn.hesitation_parts or len(turn.hesitation_parts) < 2
-        ):
-            mid = max(2, len(turn.text) // 2)
-            turn.hesitation_parts = [turn.text[:mid].strip(), turn.text[mid:].strip()]
+        # Validate user_hesitation parts strictly: forbid filler-only prefixes like 'Hmm,' / '嗯，'
+        if turn.event_type == "user_hesitation":
+            if turn.hesitation_parts and len(turn.hesitation_parts) >= 2:
+                ok_hes, hes_reason = _is_valid_hesitation_parts(turn.hesitation_parts, plan.language)
+                if not ok_hes:
+                    raise ValueError(f"Turn {turn.turn_id} invalid user_hesitation ({hes_reason}).")
+            else:
+                split_parts = _split_hesitation_cleanly(turn.text, plan.language)
+                if split_parts is None:
+                    raise ValueError(f"Turn {turn.turn_id} user_hesitation missing valid split parts: {turn.text!r}")
+                turn.hesitation_parts = split_parts
 
         # Ensure backchannel turns carry valid short backchannels with diverse counts & timings
         if turn.event_type == "user_backchannel" and not turn.backchannels:
@@ -480,7 +560,11 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
         raise ValueError("Dialogue script must contain at least 2 turns.")
 
     # Auto-promote barge-in if assistant turn has spoken_prefix + unspoken_suffix followed by a user turn
-    target_barge_type = plan.pattern if plan.pattern in _BARGE_IN_TYPES else "barge_in_pivot"
+    mixed_slots = get_effective_mixed_slots(plan) if plan.pattern == "multi_turn_mixed" else []
+    planned_mixed_barge = next((s.barge_in_type for s in mixed_slots if s.is_interrupted_assistant and s.barge_in_type), None)
+    target_barge_type = (
+        plan.pattern if plan.pattern in _BARGE_IN_TYPES else (planned_mixed_barge or "barge_in_pivot")
+    )
     for idx in range(len(turns) - 1):
         if (
             turns[idx].speaker == "assistant"
@@ -490,6 +574,42 @@ def _normalize_turns(raw_turns: list[dict[str, Any]], plan: DialoguePlan) -> lis
             and turns[idx + 1].event_type == "normal"
         ):
             turns[idx + 1].event_type = target_barge_type  # type: ignore[assignment]
+
+    # Enforce planned multi_turn_mixed slot semantics (noise injection, double_start pairing, clean non-collision)
+    if plan.pattern == "multi_turn_mixed" and mixed_slots:
+        planned_noise_tids = {s.turn_id for s in mixed_slots if s.event_type == "noise_interference"}
+        for t in turns:
+            if t.turn_id in planned_noise_tids and t.speaker == "assistant" and not (t.spoken_prefix and t.unspoken_suffix):
+                t.event_type = "noise_interference"
+                t.inject_noise = True
+                if t.noise_trigger_ratio is None:
+                    t.noise_trigger_ratio = round(rng.uniform(0.25, 0.70), 2)
+        if any(s.event_type == "double_start" for s in mixed_slots) and not _has_double_start_pair(turns):
+            for s_idx in range(len(mixed_slots) - 1):
+                if (
+                    mixed_slots[s_idx].event_type == "double_start"
+                    and mixed_slots[s_idx + 1].event_type == "double_start"
+                    and s_idx + 1 < len(turns)
+                    and turns[s_idx].speaker == "assistant"
+                    and turns[s_idx + 1].speaker == "user"
+                ):
+                    turns[s_idx].event_type = "double_start"
+                    turns[s_idx + 1].event_type = "double_start"
+                    break
+        # Prevent conflicting overlays on interrupted assistant turns or double_start turns
+        for idx, t in enumerate(turns):
+            is_cut_asst = (
+                t.speaker == "assistant"
+                and idx + 1 < len(turns)
+                and turns[idx + 1].speaker == "user"
+                and turns[idx + 1].event_type in _BARGE_IN_TYPES
+            )
+            if is_cut_asst or t.event_type == "double_start":
+                t.backchannels = []
+                t.background_speeches = []
+                t.inject_noise = False
+                if is_cut_asst:
+                    t.event_type = "normal"
 
     # Guarantee every barge-in user turn has a preceding assistant turn with spoken_prefix & unspoken_suffix
     for idx in range(1, len(turns)):
@@ -670,7 +790,7 @@ def _verify_pattern_present(turns: list[TurnSpec], plan: DialoguePlan) -> None:
         raise ValueError("Pattern double_start missing adjacent assistant+user double_start turns.")
     if p == "multi_turn_mixed":
         distinct_events = sum(
-            [has_hesitation, has_barge_in, has_user_bc or has_asst_bc, has_noise, has_bg_user or has_bg_asst, has_double]
+            [has_hesitation, has_barge_in, has_user_bc, has_asst_bc, has_noise, has_bg_user, has_bg_asst, has_double]
         )
         if distinct_events < 2:
             raise ValueError(
@@ -698,6 +818,16 @@ async def _generate_two_pass_barge_in_raw_turns(
     Pass 2 NEVER receives `unspoken_suffix` — it sees ONLY `[prior turns, truncated spoken_prefix]` —
     so neither User Turn 3 nor Assistant Turn 4 can leak or hallucinate unspoken facts!
     """
+    mixed_slots = get_effective_mixed_slots(plan) if plan.pattern == "multi_turn_mixed" else []
+    cut_idx = next((idx for idx, s in enumerate(mixed_slots) if s.is_interrupted_assistant), 3) if mixed_slots else 1
+    p1_slots = mixed_slots[: cut_idx + 1] if mixed_slots else []
+    p2_slots = mixed_slots[cut_idx + 1 :] if mixed_slots else []
+    target_barge_ev = (
+        (mixed_slots[cut_idx].barge_in_type or "barge_in_pivot")
+        if mixed_slots
+        else plan.pattern
+    )
+
     pass1_msgs = build_barge_in_pass1_messages(plan)
     raw1 = await llm.generate(messages=pass1_msgs, json_mode=True, max_tokens=4096)
     parsed1 = _extract_json_object(raw1)
@@ -707,13 +837,18 @@ async def _generate_two_pass_barge_in_raw_turns(
 
     # Sanitize Pass 1 turns and validate the final interrupted assistant turn
     cleaned_p1: list[dict[str, Any]] = []
-    for idx, item in enumerate(p1_turns, start=1):
+    for idx, item in enumerate(p1_turns[: len(p1_slots) or len(p1_turns)], start=1):
         if not isinstance(item, dict):
             continue
-        cleaned_p1.append(_sanitize_raw_turn(item, idx=idx, plan=plan))
+        san = _sanitize_raw_turn(item, idx=idx, plan=plan)
+        if p1_slots and idx - 1 < len(p1_slots):
+            san["speaker"] = p1_slots[idx - 1].speaker
+        cleaned_p1.append(san)
 
     if len(cleaned_p1) < 2 or cleaned_p1[-1]["speaker"] != "assistant":
         raise ValueError("Pass 1 must end with an assistant turn to be interrupted.")
+    if p1_slots and len(cleaned_p1) != len(p1_slots):
+        raise ValueError(f"Pass 1 returned {len(cleaned_p1)} turns, expected {len(p1_slots)}.")
 
     asst_turn = cleaned_p1[-1]
     prefix = (asst_turn.get("spoken_prefix") or "").strip()
@@ -723,7 +858,7 @@ async def _generate_two_pass_barge_in_raw_turns(
     # so Pass 2 is STILL 100% blind to `unspoken_suffix`!
     if not prefix or not _has_sufficient_unspoken_suffix(suffix, plan.language):
         full_txt = str(asst_turn.get("text") or "").strip()
-        ratio = 0.28 if plan.pattern == "barge_in_modify" else 0.50
+        ratio = 0.28 if target_barge_ev == "barge_in_modify" else 0.50
         if plan.language == "en":
             words = full_txt.split()
             if len(words) < 7:
@@ -757,10 +892,10 @@ async def _generate_two_pass_barge_in_raw_turns(
     if not isinstance(p2_turns, list) or len(p2_turns) < 1:
         raise ValueError("Pass 2 JSON missing continuation turns.")
 
-    target_barge_ev = "barge_in_pivot" if plan.pattern == "multi_turn_mixed" else plan.pattern
+    max_p2 = len(p2_slots) if p2_slots else 2
     cleaned_p2: list[dict[str, Any]] = []
     base_tid = len(cleaned_p1)
-    for k, item in enumerate(p2_turns[:2], start=1):
+    for k, item in enumerate(p2_turns[:max_p2], start=1):
         if not isinstance(item, dict):
             continue
         san = _sanitize_raw_turn(item, idx=base_tid + k, plan=plan)
@@ -768,6 +903,11 @@ async def _generate_two_pass_barge_in_raw_turns(
         if k == 1:
             san["speaker"] = "user"
             san["event_type"] = target_barge_ev
+        elif p2_slots and k - 1 < len(p2_slots):
+            slot = p2_slots[k - 1]
+            san["speaker"] = slot.speaker
+            if slot.event_type == "double_start":
+                san["event_type"] = "double_start"
         else:
             san["speaker"] = "assistant"
             san["event_type"] = "normal"
@@ -775,6 +915,8 @@ async def _generate_two_pass_barge_in_raw_turns(
 
     if not cleaned_p2 or cleaned_p2[0]["speaker"] != "user":
         raise ValueError("Pass 2 must begin with the interrupting user turn.")
+    if p2_slots and len(cleaned_p2) != len(p2_slots):
+        raise ValueError(f"Pass 2 returned {len(cleaned_p2)} turns, expected {len(p2_slots)}.")
 
     # Re-index turn_ids sequentially 1..N
     merged = cleaned_p1 + cleaned_p2
@@ -790,8 +932,9 @@ async def generate_dialogue_script(
 ) -> DialogueScript:
     """Stage 1: Generate a structured, validated full-duplex DialogueScript using TextLLM."""
     rng = random.Random(plan.seed)
-    use_two_pass = plan.pattern in TWO_PASS_BARGE_IN_PATTERNS
+    use_two_pass = plan_uses_two_pass(plan)
     messages = None if use_two_pass else build_script_messages(plan)
+    has_bg = plan_has_bystander(plan)
 
     last_err: Exception | None = None
     for attempt in range(max_retries):
@@ -829,9 +972,9 @@ async def generate_dialogue_script(
                 llm_model=llm.name,
                 user_emotion=plan.user_emotion,
                 user_emotion_instruct=plan.user_emotion_instruct,
-                bystander_scenario=plan.bystander_scenario if plan.pattern in ("bystander_during_user", "bystander_during_assistant") else None,
-                bystander_emotion=plan.bystander_emotion if plan.pattern in ("bystander_during_user", "bystander_during_assistant") else None,
-                bystander_emotion_instruct=plan.bystander_emotion_instruct if plan.pattern in ("bystander_during_user", "bystander_during_assistant") else None,
+                bystander_scenario=plan.bystander_scenario if has_bg else None,
+                bystander_emotion=plan.bystander_emotion if has_bg else None,
+                bystander_emotion_instruct=plan.bystander_emotion_instruct if has_bg else None,
             )
         except Exception as exc:
             last_err = exc

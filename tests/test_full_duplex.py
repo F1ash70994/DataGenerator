@@ -1523,6 +1523,216 @@ class TestFullDuplexPipeline(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_user_hesitation_rejects_filler_only_hmm_prefixes(self) -> None:
+        from datagen.tasks.full_duplex.planner import sample_plan
+        from datagen.tasks.full_duplex.script_gen import _is_valid_hesitation_parts, _normalize_turns
+
+        # Filler-only EN & ZH prefixes MUST be rejected
+        bad_en = [
+            ["Hmm,", "I want to book a flight to Denver next Friday."],
+            ["Um, let me think,", "can you check the train schedule?"],
+            ["Well...", "I need to reschedule my appointment."],
+            ["Uh, maybe", "we should move the meeting to Tuesday."],
+        ]
+        for parts in bad_en:
+            ok, reason = _is_valid_hesitation_parts(parts, "en")
+            self.assertFalse(ok, f"Expected filler-only EN hesitation to fail: {parts}")
+            self.assertTrue(reason)
+
+        bad_zh = [
+            ["嗯，", "我想查一下明天去上海的高铁票。"],
+            ["那个，让我想想", "明天下午三点帮我约个会议室。"],
+            ["呃，这个", "帮我看看信用卡账单吧。"],
+            ["我想", "订一张明天去北京的机票。"],
+        ]
+        for parts in bad_zh:
+            ok, reason = _is_valid_hesitation_parts(parts, "zh")
+            self.assertFalse(ok, f"Expected filler-only ZH hesitation to fail: {parts}")
+            self.assertTrue(reason)
+
+        # Genuine mid-thought pauses MUST pass
+        good_en = [
+            ["I want to reschedule my dentist visit to", "uh, next Thursday afternoon if open."],
+            ["Could you check nonstop flights to", "um, Chicago next Tuesday morning?"],
+        ]
+        for parts in good_en:
+            ok, reason = _is_valid_hesitation_parts(parts, "en")
+            self.assertTrue(ok, f"Expected valid EN hesitation to pass: {parts} ({reason})")
+
+        good_zh = [
+            ["帮我查一下下周五从北京飞", "呃，飞成都或者重庆的直飞航班。"],
+            ["我想把明天下午的会议改到", "嗯，周四上午十点左右吧。"],
+        ]
+        for parts in good_zh:
+            ok, reason = _is_valid_hesitation_parts(parts, "zh")
+            self.assertTrue(ok, f"Expected valid ZH hesitation to pass: {parts} ({reason})")
+
+        # _normalize_turns must raise ValueError when LLM returns 'Hmm,' as hesitation_parts[0]
+        cfg = FullDuplexConfig()
+        plan_en = sample_plan(idx=5, sample_id="hes_bad_en", cfg=cfg, forced_pattern="user_hesitation_hold", forced_language="en")
+        with self.assertRaises(ValueError):
+            _normalize_turns(
+                [
+                    {
+                        "turn_id": 1,
+                        "speaker": "user",
+                        "event_type": "user_hesitation",
+                        "text": "Hmm, I want to check flights to Boston.",
+                        "hesitation_parts": ["Hmm,", "I want to check flights to Boston."],
+                    },
+                    {
+                        "turn_id": 2,
+                        "speaker": "assistant",
+                        "event_type": "normal",
+                        "text": "Sure, I can help check flights to Boston.",
+                    },
+                ],
+                plan_en,
+            )
+
+    def test_dynamic_multi_turn_mixed_all_combinations_render_and_pass_qc(self) -> None:
+        """Verify dynamic multi_turn_mixed covers all 11 atomic events, varied Turn 1 & shapes, and every combo renders & passes QC."""
+        from datagen.providers.aligner import ProportionalAligner
+        from datagen.providers.base import WeightedRouter
+        from datagen.providers.llm import MockTextLLM
+        from datagen.providers.tts import MockTTSProvider
+        from datagen.tasks.full_duplex.planner import plan_uses_two_pass, sample_plan
+        from datagen.tasks.full_duplex.qc import evaluate_sample
+        from datagen.tasks.full_duplex.renderer import FullDuplexRenderer, VoiceBank
+        from datagen.tasks.full_duplex.script_gen import generate_dialogue_script
+
+        cfg = FullDuplexConfig(seed=101)
+        plans = [
+            sample_plan(
+                idx=i,
+                sample_id=f"mix_{i:03d}",
+                cfg=cfg,
+                forced_pattern="multi_turn_mixed",
+                forced_language="zh" if i % 2 == 0 else "en",
+            )
+            for i in range(80)
+        ]
+
+        expected_atomic = {
+            "user_hesitation",
+            "barge_in_modify",
+            "barge_in_correction",
+            "barge_in_pivot",
+            "barge_in_stop",
+            "user_backchannel",
+            "noise_interference",
+            "bystander_during_user",
+            "bystander_during_assistant",
+            "assistant_backchannel",
+            "double_start",
+        }
+        seen_events: set[str] = set()
+        turn1_events: set[str] = set()
+        seen_turn_counts: set[int] = set()
+        seen_barge_turn_ids: set[int] = set()
+        two_pass_count = 0
+        single_pass_count = 0
+
+        for p in plans:
+            slots = p.mixed_turn_slots
+            self.assertGreaterEqual(len(slots), 6)
+            self.assertLessEqual(len(slots), 8)
+            self.assertEqual(slots[0].speaker, "user")
+            self.assertEqual(slots[-1].speaker, "assistant")
+            seen_turn_counts.add(len(slots))
+            turn1_events.add(slots[0].event_type)
+            if plan_uses_two_pass(p):
+                two_pass_count += 1
+            else:
+                single_pass_count += 1
+            for s in slots:
+                if s.event_type != "normal":
+                    seen_events.add(s.event_type)
+                if s.is_interrupted_assistant:
+                    seen_barge_turn_ids.add(s.turn_id)
+                    self.assertEqual(s.event_type, "normal", "Interrupted assistant turn must not carry conflicting event")
+
+        self.assertEqual(seen_events, expected_atomic, f"Missing atomic events: {expected_atomic - seen_events}")
+        self.assertIn("normal", turn1_events, "Turn 1 should frequently start normal (not always user_hesitation)")
+        self.assertGreaterEqual(len(turn1_events), 3, f"Turn 1 should vary across user event types, got {turn1_events}")
+        self.assertTrue({6, 7, 8}.issubset(seen_turn_counts), f"Expected 6, 7, and 8 turn shapes, got {seen_turn_counts}")
+        self.assertGreater(two_pass_count, 0)
+        self.assertGreater(single_pass_count, 0)
+        self.assertGreaterEqual(len(seen_barge_turn_ids), 2, f"Barge-in should vary positions, got {seen_barge_turn_ids}")
+
+        # Pick a representative subset covering EVERY atomic event + single-pass + two-pass + 6/7/8 turns in ZH & EN,
+        # then run the FULL end-to-end pipeline (script -> TTS render -> Stage 4 QC)!
+        selected: list[Any] = []
+        covered: set[str] = set()
+        covered_shapes: set[tuple[str, int, bool]] = set()
+        for p in plans:
+            evs = {s.event_type for s in p.mixed_turn_slots if s.event_type != "normal"}
+            shape_key = (p.language, len(p.mixed_turn_slots), plan_uses_two_pass(p))
+            if (evs - covered) or (shape_key not in covered_shapes):
+                selected.append(p)
+                covered |= evs
+                covered_shapes.add(shape_key)
+            if covered == expected_atomic and len(selected) >= 20:
+                break
+
+        async def _run() -> None:
+            llm_router = WeightedRouter([(MockTextLLM(), 1.0)])
+            tts_router = WeightedRouter([(MockTTSProvider(sample_rate=16000), 1.0)])
+            renderer = FullDuplexRenderer(
+                cfg=cfg,
+                tts_router=tts_router,
+                aligner=ProportionalAligner(),
+                voice_bank=VoiceBank.from_jsonl(None),
+            )
+            mock_llm = MockTextLLM()
+
+            with tempfile.TemporaryDirectory() as td:
+                tmpdir = Path(td)
+                audio_dir = tmpdir / "audio"
+                audio_dir.mkdir(parents=True, exist_ok=True)
+                rendered_event_types: set[str] = set()
+
+                for p in selected:
+                    script = await generate_dialogue_script(p, llm_router)
+                    sample = await renderer.render_sample(script, audio_dir=audio_dir)
+                    qc = await evaluate_sample(sample, cfg.qc, base_dir=tmpdir, text_llm=mock_llm)
+                    self.assertTrue(
+                        qc.passed,
+                        f"Mixed sample {p.sample_id} (lang={p.language}, events={p.planned_events}) failed QC: {qc.reasons}",
+                    )
+                    self.assertEqual(sample.stereo_audio.channels, 2)
+                    self.assertGreater(sample.duration_ms, 2000)
+                    for ev in sample.events:
+                        rendered_event_types.add(ev.event_type)
+                        self.assertGreaterEqual(ev.start_ms, 0)
+                        self.assertGreater(ev.end_ms, ev.start_ms)
+                        self.assertLessEqual(ev.end_ms, sample.duration_ms + 5)
+
+                # Confirm all key acoustic event representations actually rendered onto the stereo timeline
+                for must_have in (
+                    "user_hesitation",
+                    "hesitation_pause_hold",
+                    "interrupted_turn",
+                    "barge_in_modify",
+                    "barge_in_correction",
+                    "barge_in_pivot",
+                    "barge_in_stop",
+                    "user_backchannel_clip",
+                    "assistant_backchannel_clip",
+                    "background_speech_during_user",
+                    "background_speech_during_assistant",
+                    "transient_noise_interference",
+                    "double_start_yield",
+                    "double_start",
+                ):
+                    self.assertIn(
+                        must_have,
+                        rendered_event_types,
+                        f"Expected rendered event {must_have!r} across multi_turn_mixed combos; got {sorted(rendered_event_types)}",
+                    )
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

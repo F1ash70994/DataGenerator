@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from datagen.core.config import FullDuplexConfig
@@ -211,6 +211,171 @@ PATTERN_EVENTS: dict[PatternType, list[EventType]] = {
 
 
 @dataclass
+class MixedTurnSlot:
+    turn_id: int
+    speaker: Literal["user", "assistant"]
+    event_type: EventType
+    is_interrupted_assistant: bool = False
+    barge_in_type: EventType | None = None
+
+
+_MIXED_BARGE_ALL: list[EventType] = [
+    "barge_in_modify",
+    "barge_in_correction",
+    "barge_in_pivot",
+    "barge_in_stop",
+]
+_MIXED_BARGE_CONT: list[EventType] = [
+    "barge_in_modify",
+    "barge_in_correction",
+    "barge_in_pivot",
+]
+_MIXED_USER_EVENTS: list[EventType] = [
+    "user_hesitation",
+    "assistant_backchannel",
+    "bystander_during_user",
+]
+_MIXED_ASST_EVENTS: list[EventType] = [
+    "user_backchannel",
+    "bystander_during_assistant",
+    "noise_interference",
+]
+
+
+def build_mixed_turn_slots(rng: random.Random) -> list[MixedTurnSlot]:
+    """Build a collision-free, diverse 6~8 turn multi_turn_mixed skeleton combining 2~4 random full-duplex events."""
+    shape = rng.choices(
+        ["6_turn", "8_turn", "7_turn_ds_early", "7_turn_ds_late"],
+        weights=[0.44, 0.30, 0.13, 0.13],
+        k=1,
+    )[0]
+
+    slots: list[MixedTurnSlot] = []
+    has_double_start = False
+    if shape == "6_turn":
+        speakers: list[Literal["user", "assistant"]] = ["user", "assistant"] * 3
+        slots = [MixedTurnSlot(turn_id=i + 1, speaker=spk, event_type="normal") for i, spk in enumerate(speakers)]
+    elif shape == "8_turn":
+        speakers = ["user", "assistant"] * 4
+        slots = [MixedTurnSlot(turn_id=i + 1, speaker=spk, event_type="normal") for i, spk in enumerate(speakers)]
+    elif shape == "7_turn_ds_early":
+        has_double_start = True
+        seq: list[tuple[Literal["user", "assistant"], EventType]] = [
+            ("user", "normal"),
+            ("assistant", "normal"),
+            ("assistant", "double_start"),
+            ("user", "double_start"),
+            ("assistant", "normal"),
+            ("user", "normal"),
+            ("assistant", "normal"),
+        ]
+        slots = [MixedTurnSlot(turn_id=i + 1, speaker=spk, event_type=ev) for i, (spk, ev) in enumerate(seq)]
+    else:  # 7_turn_ds_late
+        has_double_start = True
+        seq = [
+            ("user", "normal"),
+            ("assistant", "normal"),
+            ("user", "normal"),
+            ("assistant", "normal"),
+            ("assistant", "double_start"),
+            ("user", "double_start"),
+            ("assistant", "normal"),
+        ]
+        slots = [MixedTurnSlot(turn_id=i + 1, speaker=spk, event_type=ev) for i, (spk, ev) in enumerate(seq)]
+
+    # Optionally insert 1 valid barge-in triple (interrupted assistant -> barge_in_* user -> normal assistant)
+    has_barge_in = False
+    locked_normal_ids: set[int] = set()
+    include_barge_prob = 0.50 if has_double_start else 0.80
+    if rng.random() < include_barge_prob:
+        eligible_ks = [
+            k
+            for k in range(len(slots) - 2)
+            if slots[k].speaker == "assistant"
+            and slots[k + 1].speaker == "user"
+            and slots[k + 2].speaker == "assistant"
+            and slots[k].event_type == "normal"
+            and slots[k + 1].event_type == "normal"
+            and slots[k + 2].event_type == "normal"
+        ]
+        if eligible_ks:
+            k = rng.choice(eligible_ks)
+            is_final_triple = k + 2 == len(slots) - 1
+            if is_final_triple:
+                barge_type = rng.choices(_MIXED_BARGE_ALL, weights=[0.25, 0.30, 0.30, 0.15], k=1)[0]
+            else:
+                barge_type = rng.choices(_MIXED_BARGE_CONT, weights=[0.30, 0.35, 0.35], k=1)[0]
+            slots[k].is_interrupted_assistant = True
+            slots[k].barge_in_type = barge_type
+            slots[k + 1].event_type = barge_type
+            if barge_type == "barge_in_stop":
+                # Keep the ultra-short stop confirmation clean (no backchannel/bystander/noise overlay)
+                locked_normal_ids.add(slots[k + 2].turn_id)
+            has_barge_in = True
+
+    # Populate remaining normal user/assistant slots with 1~3 additional diverse events (total 2~4 distinct events)
+    current_count = int(has_double_start) + int(has_barge_in)
+    target_count = max(2, rng.choices([2, 3, 4], weights=[0.25, 0.50, 0.25], k=1)[0])
+    used_events: set[EventType] = set()
+    has_bystander = False
+
+    while current_count < target_count:
+        avail_user = [s for s in slots if s.speaker == "user" and s.event_type == "normal"]
+        avail_asst = [
+            s
+            for s in slots
+            if s.speaker == "assistant"
+            and s.event_type == "normal"
+            and not s.is_interrupted_assistant
+            and s.turn_id not in locked_normal_ids
+        ]
+        candidates: list[tuple[EventType, list[MixedTurnSlot]]] = []
+        if avail_user:
+            for ev in _MIXED_USER_EVENTS:
+                if ev in used_events:
+                    continue
+                if has_bystander and ev.startswith("bystander_"):
+                    continue
+                candidates.append((ev, avail_user))
+        if avail_asst:
+            for ev in _MIXED_ASST_EVENTS:
+                if ev in used_events:
+                    continue
+                if has_bystander and ev.startswith("bystander_"):
+                    continue
+                candidates.append((ev, avail_asst))
+        if not candidates:
+            break
+        ev, pool_slots = rng.choice(candidates)
+        chosen_slot = rng.choice(pool_slots)
+        chosen_slot.event_type = ev
+        used_events.add(ev)
+        if ev.startswith("bystander_"):
+            has_bystander = True
+        current_count += 1
+
+    return slots
+
+
+def _default_classic_mixed_slots() -> list[MixedTurnSlot]:
+    """Backwards-compatible fallback skeleton when a DialoguePlan is constructed manually without mixed_turn_slots."""
+    return [
+        MixedTurnSlot(turn_id=1, speaker="user", event_type="user_hesitation"),
+        MixedTurnSlot(turn_id=2, speaker="assistant", event_type="user_backchannel"),
+        MixedTurnSlot(turn_id=3, speaker="user", event_type="normal"),
+        MixedTurnSlot(
+            turn_id=4,
+            speaker="assistant",
+            event_type="normal",
+            is_interrupted_assistant=True,
+            barge_in_type="barge_in_pivot",
+        ),
+        MixedTurnSlot(turn_id=5, speaker="user", event_type="barge_in_pivot"),
+        MixedTurnSlot(turn_id=6, speaker="assistant", event_type="normal"),
+    ]
+
+
+@dataclass
 class DialoguePlan:
     sample_id: str
     seed: int
@@ -232,6 +397,32 @@ class DialoguePlan:
     bystander_count: int = 1
     backchannel_count: int = 1
     backchannel_turn_mode: Literal["early_turn", "late_turn", "multi_turn"] = "early_turn"
+    mixed_turn_slots: list[MixedTurnSlot] = field(default_factory=list)
+
+
+def get_effective_mixed_slots(plan: DialoguePlan) -> list[MixedTurnSlot]:
+    if plan.pattern != "multi_turn_mixed":
+        return []
+    return list(plan.mixed_turn_slots) if plan.mixed_turn_slots else _default_classic_mixed_slots()
+
+
+def plan_uses_two_pass(plan: DialoguePlan) -> bool:
+    if plan.pattern in ("barge_in_modify", "barge_in_correction", "barge_in_pivot", "barge_in_stop"):
+        return True
+    if plan.pattern == "multi_turn_mixed":
+        return any(s.is_interrupted_assistant for s in get_effective_mixed_slots(plan))
+    return False
+
+
+def plan_has_bystander(plan: DialoguePlan) -> bool:
+    if plan.pattern in ("bystander_during_user", "bystander_during_assistant"):
+        return True
+    if plan.pattern == "multi_turn_mixed":
+        return any(
+            s.event_type in ("bystander_during_user", "bystander_during_assistant")
+            for s in get_effective_mixed_slots(plan)
+        )
+    return False
 
 
 def sample_plan(
@@ -273,6 +464,14 @@ def sample_plan(
         ["early_turn", "late_turn", "multi_turn"], weights=[0.50, 0.30, 0.20], k=1
     )[0]  # type: ignore[assignment]
     planned_events = list(PATTERN_EVENTS[pattern])
+    mixed_turn_slots: list[MixedTurnSlot] = []
+    if pattern == "multi_turn_mixed":
+        mixed_turn_slots = build_mixed_turn_slots(rng)
+        seen_evs: list[EventType] = []
+        for s in mixed_turn_slots:
+            if s.event_type != "normal" and s.event_type not in seen_evs:
+                seen_evs.append(s.event_type)
+        planned_events = seen_evs + ["normal"]
 
     return DialoguePlan(
         sample_id=sample_id,
@@ -295,6 +494,7 @@ def sample_plan(
         bystander_count=bg_count,
         backchannel_count=bc_count,
         backchannel_turn_mode=bc_turn_mode,
+        mixed_turn_slots=mixed_turn_slots,
     )
 
 
@@ -346,6 +546,223 @@ def build_script_messages(plan: DialoguePlan) -> list[dict[str, str]]:
     if plan.language == "en":
         return _build_en_messages(plan)
     return _build_zh_messages(plan)
+
+
+_ZH_HESITATION_RULE = (
+    "必须给出 hesitation_parts（长度为 2 的字符串列表，格式 [\"<未说完的实质性前半句>\", \"<停顿后接续说完的后半句>\"]）。"
+    "【严格禁止】前半段只写“嗯”“呃”“那个”“让我想想”等空洞语气词！前半段必须先说出至少 4 个字的实质性内容"
+    "（例如“帮我查一下下周五从北京飞”“我想把预约的时间改到”），在句中语义未完成处自然停顿，再由后半段接完（如“呃，飞成都或者重庆的直飞航班。”）"
+)
+
+_EN_HESITATION_RULE = (
+    "MUST provide hesitation_parts (a 2-string list [\"<incomplete substantive first half>\", \"<continuation after pausing>\"]). "
+    "STRICTLY FORBIDDEN to make the first half just a filler like 'Hmm,', 'Um,', 'Well,', or 'Let me think,'! "
+    "The first half MUST already state at least 3 substantive words before pausing mid-thought "
+    "(e.g. [\"I want to reschedule my appointment to\", \"uh, next Thursday afternoon if it's open.\"])."
+)
+
+
+def _format_mixed_slots_zh(slots: list[MixedTurnSlot], plan: DialoguePlan) -> str:
+    lines: list[str] = []
+    for idx, s in enumerate(slots):
+        tid = s.turn_id
+        prev_is_stop = idx > 0 and slots[idx - 1].event_type == "barge_in_stop"
+        next_is_ds_asst = (
+            idx + 1 < len(slots)
+            and slots[idx + 1].speaker == "assistant"
+            and slots[idx + 1].event_type == "double_start"
+        )
+        ds_finish_hint_zh = "（本轮把当前小任务干净利落收尾，不要以反问结尾，方便下一轮主动开启新提醒）" if next_is_ds_asst else ""
+        if s.is_interrupted_assistant:
+            bt = s.barge_in_type or "barge_in_pivot"
+            if bt == "barge_in_modify":
+                lines.append(
+                    f"- 第 {tid} 轮 assistant（event_type='normal'，总长 35~60 字）：准备完整回答，必须拆为 "
+                    f"spoken_prefix（仅占前 15%~35%，即 8~18 字的自然过渡/确认开头，尚未报出具体结果）和 "
+                    f"unspoken_suffix（原本要报出的具体结果与后半句，不少于 15 字），且 text == spoken_prefix + unspoken_suffix；"
+                )
+            elif bt == "barge_in_correction":
+                lines.append(
+                    f"- 第 {tid} 轮 assistant（event_type='normal'，总长 38~65 字）：详细回答，必须拆为 "
+                    f"spoken_prefix（占 40%~65%，不少于 15 字，必须已报出具体参数/事实供用户纠正）和 "
+                    f"unspoken_suffix（剩余补充，不少于 10 字），且 text == spoken_prefix + unspoken_suffix；"
+                )
+            elif bt == "barge_in_stop":
+                lines.append(
+                    f"- 第 {tid} 轮 assistant（event_type='normal'，总长 40~65 字）：长段播报或详细说明，必须拆为 "
+                    f"spoken_prefix（占 35%~60%）和 unspoken_suffix（不少于 12 字），且 text == spoken_prefix + unspoken_suffix；"
+                )
+            else:
+                lines.append(
+                    f"- 第 {tid} 轮 assistant（event_type='normal'，总长 40~65 字）：长段介绍，必须拆为 "
+                    f"spoken_prefix（占 40%~65%，已给出至少一个具体方案/事实）和 "
+                    f"unspoken_suffix（第二个方案或补充细节，不少于 10 字），且 text == spoken_prefix + unspoken_suffix；"
+                )
+        elif s.event_type == "user_hesitation":
+            lines.append(f"- 第 {tid} 轮 user（event_type='user_hesitation'）：句中自然思考停顿，{_ZH_HESITATION_RULE}；")
+        elif s.event_type == "user_backchannel":
+            lines.append(
+                f"- 第 {tid} 轮 assistant（event_type='user_backchannel'，30~50 字）：完整回答，并在 backchannels 中给出 1~2 条极简 user 附和"
+                f"（≤3 汉字，如“嗯”“明白”“对”，trigger_ratio 分布在 0.25~0.80）；"
+            )
+        elif s.event_type == "assistant_backchannel":
+            lines.append(
+                f"- 第 {tid} 轮 user（event_type='assistant_backchannel'，32~52 字）：较长口语叙述，并在 backchannels 中给出 1~2 条极简 assistant 附和"
+                f"（≤3 汉字，如“嗯嗯”“明白”“好的”，trigger_ratio 分布在 0.25~0.80）；"
+            )
+        elif s.event_type == "bystander_during_user":
+            lines.append(
+                f"- 第 {tid} 轮 user（event_type='bystander_during_user'）：围绕主场景清晰表达，并在 background_speeches 中生成 {plan.bystander_count} 条"
+                "紧扣【背景旁人独立话题】的旁人台词（格式 [{\"text\":\"<旁人台词>\",\"trigger_ratio\":0.24,\"speaker_idx\":1}]，严禁主对话提及旁人）；"
+            )
+        elif s.event_type == "bystander_during_assistant":
+            lines.append(
+                f"- 第 {tid} 轮 assistant（event_type='bystander_during_assistant'，35~55 字）：完整专注回答用户，并在 background_speeches 中生成 "
+                f"{plan.bystander_count} 条"
+                "紧扣【背景旁人独立话题】的旁人台词（格式 [{\"text\":\"<旁人台词>\",\"trigger_ratio\":0.28,\"speaker_idx\":1}]，严禁助手提及旁人或干扰）；"
+            )
+        elif s.event_type == "noise_interference":
+            # Deliberately keep prompt 100% pure ('normal') to prevent fourth-wall meta-leakage; noise is injected post-LLM.
+            lines.append(f"- 第 {tid} 轮 assistant（event_type='normal'，35~55 字）：给出内容充实、条理清晰的完整回答，全程只专注回答用户；")
+        elif s.event_type == "double_start" and s.speaker == "assistant":
+            lines.append(f"- 第 {tid} 轮 assistant（event_type='double_start'）：主动开口追问或补充提醒（将与下一轮 user 同时开口并礼让闭嘴）；")
+        elif s.event_type == "double_start" and s.speaker == "user":
+            lines.append(f"- 第 {tid} 轮 user（event_type='double_start'）：几乎同时开口提出新的要求或想法（助手会礼让并在下一轮回应）；")
+        elif s.event_type == "barge_in_modify":
+            lines.append(
+                f"- 第 {tid} 轮 user（event_type='barge_in_modify'）：趁助手刚说完过渡确认句、还没报出结果前极早插话修改或补充自己的原始需求（绝不能引用未说出的结果）；"
+            )
+        elif s.event_type == "barge_in_correction":
+            lines.append(
+                f"- 第 {tid} 轮 user（event_type='barge_in_correction'）：严格只针对上方已说出的具体参数/事实纠错或改口（绝不能提及未说出的任何信息）；"
+            )
+        elif s.event_type == "barge_in_pivot":
+            lines.append(
+                f"- 第 {tid} 轮 user（event_type='barge_in_pivot'）：严格只针对上方助手已说出口的内容追问细节，或切换新要求（绝不能引用未说出的选项或数字）；"
+            )
+        elif s.event_type == "barge_in_stop":
+            lines.append(f"- 第 {tid} 轮 user（event_type='barge_in_stop'）：直接叫停助手（如“停一下不用念了”“好了我知道了”）；")
+        elif prev_is_stop:
+            lines.append(f"- 第 {tid} 轮 assistant（event_type='normal'）：极简确认停止（5~10 字）；")
+        elif s.speaker == "user":
+            lines.append(f"- 第 {tid} 轮 user（event_type='normal'）：围绕主场景自然提问或追问；")
+        else:
+            lines.append(f"- 第 {tid} 轮 assistant（event_type='normal'）：只基于实际已说出的上下文自然完整回应{ds_finish_hint_zh}；")
+    return "\n".join(lines)
+
+
+def _format_mixed_slots_en(slots: list[MixedTurnSlot], plan: DialoguePlan) -> str:
+    lines: list[str] = []
+    for idx, s in enumerate(slots):
+        tid = s.turn_id
+        prev_is_stop = idx > 0 and slots[idx - 1].event_type == "barge_in_stop"
+        next_is_ds_asst = (
+            idx + 1 < len(slots)
+            and slots[idx + 1].speaker == "assistant"
+            and slots[idx + 1].event_type == "double_start"
+        )
+        ds_finish_hint_en = (
+            " (wrap up the current mini-task cleanly without ending in a question, "
+            "so the proactive double_start next turn flows naturally)"
+            if next_is_ds_asst
+            else ""
+        )
+        if s.is_interrupted_assistant:
+            bt = s.barge_in_type or "barge_in_pivot"
+            if bt == "barge_in_modify":
+                lines.append(
+                    f"- Turn {tid} assistant (event_type='normal', 24-42 words): starts responding, MUST split into "
+                    f"spoken_prefix (first 15%-35% ONLY, 6-13 words brief opening/confirmation BEFORE giving results) and "
+                    f"unspoken_suffix (planned detailed answer >= 10 words), text == spoken_prefix + unspoken_suffix;"
+                )
+            elif bt == "barge_in_correction":
+                lines.append(
+                    f"- Turn {tid} assistant (event_type='normal', 26-44 words): detailed answer split into "
+                    f"spoken_prefix (40%-65%, >= 10 words, MUST already state concrete facts/parameters to correct) and "
+                    f"unspoken_suffix (remaining details >= 6 words), text == spoken_prefix + unspoken_suffix;"
+                )
+            elif bt == "barge_in_stop":
+                lines.append(
+                    f"- Turn {tid} assistant (event_type='normal', 26-44 words): longer readout split into "
+                    f"spoken_prefix (35%-60%) and unspoken_suffix (>= 8 words), text == spoken_prefix + unspoken_suffix;"
+                )
+            else:
+                lines.append(
+                    f"- Turn {tid} assistant (event_type='normal', 26-44 words): longer reply split into "
+                    f"spoken_prefix (40%-65%, already containing at least one concrete option/fact) and "
+                    f"unspoken_suffix (remaining details >= 6 words), text == spoken_prefix + unspoken_suffix;"
+                )
+        elif s.event_type == "user_hesitation":
+            lines.append(f"- Turn {tid} user (event_type='user_hesitation'): pauses mid-thought; {_EN_HESITATION_RULE}")
+        elif s.event_type == "user_backchannel":
+            lines.append(
+                f"- Turn {tid} assistant (event_type='user_backchannel', 22-38 words): complete answer with 1-2 ultra-short user backchannel(s) "
+                f"(STRICTLY 1-2 words max like 'uh-huh', 'yeah', 'got it', trigger_ratio in 0.25..0.80);"
+            )
+        elif s.event_type == "assistant_backchannel":
+            lines.append(
+                f"- Turn {tid} user (event_type='assistant_backchannel', 22-38 words): longer spoken narration with 1-2 ultra-short assistant backchannel(s) "
+                f"(STRICTLY 1-2 words max like 'mm-hmm', 'got it', 'okay', trigger_ratio in 0.25..0.80);"
+            )
+        elif s.event_type == "bystander_during_user":
+            lines.append(
+                f"- Turn {tid} user (event_type='bystander_during_user'): clear main-topic request with {plan.bystander_count} `background_speeches` item(s) "
+                f"strictly on the Bystander independent topic ([{{\"text\":\"<line>\",\"trigger_ratio\":0.24,\"speaker_idx\":1}}]; NEVER mention bystanders in main dialogue);"
+            )
+        elif s.event_type == "bystander_during_assistant":
+            lines.append(
+                f"- Turn {tid} assistant (event_type='bystander_during_assistant', 22-38 words): complete reply focused solely on the user with {plan.bystander_count} "
+                f"`background_speeches` item(s) strictly on the Bystander independent topic ([{{\"text\":\"<line>\",\"trigger_ratio\":0.28,\"speaker_idx\":1}}]; NEVER acknowledge bystanders);"
+            )
+        elif s.event_type == "noise_interference":
+            # Deliberately keep prompt 100% pure ('normal'); noise burst is injected programmatically post-LLM.
+            lines.append(f"- Turn {tid} assistant (event_type='normal', 22-38 words): complete, informative reply focused solely on answering the user;")
+        elif s.event_type == "double_start" and s.speaker == "assistant":
+            lines.append(f"- Turn {tid} assistant (event_type='double_start'): starts a proactive follow-up (will collide with next user turn and yield);")
+        elif s.event_type == "double_start" and s.speaker == "user":
+            lines.append(f"- Turn {tid} user (event_type='double_start'): starts almost simultaneously with a new request (assistant yields and responds next);")
+        elif s.event_type == "barge_in_modify":
+            lines.append(
+                f"- Turn {tid} user (event_type='barge_in_modify'): interrupts early right after the assistant's brief opening to change or add constraints to their own request (NEVER referencing unstated results);"
+            )
+        elif s.event_type == "barge_in_correction":
+            lines.append(
+                f"- Turn {tid} user (event_type='barge_in_correction'): corrects a specific detail ONLY from prior spoken turns or the spoken prefix above;"
+            )
+        elif s.event_type == "barge_in_pivot":
+            lines.append(
+                f"- Turn {tid} user (event_type='barge_in_pivot'): asks a follow-up strictly about what the assistant ALREADY spoke above, OR pivots to a new request (NEVER referencing unspoken options);"
+            )
+        elif s.event_type == "barge_in_stop":
+            lines.append(f"- Turn {tid} user (event_type='barge_in_stop'): tells the assistant to stop (e.g. 'Okay stop, that is enough');")
+        elif prev_is_stop:
+            lines.append(f"- Turn {tid} assistant (event_type='normal'): ultra-brief stop confirmation (2-5 words);")
+        elif s.speaker == "user":
+            lines.append(f"- Turn {tid} user (event_type='normal'): natural spoken request or follow-up on the main scenario;")
+        else:
+            lines.append(f"- Turn {tid} assistant (event_type='normal'): natural reply based strictly on spoken context{ds_finish_hint_en};")
+    return "\n".join(lines)
+
+
+def _bg_block_zh(plan: DialoguePlan) -> str:
+    if not plan.bystander_scenario:
+        return ""
+    return (
+        f"背景旁人独立话题：{plan.bystander_scenario}（与主场景完全无关，由 {plan.bystander_count} 位旁人开口，"
+        f"旁人身份倾向：{plan.bystander_persona}；旁人情绪与口吻：{plan.bystander_emotion_label}，"
+        f"{plan.bystander_emotion_instruct}；请围绕该旁人话题自然原创，不要套用拿快递/吃面等千篇一律的句子）\n"
+    )
+
+
+def _bg_block_en(plan: DialoguePlan) -> str:
+    if not plan.bystander_scenario:
+        return ""
+    return (
+        f"Bystander independent topic: {plan.bystander_scenario} (completely unrelated to main scenario; "
+        f"{plan.bystander_count} bystander speaker(s); persona: {plan.bystander_persona}; "
+        f"emotion & tone: {plan.bystander_emotion_label}, {plan.bystander_emotion_instruct}; "
+        f"write original lines on this topic—do NOT reuse clichés like packages or grabbing lunch)\n"
+    )
 
 
 def _pattern_rule_zh(plan: DialoguePlan) -> str:
@@ -400,9 +817,8 @@ def _pattern_rule_zh(plan: DialoguePlan) -> str:
             "每句都设 event_type='normal'。"
         ),
         "user_hesitation_hold": (
-            "生成 4 轮对话。第 1 轮必须是 user 说话，event_type='user_hesitation'，"
-            "模拟用户说到一半思考停顿，必须给出 hesitation_parts（长度为 2 的字符串列表，格式 [\"<未说完的前半句>\", \"<停顿后接续说完的后半句>\"]），"
-            "内容紧扣上方指定场景。助手等用户完全说完后在第 2 轮再回应。"
+            "生成 4 轮对话。第 1 轮必须是 user 说话，event_type='user_hesitation'，模拟用户说到一半思考停顿，"
+            f"{_ZH_HESITATION_RULE}，内容紧扣上方指定场景。助手等用户完全说完后在第 2 轮再回应。"
         ),
         "barge_in_modify": (
             "生成 4 轮对话（极早修改请求）：第 1 轮 user 提出初始需求；第 2 轮 assistant 开始回应（30~55字），"
@@ -458,10 +874,8 @@ def _pattern_rule_zh(plan: DialoguePlan) -> str:
             "第 5 轮 assistant 顺着第 4 轮 user 的话正常回复。"
         ),
         "multi_turn_mixed": (
-            "生成 6 轮自然复合全双工对话，依次融合：第 1 轮 user_hesitation（带 hesitation_parts）；"
-            "第 2 轮 assistant 完整回答并带 1 条 user backchannel（event_type='user_backchannel'）；"
-            "第 3 轮 user 正常追问；第 4 轮 assistant 较长回答并拆分 spoken_prefix + unspoken_suffix；"
-            "第 5 轮 user 设 event_type='barge_in_pivot' 中途插话打断；第 6 轮 assistant 自然承接。"
+            f"生成严格 {len(get_effective_mixed_slots(plan))} 轮自然复合全双工对话，逐轮按以下骨架编排：\n"
+            f"{_format_mixed_slots_zh(get_effective_mixed_slots(plan), plan)}"
         ),
     }
     return rules[pattern]
@@ -482,13 +896,7 @@ def _build_zh_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "background_speeches (列表，元素含 text, trigger_ratio 介于 0.1~0.8, speaker_idx 1或2), "
         "inject_noise (bool), noise_trigger_ratio (float 介于 0.2~0.8)。"
     )
-    bg_block = ""
-    if plan.pattern in ("bystander_during_user", "bystander_during_assistant") and plan.bystander_scenario:
-        bg_block = (
-            f"背景旁人独立话题：{plan.bystander_scenario}（与主场景完全无关，由 {plan.bystander_count} 位旁人开口，"
-            f"旁人身份倾向：{plan.bystander_persona}；旁人情绪与口吻：{plan.bystander_emotion_label}，"
-            f"{plan.bystander_emotion_instruct}；请围绕该旁人话题自然原创，不要套用拿快递/吃面等千篇一律的句子）\n"
-        )
+    bg_block = _bg_block_zh(plan) if plan_has_bystander(plan) else ""
     # Hide `noise_interference` label from prompt so the LLM generates 100% pure, natural dialogue
     # (noise bursts are injected deterministically during post-processing / audio rendering).
     prompt_pattern = "normal_detailed_reply" if plan.pattern == "noise_interference" else plan.pattern
@@ -556,9 +964,8 @@ def _pattern_rule_en(plan: DialoguePlan) -> str:
             "Generate 4 concise, natural spoken turns alternating user and assistant, all with event_type='normal'."
         ),
         "user_hesitation_hold": (
-            "Generate 4 turns. Turn 1 must be user with event_type='user_hesitation' and hesitation_parts "
-            "(a 2-string list split mid-thought matching the main scenario, format [\"<incomplete first half>\", \"<continuation after thinking>\"]). "
-            "Assistant waits until the user finishes and responds in Turn 2."
+            f"Generate 4 turns. Turn 1 must be user with event_type='user_hesitation' matching the main scenario. "
+            f"{_EN_HESITATION_RULE} Assistant waits until the user finishes and responds in Turn 2."
         ),
         "barge_in_modify": (
             "Generate 4 turns (early request modification): Turn 1 user states an initial request; Turn 2 assistant starts responding (22-40 words) "
@@ -615,10 +1022,8 @@ def _pattern_rule_en(plan: DialoguePlan) -> str:
             "Turn 5 assistant responds naturally to Turn 4."
         ),
         "multi_turn_mixed": (
-            "Generate 6 natural turns combining: Turn 1 user_hesitation (with hesitation_parts); "
-            "Turn 2 assistant full answer with event_type='user_backchannel' and 1 user backchannel; "
-            "Turn 3 normal user follow-up; Turn 4 longer assistant reply with spoken_prefix + unspoken_suffix; "
-            "Turn 5 user event_type='barge_in_pivot' interrupting Turn 4; Turn 6 assistant adapting cleanly."
+            f"Generate EXACTLY {len(get_effective_mixed_slots(plan))} natural turns following this turn-by-turn schedule:\n"
+            f"{_format_mixed_slots_en(get_effective_mixed_slots(plan), plan)}"
         ),
     }
     return rules[pattern]
@@ -640,14 +1045,7 @@ def _build_en_messages(plan: DialoguePlan) -> list[dict[str, str]]:
         "background_speeches (list of {text, trigger_ratio in 0.1..0.8, speaker_idx 1 or 2}), "
         "inject_noise (bool), noise_trigger_ratio (float in 0.2..0.8)."
     )
-    bg_block = ""
-    if plan.pattern in ("bystander_during_user", "bystander_during_assistant") and plan.bystander_scenario:
-        bg_block = (
-            f"Bystander independent topic: {plan.bystander_scenario} (completely unrelated to main scenario; "
-            f"{plan.bystander_count} bystander speaker(s); persona: {plan.bystander_persona}; "
-            f"emotion & tone: {plan.bystander_emotion_label}, {plan.bystander_emotion_instruct}; "
-            f"write original lines on this topic—do NOT reuse clichés like packages or grabbing lunch)\n"
-        )
+    bg_block = _bg_block_en(plan) if plan_has_bystander(plan) else ""
     prompt_pattern = "normal_detailed_reply" if plan.pattern == "noise_interference" else plan.pattern
     user = (
         f"LANGUAGE: en\n"
@@ -700,6 +1098,7 @@ def _build_pass1_zh(plan: DialoguePlan) -> list[dict[str, str]]:
         "严禁打破第四面墙：绝不能在台词里提及“噪声”“打断”“截断”“全双工”等元信息。\n"
         "本阶段只生成「被打断之前」的前半段对话，最后一轮必须是 assistant，且必须精确拆分为 spoken_prefix 和 unspoken_suffix，满足 text == spoken_prefix + unspoken_suffix。"
     )
+    bg_block = ""
     if plan.pattern == "barge_in_modify":
         req = (
             "只生成 2 轮对话（第 1 轮 user，第 2 轮 assistant）：\n"
@@ -734,13 +1133,12 @@ def _build_pass1_zh(plan: DialoguePlan) -> list[dict[str, str]]:
             "- 第 2 轮 assistant（event_type='normal'，总长 40~65 字）：长段播报，拆为 spoken_prefix（占 35%~60%）和 unspoken_suffix（不少于 12 字），且 text == spoken_prefix + unspoken_suffix。"
         )
     else:  # multi_turn_mixed
-        req = (
-            "只生成前 4 轮对话：\n"
-            "- 第 1 轮 user：event_type='user_hesitation'，必须给 hesitation_parts（长度为 2 的字符串列表，句中自然思考停顿）；\n"
-            "- 第 2 轮 assistant：event_type='user_backchannel'，完整回答（30~50 字），并在 backchannels 里给 1 条极简 user 附和（≤3汉字，如“嗯”“明白”，trigger_ratio 0.3~0.75）；\n"
-            "- 第 3 轮 user：event_type='normal'，自然追问；\n"
-            "- 第 4 轮 assistant：event_type='normal'，较长回答（40~65 字），必须拆为 spoken_prefix（占 40%~65%，已给出至少一个具体方案/事实）和 unspoken_suffix（不少于 10 字），且 text == spoken_prefix + unspoken_suffix。"
-        )
+        slots = get_effective_mixed_slots(plan)
+        cut_idx = next((idx for idx, s in enumerate(slots) if s.is_interrupted_assistant), len(slots) - 1)
+        p1_slots = slots[: cut_idx + 1]
+        if any(s.event_type in ("bystander_during_user", "bystander_during_assistant") for s in p1_slots):
+            bg_block = _bg_block_zh(plan)
+        req = f"只生成前 {len(p1_slots)} 轮对话：\n{_format_mixed_slots_zh(p1_slots, plan)}"
 
     user = (
         f"LANGUAGE: zh\n"
@@ -751,6 +1149,7 @@ def _build_pass1_zh(plan: DialoguePlan) -> list[dict[str, str]]:
         f"用户人设：{plan.user_persona}\n"
         f"用户当前情绪与语气：{plan.user_emotion_label}（{plan.user_emotion_instruct}，避免套话，尽量构造具体生活细节）\n"
         f"助手人设：{plan.assistant_persona}\n"
+        f"{bg_block}"
         f"本阶段要求：\n{req}\n"
         "请直接输出 JSON："
     )
@@ -762,7 +1161,17 @@ def _build_pass2_zh(
     prior_turns: list[dict[str, str]],
     truncated_asst_prefix: str,
 ) -> list[dict[str, str]]:
-    barge_ev = "barge_in_pivot" if plan.pattern == "multi_turn_mixed" else plan.pattern
+    p2_slots: list[MixedTurnSlot] = []
+    bg_block = ""
+    if plan.pattern == "multi_turn_mixed":
+        slots = get_effective_mixed_slots(plan)
+        cut_idx = next((idx for idx, s in enumerate(slots) if s.is_interrupted_assistant), 3)
+        barge_ev = slots[cut_idx].barge_in_type or "barge_in_pivot"
+        p2_slots = slots[cut_idx + 1 :]
+        if any(s.event_type in ("bystander_during_user", "bystander_during_assistant") for s in p2_slots):
+            bg_block = _bg_block_zh(plan)
+    else:
+        barge_ev = plan.pattern
     start_tid = len(prior_turns) + 2
 
     system = (
@@ -770,6 +1179,7 @@ def _build_pass2_zh(
         "请严格输出合法的 JSON 对象，格式为 {\"turns\": [...]}，不要输出任何额外解释或 Markdown 标记。\n"
         "每个 turn 对象必须包含字段：turn_id (int), speaker ('user' 或 'assistant'), event_type (str), text (str，必填且不能为空；切勿用 content/utterance 代替 text)。\n"
         "所有台词必须高度口语化、自然真实，适合直接送给 TTS 朗读（不要出现括号动作描写、表情符号、列表编号，数字尽量写成口语汉字）。\n"
+        "严禁打破第四面墙：绝不能在台词里提及“噪声”“背景人声”“旁人”“打断”“截断”“全双工”等元信息。\n"
         "【最高铁律 — 严格因果一致性】：\n"
         "1. 下方【已发生的真实对话】中，助手最后一轮说到“——”处就被用户直接打断停嘴了，后面原本想说的话**从未说出口，用户绝对听不到**；\n"
         "2. 用户的打断句绝对不能凭空捏造或引用未说出口的具体车次、价格、选项数量（例如没报过车次就不能问“这两趟怎么样”）；\n"
@@ -784,30 +1194,40 @@ def _build_pass2_zh(
     )
     history_block = "\n".join(history_lines)
 
-    if barge_ev == "barge_in_modify":
+    if plan.pattern == "multi_turn_mixed" and p2_slots:
+        req = (
+            f"请续写接下来严格 {len(p2_slots)} 轮对话（turn_id 从 {p2_slots[0].turn_id} 到 {p2_slots[-1].turn_id}）：\n"
+            f"{_format_mixed_slots_zh(p2_slots, plan)}"
+        )
+        out_hint = f"请直接输出仅包含这 {len(p2_slots)} 轮的 JSON："
+    elif barge_ev == "barge_in_modify":
         req = (
             f"请续写接下来 2 轮对话（turn_id 分别为 {start_tid} 和 {start_tid + 1}）：\n"
             f"- 第 {start_tid} 轮 user（event_type='barge_in_modify'）：趁助手刚说完过渡确认句、还没报出结果前，极早插话修改或补充自己的原始需求（例如改目的地、改时间、加预算/座位要求、换方案等；绝对不要问尚未报出的具体结果）；\n"
             f"- 第 {start_tid + 1} 轮 assistant（event_type='normal'）：立刻顺着用户修改后的新需求自然完整回复。"
         )
+        out_hint = "请直接输出仅包含这两轮的 JSON："
     elif barge_ev == "barge_in_correction":
         req = (
             f"请续写接下来 2 轮对话（turn_id 分别为 {start_tid} 和 {start_tid + 1}）：\n"
             f"- 第 {start_tid} 轮 user（event_type='barge_in_correction'）：严格只针对上方已说出的内容纠正错误细节或改口（绝不能提及未说出的任何信息）；\n"
             f"- 第 {start_tid + 1} 轮 assistant（event_type='normal'）：立刻承接纠正后的新信息自然回复。"
         )
+        out_hint = "请直接输出仅包含这两轮的 JSON："
     elif barge_ev == "barge_in_stop":
         req = (
             f"请续写接下来 2 轮对话（turn_id 分别为 {start_tid} 和 {start_tid + 1}）：\n"
             f"- 第 {start_tid} 轮 user（event_type='barge_in_stop'）：直接叫停助手（如“停一下不用念了”“好了我知道了”）；\n"
             f"- 第 {start_tid + 1} 轮 assistant（event_type='normal'）：极简确认停止（5~10 字）。"
         )
+        out_hint = "请直接输出仅包含这两轮的 JSON："
     else:  # barge_in_pivot
         req = (
             f"请续写接下来 2 轮对话（turn_id 分别为 {start_tid} 和 {start_tid + 1}）：\n"
             f"- 第 {start_tid} 轮 user（event_type='barge_in_pivot'）：严格只针对上方助手「已经说出口」的内容追问具体细节，或直接提出新要求/切换话题（绝不能引用尚未说出口的选项或数字）；\n"
             f"- 第 {start_tid + 1} 轮 assistant（event_type='normal'）：只基于实际说过的内容和用户的新问题直接作答。"
         )
+        out_hint = "请直接输出仅包含这两轮的 JSON："
 
     user = (
         f"LANGUAGE: zh\n"
@@ -817,9 +1237,10 @@ def _build_pass2_zh(
         f"主场景：{plan.scenario}\n"
         f"用户人设：{plan.user_persona}；用户情绪：{plan.user_emotion_label}（{plan.user_emotion_instruct}）\n"
         f"助手人设：{plan.assistant_persona}\n"
+        f"{bg_block}"
         f"【已发生的真实对话（不含任何未说出口的内容）】：\n{history_block}\n\n"
         f"续写要求：\n{req}\n"
-        "请直接输出仅包含这两轮的 JSON："
+        f"{out_hint}"
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
@@ -830,10 +1251,11 @@ def _build_pass1_en(plan: DialoguePlan) -> list[dict[str, str]]:
         "Return ONLY a valid JSON object of the form {\"turns\": [...]} with no markdown fences or commentary.\n"
         "Every turn object MUST include: turn_id (int), speaker ('user' or 'assistant'), event_type (str), text (non-empty str; use the exact key 'text', never 'content'/'utterance').\n"
         "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points; spell out numbers naturally).\n"
-        "NEVER break the fourth wall or mention meta-concepts like 'noise', 'interruption', or 'full-duplex'.\n"
+        "NEVER break the fourth wall or mention meta-concepts like 'noise', 'bystanders', 'interruption', or 'full-duplex'.\n"
         "In this first stage, generate ONLY the turns UP TO the assistant turn that will be interrupted. "
         "The final turn MUST be speaker='assistant' and MUST provide spoken_prefix and unspoken_suffix such that text == spoken_prefix + unspoken_suffix."
     )
+    bg_block = ""
     if plan.pattern == "barge_in_modify":
         req = (
             "Generate ONLY 2 turns (Turn 1 user, Turn 2 assistant):\n"
@@ -868,13 +1290,12 @@ def _build_pass1_en(plan: DialoguePlan) -> list[dict[str, str]]:
             "- Turn 2 assistant (event_type='normal', 26-44 words total): split into spoken_prefix (35%-60%) and unspoken_suffix (>= 8 words), text == spoken_prefix + unspoken_suffix."
         )
     else:  # multi_turn_mixed
-        req = (
-            "Generate ONLY the first 4 turns:\n"
-            "- Turn 1 user (event_type='user_hesitation'): includes hesitation_parts (list of 2 strings split mid-thought);\n"
-            "- Turn 2 assistant (event_type='user_backchannel', 20-36 words): complete answer with 1 ultra-short user backchannel (1-2 words, trigger_ratio 0.3..0.75);\n"
-            "- Turn 3 user (event_type='normal'): natural follow-up;\n"
-            "- Turn 4 assistant (event_type='normal', 26-44 words): split into spoken_prefix (40%-65%, already containing at least one concrete option/fact) and unspoken_suffix (>= 6 words), text == spoken_prefix + unspoken_suffix."
-        )
+        slots = get_effective_mixed_slots(plan)
+        cut_idx = next((idx for idx, s in enumerate(slots) if s.is_interrupted_assistant), len(slots) - 1)
+        p1_slots = slots[: cut_idx + 1]
+        if any(s.event_type in ("bystander_during_user", "bystander_during_assistant") for s in p1_slots):
+            bg_block = _bg_block_en(plan)
+        req = f"Generate ONLY the first {len(p1_slots)} turns:\n{_format_mixed_slots_en(p1_slots, plan)}"
 
     user = (
         f"LANGUAGE: en\n"
@@ -885,6 +1306,7 @@ def _build_pass1_en(plan: DialoguePlan) -> list[dict[str, str]]:
         f"User persona: {plan.user_persona}\n"
         f"User emotion & style: {plan.user_emotion_label} ({plan.user_emotion_instruct})\n"
         f"Assistant persona: {plan.assistant_persona}\n"
+        f"{bg_block}"
         f"Stage 1 requirements:\n{req}\n"
         "Output JSON directly:"
     )
@@ -896,7 +1318,17 @@ def _build_pass2_en(
     prior_turns: list[dict[str, str]],
     truncated_asst_prefix: str,
 ) -> list[dict[str, str]]:
-    barge_ev = "barge_in_pivot" if plan.pattern == "multi_turn_mixed" else plan.pattern
+    p2_slots: list[MixedTurnSlot] = []
+    bg_block = ""
+    if plan.pattern == "multi_turn_mixed":
+        slots = get_effective_mixed_slots(plan)
+        cut_idx = next((idx for idx, s in enumerate(slots) if s.is_interrupted_assistant), 3)
+        barge_ev = slots[cut_idx].barge_in_type or "barge_in_pivot"
+        p2_slots = slots[cut_idx + 1 :]
+        if any(s.event_type in ("bystander_during_user", "bystander_during_assistant") for s in p2_slots):
+            bg_block = _bg_block_en(plan)
+    else:
+        barge_ev = plan.pattern
     start_tid = len(prior_turns) + 2
 
     system = (
@@ -904,6 +1336,7 @@ def _build_pass2_en(
         "Return ONLY a valid JSON object of the form {\"turns\": [...]} with no markdown fences or commentary.\n"
         "Every turn object MUST include: turn_id (int), speaker ('user' or 'assistant'), event_type (str), text (non-empty str; use the exact key 'text', never 'content'/'utterance').\n"
         "Write natural, conversational spoken English suitable for TTS (no stage directions, emojis, bullet points).\n"
+        "NEVER break the fourth wall or mention meta-concepts like 'noise', 'bystanders', 'interruption', or 'full-duplex'.\n"
         "STRICT CAUSAL CONSISTENCY RULE:\n"
         "1. In the real conversation below, the assistant was cut off right at '--'. Whatever the assistant planned to say afterward was NEVER spoken and the user CANNOT know it.\n"
         "2. The user's interrupting turn MUST NOT invent or reference unspoken options, counts, prices, or entities that were never said out loud.\n"
@@ -918,30 +1351,40 @@ def _build_pass2_en(
     )
     history_block = "\n".join(history_lines)
 
-    if barge_ev == "barge_in_modify":
+    if plan.pattern == "multi_turn_mixed" and p2_slots:
+        req = (
+            f"Write ONLY the next {len(p2_slots)} turns (turn_id {p2_slots[0].turn_id} through {p2_slots[-1].turn_id}):\n"
+            f"{_format_mixed_slots_en(p2_slots, plan)}"
+        )
+        out_hint = f"Output JSON containing ONLY these {len(p2_slots)} turns:"
+    elif barge_ev == "barge_in_modify":
         req = (
             f"Write ONLY the next 2 turns (turn_id {start_tid} and {start_tid + 1}):\n"
             f"- Turn {start_tid} user (event_type='barge_in_modify'): interrupts early right after the assistant's brief opening to change or add constraints to their own Turn 1 request (e.g. different city/time/seat/budget—NEVER referring to unstated results);\n"
             f"- Turn {start_tid + 1} assistant (event_type='normal'): immediately adapts and answers the modified request cleanly."
         )
+        out_hint = "Output JSON containing ONLY these 2 turns:"
     elif barge_ev == "barge_in_correction":
         req = (
             f"Write ONLY the next 2 turns (turn_id {start_tid} and {start_tid + 1}):\n"
             f"- Turn {start_tid} user (event_type='barge_in_correction'): corrects a specific detail ONLY from Turn 1 or the assistant's spoken prefix above;\n"
             f"- Turn {start_tid + 1} assistant (event_type='normal'): smoothly updates and answers based only on what was actually spoken."
         )
+        out_hint = "Output JSON containing ONLY these 2 turns:"
     elif barge_ev == "barge_in_stop":
         req = (
             f"Write ONLY the next 2 turns (turn_id {start_tid} and {start_tid + 1}):\n"
             f"- Turn {start_tid} user (event_type='barge_in_stop'): tells the assistant to stop;\n"
             f"- Turn {start_tid + 1} assistant (event_type='normal'): ultra-brief stop confirmation (2-5 words)."
         )
+        out_hint = "Output JSON containing ONLY these 2 turns:"
     else:  # barge_in_pivot
         req = (
             f"Write ONLY the next 2 turns (turn_id {start_tid} and {start_tid + 1}):\n"
             f"- Turn {start_tid} user (event_type='barge_in_pivot'): asks a follow-up strictly about what the assistant ALREADY spoke above, OR pivots to a new constraint/topic;\n"
             f"- Turn {start_tid + 1} assistant (event_type='normal'): answers directly based only on spoken context."
         )
+        out_hint = "Output JSON containing ONLY these 2 turns:"
 
     user = (
         f"LANGUAGE: en\n"
@@ -951,8 +1394,9 @@ def _build_pass2_en(
         f"Main scenario: {plan.scenario}\n"
         f"User persona: {plan.user_persona}; User emotion: {plan.user_emotion_label} ({plan.user_emotion_instruct})\n"
         f"Assistant persona: {plan.assistant_persona}\n"
+        f"{bg_block}"
         f"ACTUAL SPOKEN CONVERSATION SO FAR (zero unspoken text):\n{history_block}\n\n"
         f"Continuation requirements:\n{req}\n"
-        "Output JSON containing ONLY these 2 turns:"
+        f"{out_hint}"
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
