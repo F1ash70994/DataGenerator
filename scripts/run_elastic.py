@@ -660,8 +660,13 @@ async def run_async(args: argparse.Namespace) -> None:
                             model=Path(spec.model_path).name if spec.model_path else spec.name,
                             mode=spec.mode,
                             # Keep >=2 requests in-flight per worker so the next utterance pre-materializes
-                            # reference audio while the GPU executes the current utterance (zero I/O bubble).
-                            max_concurrency_per_endpoint=max(2, spec.batch_size * 2),
+                            # reference audio while the GPU executes the current utterance (zero I/O bubble),
+                            # but cap qwen3_tts queue depth to avoid piling 2 full batches behind slow SDPA steps.
+                            max_concurrency_per_endpoint=(
+                                max(2, min(spec.batch_size + 2, 8))
+                                if spec.kind == "qwen3_tts"
+                                else max(2, spec.batch_size * 2)
+                            ),
                             timeout_s=180.0,
                             weight=spec.weight,
                             supports_emotion_instruct=spec.supports_emotion_instruct,

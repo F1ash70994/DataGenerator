@@ -462,7 +462,12 @@ class Qwen3TTSProvider(TTSProvider):
                 if slot.draining and slot.inflight <= 0:
                     self._pool._slots.pop(slot.url, None)
 
-        raise RuntimeError(f"TTS [{self.name}] failed after retries: {last_err}")
+        err_type = type(last_err).__name__ if last_err is not None else "UnknownError"
+        err_msg = str(last_err).strip() or repr(last_err)
+        raise RuntimeError(
+            f"TTS [{self.name}] failed after retries (voice={voice.voice_id}, text={text[:32]!r}, "
+            f"endpoints={sorted(tried)}): {err_type}: {err_msg}"
+        )
 
     async def _request_once(
         self,

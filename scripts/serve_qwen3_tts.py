@@ -24,9 +24,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import inspect
 import io
 import logging
+import math
 import os
+import re
 import sys
 import tarfile
 import tempfile
@@ -205,6 +208,39 @@ def _materialize_ref_audio(ref_audio: str) -> Iterator[str]:
             tmp_path.unlink(missing_ok=True)
 
 
+_EN_WORD_RE = re.compile(r"[A-Za-z0-9']+")
+
+
+def _estimate_max_new_tokens(texts: list[str], hard_cap: int = 512) -> int:
+    """Estimate a generous yet bounded 12Hz codec token cap so 1 hallucinating item cannot stall a batch for minutes.
+
+    Qwen3-TTS-12Hz generates ~12.5 codec tokens per second. Without `max_new_tokens`, default decoding (2048~4096
+    tokens = 160~320s of audio!) lets a single missed-EOS clip stall an entire `batch=6` pass for 3~10 minutes
+    under SDPA attention and trigger 180s client ReadTimeout cascades.
+    """
+    max_tokens = 96
+    for t in texts:
+        s = (t or "").strip()
+        cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+        en_words = len(_EN_WORD_RE.findall(s))
+        est_sec = cjk * 0.55 + en_words * 0.85 + 4.0
+        tok = int(math.ceil(est_sec * 13.0))
+        if tok > max_tokens:
+            max_tokens = tok
+    return max(96, min(hard_cap, max_tokens))
+
+
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg:
+            return True
+    return False
+
+
 class _TTSBatchEngine:
     """Background GPU thread that micro-batches concurrent /tts requests cleanly."""
 
@@ -228,6 +264,19 @@ class _TTSBatchEngine:
         self._stop = False
         self._thread = threading.Thread(target=self._worker_loop, name="qwen3_tts_batcher", daemon=True)
         self._thread.start()
+
+    @property
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    @property
+    def queue_depth(self) -> int:
+        with self._cond:
+            return len(self._queue)
+
+    @staticmethod
+    def _is_cancelled(job: _PendingJob) -> bool:
+        return job.future.cancelled() or job.future.done()
 
     async def submit(self, req: TTSRequest) -> bytes:
         loop = asyncio.get_running_loop()
@@ -273,33 +322,42 @@ class _TTSBatchEngine:
             torch.manual_seed(req.seed)
             if torch.cuda.is_available():
                 torch.cuda.manual_seed_all(req.seed)
+        max_new_tokens = _estimate_max_new_tokens([text])
 
         with torch.inference_mode():
             if self.mode == "voice_design":
                 instruct = req.instruct or "自然清晰、语速适中的日常口语声音"
-                wavs, sr = self.model.generate_voice_design(
-                    text=text,
-                    language=req.language,
-                    instruct=instruct,
-                )
+                kwargs: dict[str, Any] = {
+                    "text": text,
+                    "language": req.language,
+                    "instruct": instruct,
+                }
+                if _accepts_kwarg(self.model.generate_voice_design, "max_new_tokens"):
+                    kwargs["max_new_tokens"] = max_new_tokens
+                wavs, sr = self.model.generate_voice_design(**kwargs)
             elif self.mode == "voice_clone":
                 if not req.ref_audio:
                     raise ValueError("voice_clone mode requires `ref_audio` in voice profile.")
                 prompt = self._get_clone_prompt(req.ref_audio, req.ref_text or "")
-                wavs, sr = self.model.generate_voice_clone(
-                    text=text,
-                    language=req.language,
-                    voice_clone_prompt=prompt,
-                )
+                kwargs = {
+                    "text": text,
+                    "language": req.language,
+                    "voice_clone_prompt": prompt,
+                }
+                if _accepts_kwarg(self.model.generate_voice_clone, "max_new_tokens"):
+                    kwargs["max_new_tokens"] = max_new_tokens
+                wavs, sr = self.model.generate_voice_clone(**kwargs)
             elif self.mode == "custom_voice":
                 speaker = _resolve_custom_voice_speaker(req)
-                kwargs: dict[str, Any] = {
+                kwargs = {
                     "text": text,
                     "language": req.language,
                     "speaker": speaker,
                 }
                 if req.instruct:
                     kwargs["instruct"] = req.instruct
+                if _accepts_kwarg(self.model.generate_custom_voice, "max_new_tokens"):
+                    kwargs["max_new_tokens"] = max_new_tokens
                 wavs, sr = self.model.generate_custom_voice(**kwargs)
             else:
                 raise ValueError(f"Unsupported mode: {self.mode}")
@@ -310,35 +368,44 @@ class _TTSBatchEngine:
     def _infer_batch(self, batch: list[_PendingJob]) -> list[bytes]:
         texts = [j.req.text.strip() for j in batch]
         langs = [j.req.language for j in batch]
+        max_new_tokens = _estimate_max_new_tokens(texts)
 
         with torch.inference_mode():
             if self.mode == "voice_design":
                 instructs = [j.req.instruct or "自然清晰、语速适中的日常口语声音" for j in batch]
-                wavs, sr = self.model.generate_voice_design(
-                    text=texts,
-                    language=langs,
-                    instruct=instructs,
-                )
+                kwargs: dict[str, Any] = {
+                    "text": texts,
+                    "language": langs,
+                    "instruct": instructs,
+                }
+                if _accepts_kwarg(self.model.generate_voice_design, "max_new_tokens"):
+                    kwargs["max_new_tokens"] = max_new_tokens
+                wavs, sr = self.model.generate_voice_design(**kwargs)
             elif self.mode == "voice_clone":
                 for j in batch:
                     if not j.req.ref_audio:
                         raise ValueError("voice_clone mode requires `ref_audio` in voice profile.")
                 prompts = [self._get_clone_prompt(j.req.ref_audio or "", j.req.ref_text or "") for j in batch]
                 flat_prompts = [p[0] if isinstance(p, list) and len(p) == 1 else p for p in prompts]
-                wavs, sr = self.model.generate_voice_clone(
-                    text=texts,
-                    language=langs,
-                    voice_clone_prompt=flat_prompts,
-                )
+                kwargs = {
+                    "text": texts,
+                    "language": langs,
+                    "voice_clone_prompt": flat_prompts,
+                }
+                if _accepts_kwarg(self.model.generate_voice_clone, "max_new_tokens"):
+                    kwargs["max_new_tokens"] = max_new_tokens
+                wavs, sr = self.model.generate_voice_clone(**kwargs)
             elif self.mode == "custom_voice":
                 speakers = [_resolve_custom_voice_speaker(j.req) for j in batch]
-                kwargs: dict[str, Any] = {
+                kwargs = {
                     "text": texts,
                     "language": langs,
                     "speaker": speakers,
                 }
                 if any(j.req.instruct for j in batch):
                     kwargs["instruct"] = [j.req.instruct or "" for j in batch]
+                if _accepts_kwarg(self.model.generate_custom_voice, "max_new_tokens"):
+                    kwargs["max_new_tokens"] = max_new_tokens
                 wavs, sr = self.model.generate_custom_voice(**kwargs)
             else:
                 raise ValueError(f"Unsupported mode: {self.mode}")
@@ -349,8 +416,15 @@ class _TTSBatchEngine:
         return [_encode_wav_pcm16(w, int(sr)) for w in wavs]
 
     def _process_group(self, group: list[_PendingJob]) -> None:
+        # Drop any requests whose HTTP caller already timed out / disconnected to prevent queue-poisoning cascades.
+        group = [j for j in group if not self._is_cancelled(j)]
+        if not group:
+            return
+
         if len(group) == 1 or any(j.req.seed is not None for j in group):
             for job in group:
+                if self._is_cancelled(job):
+                    continue
                 try:
                     self._set_result(job, self._infer_single(job.req))
                 except Exception as exc:
@@ -369,8 +443,17 @@ class _TTSBatchEngine:
                     self._process_group(sub)
                 return
 
+        t0 = time.monotonic()
         try:
             outputs = self._infer_batch(group)
+            elapsed = time.monotonic() - t0
+            if elapsed >= 25.0:
+                print(
+                    f"[serve_qwen3_tts] Slow batch (n={len(group)}, mode={self.mode}, "
+                    f"elapsed={elapsed:.1f}s, qdepth={self.queue_depth})",
+                    file=sys.stderr,
+                    flush=True,
+                )
             for job, wav_bytes in zip(group, outputs):
                 self._set_result(job, wav_bytes)
         except Exception as batch_exc:
@@ -386,6 +469,8 @@ class _TTSBatchEngine:
                 print(f"[serve_qwen3_tts] Batch inference failed ({batch_exc}); falling back to single-item.")
 
             for job in group:
+                if self._is_cancelled(job):
+                    continue
                 try:
                     self._set_result(job, self._infer_single(job.req))
                 except Exception as exc:
@@ -393,7 +478,11 @@ class _TTSBatchEngine:
 
     def _collect_batch(self) -> list[_PendingJob]:
         with self._cond:
-            while not self._queue and not self._stop:
+            while not self._stop:
+                while self._queue and self._is_cancelled(self._queue[0]):
+                    self._queue.popleft()
+                if self._queue:
+                    break
                 self._cond.wait()
             if self._stop and not self._queue:
                 return []
@@ -404,6 +493,8 @@ class _TTSBatchEngine:
 
             deadline = time.monotonic() + self.batch_wait_s
             while len(batch) < self.max_batch_size:
+                while self._queue and self._is_cancelled(self._queue[0]):
+                    self._queue.popleft()
                 if self._queue:
                     if self._queue[0].req.seed is not None:
                         break
@@ -420,7 +511,12 @@ class _TTSBatchEngine:
             batch = self._collect_batch()
             if not batch:
                 continue
-            self._process_group(batch)
+            try:
+                self._process_group(batch)
+            except Exception as exc:
+                print(f"[serve_qwen3_tts] Unexpected batch loop error: {exc}", file=sys.stderr, flush=True)
+                for job in batch:
+                    self._set_exception(job, exc)
 
 
 def _build_app(
@@ -449,6 +545,8 @@ def _build_app(
 
     @app.get("/health")
     def health() -> dict[str, Any]:
+        if not engine.is_alive:
+            raise HTTPException(status_code=503, detail="Qwen3-TTS batcher thread exited.")
         return {
             "status": "ok",
             "backend": "qwen3_tts",
@@ -456,6 +554,7 @@ def _build_app(
             "model_path": model_path,
             "attn_implementation": attn_impl,
             "max_batch_size": max_batch_size,
+            "queue_depth": engine.queue_depth,
         }
 
     @app.post("/tts")
@@ -490,7 +589,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=9001)
     parser.add_argument("--max-batch-size", type=int, default=6, help="Max concurrent requests batched per GPU step")
     parser.add_argument("--batch-wait-ms", type=float, default=35.0, help="Micro-batching coalesce window in ms")
-    parser.add_argument("--prompt-cache-size", type=int, default=512, help="LRU max cached voice_clone prompts per worker")
+    parser.add_argument("--prompt-cache-size", type=int, default=256, help="LRU max cached voice_clone prompts per worker")
     args = parser.parse_args()
 
     app = _build_app(

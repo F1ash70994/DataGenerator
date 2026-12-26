@@ -1733,6 +1733,55 @@ class TestFullDuplexPipeline(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_qwen3_tts_max_new_tokens_cap_and_read_timeout_error_reporting(self) -> None:
+        """Verify Qwen3-TTS 12Hz token cap bounds runaway AR batches and ReadTimeout surfaces non-empty diagnostics."""
+        import importlib.util
+        import httpx
+
+        from datagen.core.config import TTSEndpointConfig
+        from datagen.core.schema import VoiceProfile
+        from datagen.providers.tts import Qwen3TTSProvider
+
+        # Verify token cap logic directly from scripts/serve_qwen3_tts.py (even if torch/qwen_tts is unavailable, check helper)
+        serve_path = Path(__file__).resolve().parents[1] / "scripts" / "serve_qwen3_tts.py"
+        if importlib.util.find_spec("torch") is not None and importlib.util.find_spec("fastapi") is not None:
+            spec = importlib.util.spec_from_file_location("serve_qwen3_tts_mod", serve_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            self.assertEqual(mod._estimate_max_new_tokens(["嗯。"]), 96)
+            mid_cap = mod._estimate_max_new_tokens(["你好，我想订一张明天下午去上海的高铁票。"])
+            self.assertGreaterEqual(mid_cap, 150)
+            self.assertLessEqual(mid_cap, 260)
+            self.assertEqual(mod._estimate_max_new_tokens(["很长的一段话" * 80]), 512)
+
+        async def _run() -> None:
+            cfg = TTSEndpointConfig(
+                name="qwen3-clone",
+                kind="qwen3_tts",
+                api_format="custom",
+                endpoints=["http://127.0.0.1:9001"],
+                timeout_s=1.0,
+            )
+            prov = Qwen3TTSProvider(cfg, cache_dir=None)
+
+            async def _always_timeout(*args: Any, **kwargs: Any) -> Any:
+                raise httpx.ReadTimeout("")
+
+            prov._request_once = _always_timeout  # type: ignore[method-assign]
+            voice = VoiceProfile(voice_id="emilia_zh_01", language="zh", gender="female", ref_audio_path="/tmp/a.wav")
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    await prov.synthesize("帮我查一下明天的天气。", voice=voice, use_cache=False)
+                msg = str(ctx.exception)
+                self.assertIn("ReadTimeout", msg)
+                self.assertIn("emilia_zh_01", msg)
+                self.assertIn("http://127.0.0.1:9001", msg)
+            finally:
+                await prov.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
