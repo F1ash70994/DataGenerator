@@ -164,9 +164,10 @@ def _validate_and_score_candidate(
             return None
         if non_space == 0 or (n_cjk / non_space) < 0.78:
             return None
-        # Reject unnaturally slow/mumbled or misaligned Whisper transcriptions (e.g. 12 chars over 5s)
+        # Reject unnaturally slow/mumbled or overly rushed/ASR-misaligned Whisper transcriptions
+        # (e.g. >5.6 chars/s in ZH frequently causes Qwen3-TTS ICL voice_clone to miss EOS and loop)
         rate = n_cjk / duration
-        if not (2.8 <= rate <= 6.8):
+        if not (2.8 <= rate <= 5.6):
             return None
     else:
         words = _EN_WORD_RE.findall(text)
@@ -178,7 +179,7 @@ def _validate_and_score_candidate(
         if non_space == 0 or (alpha_chars / non_space) < 0.78:
             return None
         rate = n_words / duration
-        if not (1.5 <= rate <= 4.8):
+        if not (1.6 <= rate <= 4.0):
             return None
 
     clip_id = str(meta.get("id") or fallback_clip_id).strip()
